@@ -27,7 +27,7 @@
 ## 5. 服务端验真、跨模型只读复核与开源交付
 - [x] 5.1 完成全量 `:core-vn:test`（19/19）、`:core-runtime:testDebugUnitTest`（9/9）、`:app:assembleDebug` 与 `:app:assembleRelease` 构建，以及全部 9 份 arm64 `.so` 的 16 KiB `LOAD` + `GNU_RELRO` 校验和内置完整许可校验
 - [x] 5.2 完成两轮跨模型只读源码复核（Codex `mode: "read-only"`），逐项关闭全部阻断安全边界、并发/生命周期、16 KiB RELRO、CI 与上游许可缺陷
-- [x] 5.3 清整工作区临时文件，推送开源仓库 `https://github.com/caqingtgas/ShioriBox`，验证 GitHub Actions CI 全绿并发布 `v0.1.0` GitHub Release
+- [x] 5.3 清整工作区临时文件，推送开源仓库 `https://github.com/caqingtgas/ShioriBox` 并发布 `v0.1.0` GitHub Release（注：`.github/workflows/android-ci.yml` 已配置并经本地 Ubuntu 24.04 等效验真，云端 Actions Runner 因账号计费状态锁定未调度，解除后可直接重跑）
 
 ## 6. 真机验收清单（待用户在骁龙设备安装实测反馈）
 - [ ] 6.1 从 GitHub Release 或侧载包安装 `ShioriBox` APK 至骁龙手机/平板，通过在线拉取或离线 `.shioripack` 完成一次底座初始化
