@@ -1,0 +1,548 @@
+package io.github.caqingtgas.shioribox.runtime
+
+import android.content.Context
+import com.winlator.cmod.alsaserver.ALSAClientConnectionHandler
+import com.winlator.cmod.alsaserver.ALSARequestHandler
+import com.winlator.cmod.sysvshm.SysVSHMConnectionHandler
+import com.winlator.cmod.sysvshm.SysVSHMRequestHandler
+import com.winlator.cmod.sysvshm.SysVSharedMemory
+import com.winlator.cmod.xconnector.UnixSocketConfig
+import com.winlator.cmod.xconnector.XConnectorEpoll
+import com.winlator.cmod.xserver.Pointer
+import com.winlator.cmod.xserver.ScreenInfo
+import com.winlator.cmod.xserver.SHMSegmentManager
+import com.winlator.cmod.xserver.XClientConnectionHandler
+import com.winlator.cmod.xserver.XClientRequestHandler
+import com.winlator.cmod.xserver.XKeycode
+import com.winlator.cmod.xserver.XServer
+import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
+import io.github.caqingtgas.shioribox.core.doctor.CrashContext
+import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
+import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
+import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
+import io.github.caqingtgas.shioribox.core.locale.FontConfigGenerator
+import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
+import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
+import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
+import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+class ShioriLaunchOrchestrator(
+    private val context: Context,
+    private val runtimeManager: ShioriRuntimeManager,
+) {
+    private val appContext = context.applicationContext
+
+    companion object {
+        // Fixed Unix sockets + shared default Wine prefix require strict single-session exclusivity
+        private val activeSessionLock = AtomicBoolean(false)
+    }
+
+    fun prepareEnvironment(request: VnLaunchRequest): PreparedLaunchPlan {
+        // 1. Validate canonical executable boundary & determine exact working directory
+        val gameDirCanon = request.gameDir.canonicalFile
+        val exeCanon = request.executableFile.canonicalFile
+        require(gameDirCanon.isDirectory) { "游戏目录不存在：${request.gameDir.absolutePath}" }
+        require(exeCanon.isFile) { "可执行文件不存在：${request.executableFile.absolutePath}" }
+        if (exeCanon.path != gameDirCanon.path &&
+            !exeCanon.path.startsWith(gameDirCanon.path + File.separator)
+        ) {
+            throw SecurityException("可执行文件越出所选游戏目录：${request.executableFile.name}")
+        }
+        val workingDir = exeCanon.parentFile?.takeIf { it.isDirectory } ?: gameDirCanon
+
+        val imageFsRoot = runtimeManager.getImageFsRoot()
+        val prefixRoot = runtimeManager.getPrefixDir()
+        val winePrefix = File(prefixRoot, ".wine").apply { mkdirs() }
+        val driveC = File(winePrefix, "drive_c").apply { mkdirs() }
+        val wineFontsDir = File(driveC, "windows/Fonts").apply { mkdirs() }
+        val syswow64Dir = File(driveC, "windows/syswow64").apply { mkdirs() }
+        val system32Dir = File(driveC, "windows/system32").apply { mkdirs() }
+        val etcFontsDir = File(imageFsRoot, "usr/etc/fonts").apply { mkdirs() }
+        val fontCacheDir = File(imageFsRoot, "usr/var/cache/fontconfig").apply { mkdirs() }
+
+        val effectiveLocale = CjkProfileGenerator.resolveEffectiveLocale(request.locale)
+
+        // 2. Dynamic, package-independent fonts.conf written via NOFOLLOW guard
+        val fontsConfFile = File(etcFontsDir, "fonts.conf")
+        ArchiveExtractor.safeWriteTextNoFollow(
+            rootDir = imageFsRoot,
+            target = fontsConfFile,
+            content = FontConfigGenerator.generateFontsConf(
+                wineFontsDir = wineFontsDir.absolutePath,
+                extraFontDirs = listOf(
+                    File(imageFsRoot, "usr/share/fonts").absolutePath,
+                    "/system/fonts",
+                ),
+                cacheDir = fontCacheDir.absolutePath,
+                locale = effectiveLocale,
+            ),
+        )
+
+        // 3. Patch user.reg & system.reg BEFORE launch (CJK Replacements + Codepages lock + SystemLink)
+        val userReg = File(winePrefix, "user.reg")
+        val systemReg = File(winePrefix, "system.reg")
+        ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
+        ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
+        WineRegistryPatcher.patchFile(
+            userReg,
+            CjkProfileGenerator.buildUserRegPatches(effectiveLocale),
+        )
+        WineRegistryPatcher.patchFile(
+            systemReg,
+            CjkProfileGenerator.buildSystemRegPatches(effectiveLocale),
+        )
+
+        // 4. Validate Vulkan driver mode truthfully (no dead knobs)
+        if (request.vulkanDriver == VulkanDriverMode.TURNIP) {
+            error("当前 v0.1 仅支持系统 Adreno Vulkan 驱动；Turnip 自定义驱动注入尚未接线，请切换为「自动 / 系统 Adreno」")
+        }
+
+        // 5. Stage real renderer DLLs & compose WINEDLLOVERRIDES
+        val extraOverrides = linkedMapOf<String, String>()
+        when (request.renderer) {
+            RendererBackend.WINED3D -> {
+                extraOverrides["ddraw"] = "b"
+                extraOverrides["d3d9"] = "b"
+                extraOverrides["d3d10core"] = "b"
+                extraOverrides["d3d11"] = "b"
+                extraOverrides["dxgi"] = "b"
+            }
+
+            RendererBackend.CNC_DDRAW -> {
+                val ddrawSrc = findRegularFile(File(runtimeManager.getComponentsDir(), "cnc-ddraw"), "ddraw.dll")
+                    ?: error("已选择 cnc-ddraw 渲染，但尚未安装 cnc-ddraw 组件；请先在「运行底座」安装或切回 WineD3D")
+                ArchiveExtractor.safeCopyFileNoFollow(ddrawSrc, prefixRoot, File(syswow64Dir, "ddraw.dll"))
+                extraOverrides["ddraw"] = "n,b"
+            }
+
+            RendererBackend.DXVK_SAREK -> {
+                stageDxvkComponent("dxvk-1.11.1-sarek", prefixRoot, syswow64Dir, system32Dir)
+                extraOverrides["d3d9"] = "n,b"
+                extraOverrides["d3d10core"] = "n,b"
+                extraOverrides["d3d11"] = "n,b"
+                extraOverrides["dxgi"] = "n,b"
+            }
+
+            RendererBackend.DXVK_MODERN -> {
+                stageDxvkComponent("dxvk-2.4.1", prefixRoot, syswow64Dir, system32Dir)
+                extraOverrides["d3d9"] = "n,b"
+                extraOverrides["d3d10core"] = "n,b"
+                extraOverrides["d3d11"] = "n,b"
+                extraOverrides["dxgi"] = "n,b"
+            }
+        }
+        if (request.videoSafeMode) {
+            // Non-destructive media backend bypass: disables winegstreamer/mfplat without altering game files
+            extraOverrides["winegstreamer"] = ""
+            extraOverrides["mfplat"] = ""
+        }
+        val dllOverrides = HookDllScanner.buildWineDllOverrides(
+            candidates = request.hookDllCandidates,
+            disabledBaseNames = request.disabledHookDlls,
+            extraOverrides = extraOverrides,
+        )
+
+        // 6. Resolve Wine & Box64 binaries strictly (no silent ARM64EC -> Box64 fallback)
+        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX
+        val wineRoot = runtimeManager.getWineRoot(useArm64Ec)
+        val wineBin = File(wineRoot, "bin/wine")
+        require(wineBin.isFile) {
+            if (useArm64Ec) {
+                "已选择 ARM64EC 引擎，但尚未安装 Proton Wine ARM64EC 组件；请先在「运行底座」安装或切回默认 Box64 + Proton"
+            } else {
+                "缺少 Proton x86_64 引擎二进制：${wineBin.absolutePath}"
+            }
+        }
+        val box64Bin = File(imageFsRoot, "usr/bin/box64")
+        if (!useArm64Ec) {
+            require(box64Bin.isFile) { "缺少 Box64 转译器二进制：${box64Bin.absolutePath}" }
+        }
+
+        val env = linkedMapOf<String, String>()
+        env["HOME"] = prefixRoot.absolutePath
+        env["USER"] = "xuser"
+        env["WINEPREFIX"] = winePrefix.absolutePath
+        env["TMPDIR"] = File(imageFsRoot, "usr/tmp").apply { mkdirs() }.absolutePath
+        env["PREFIX"] = File(imageFsRoot, "usr").absolutePath
+        env["DISPLAY"] = ":0"
+        env["PATH"] = "${File(wineRoot, "bin").absolutePath}:${File(imageFsRoot, "usr/bin").absolutePath}:/system/bin"
+        env["LD_LIBRARY_PATH"] = "${File(imageFsRoot, "usr/lib").absolutePath}:/system/lib64"
+        env["XDG_DATA_DIRS"] = File(imageFsRoot, "usr/share").absolutePath
+        env["XDG_CONFIG_DIRS"] = File(imageFsRoot, "usr/etc/xdg").absolutePath
+        env["FONTCONFIG_PATH"] = etcFontsDir.absolutePath
+        env["FONTCONFIG_FILE"] = fontsConfFile.absolutePath
+        env["GST_PLUGIN_PATH"] = File(imageFsRoot, "usr/lib/gstreamer-1.0").absolutePath
+        env["GST_PLUGIN_FEATURE_RANK"] = "ximagesink:3000"
+        env["WINE_GST_NO_GL"] = "1"
+        env["WINE_NO_DUPLICATE_EXPLORER"] = "1"
+        env["WINE_DISABLE_FULLSCREEN_HACK"] = "1"
+        env["ANDROID_SYSVSHM_SERVER"] = File(imageFsRoot, UnixSocketConfig.SYSVSHM_SERVER_PATH).absolutePath
+        env["ANDROID_ALSA_SERVER"] = File(imageFsRoot, UnixSocketConfig.ALSA_SERVER_PATH).absolutePath
+        env["ALSA_CONFIG_PATH"] = "${File(imageFsRoot, "usr/share/alsa/alsa.conf").absolutePath}:" +
+            File(imageFsRoot, "usr/etc/alsa/conf.d/android_aserver.conf").absolutePath
+        env["ALSA_PLUGIN_DIR"] = File(imageFsRoot, "usr/lib/alsa-lib").absolutePath
+        env["WINEDEBUG"] = "err+module,err+dshow,err+seh,fixme-all"
+
+        // Preserve Proton's video/audio pipeline (do NOT force PROTON_VIDEO_CONVERT=0 / PROTON_DEMUX=0)
+
+        // Locale variables for libvnlocale.so + Wine ntdll
+        env.putAll(CjkProfileGenerator.buildLocaleEnvVars(effectiveLocale))
+
+        if (dllOverrides.isNotBlank()) {
+            env["WINEDLLOVERRIDES"] = dllOverrides
+        }
+
+        // LD_PRELOAD: libvnlocale.so (fixes Bionic C.UTF-8 trap for BOTH Box64 and ARM64EC)
+        val preloads = mutableListOf<String>()
+        val vnLocaleSo = File(appContext.applicationInfo.nativeLibraryDir, "libvnlocale.so")
+        if (vnLocaleSo.isFile) preloads.add(vnLocaleSo.absolutePath)
+        val sysvShmSo = File(imageFsRoot, "usr/lib/libandroid-sysvshm.so")
+        if (sysvShmSo.isFile) preloads.add(sysvShmSo.absolutePath)
+        if (preloads.isNotEmpty()) {
+            env["LD_PRELOAD"] = preloads.joinToString(":")
+        }
+
+        // Box64 AVG-stability tuned presets
+        when (request.translatorPreset) {
+            TranslatorPreset.CONSERVATIVE -> {
+                env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
+                env["BOX64_DYNAREC_STRONGMEM"] = "2"
+                env["BOX64_DYNAREC_BIGBLOCK"] = "0"
+                env["BOX64_DYNAREC_FASTNAN"] = "0"
+                env["BOX64_DYNAREC_FASTROUND"] = "0"
+            }
+
+            TranslatorPreset.COMPATIBILITY -> {
+                env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
+                env["BOX64_DYNAREC_STRONGMEM"] = "1"
+                env["BOX64_DYNAREC_BIGBLOCK"] = "1"
+                env["BOX64_DYNAREC_FASTNAN"] = "1"
+                env["BOX64_DYNAREC_FASTROUND"] = "1"
+            }
+
+            TranslatorPreset.PERFORMANCE -> {
+                env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
+                env["BOX64_DYNAREC_STRONGMEM"] = "0"
+                env["BOX64_DYNAREC_BIGBLOCK"] = "2"
+                env["BOX64_DYNAREC_FASTNAN"] = "1"
+                env["BOX64_DYNAREC_FASTROUND"] = "1"
+            }
+        }
+
+        // Assemble command
+        val cmd = mutableListOf<String>()
+        if (!useArm64Ec) {
+            cmd.add(box64Bin.absolutePath)
+        }
+        cmd.add(wineBin.absolutePath)
+        if (request.virtualDesktop) {
+            cmd.add("explorer")
+            cmd.add("/desktop=shell,${request.resolution}")
+        }
+        cmd.add(exeCanon.absolutePath)
+
+        return PreparedLaunchPlan(
+            command = cmd,
+            workingDir = workingDir,
+            environment = env,
+            effectiveLocale = effectiveLocale,
+            wineDllOverrides = dllOverrides,
+            fontsConfPath = fontsConfFile,
+        )
+    }
+
+    fun startSession(
+        request: VnLaunchRequest,
+        surfaceHost: VnDisplaySurfaceHost,
+        onLogLine: (String) -> Unit,
+        onFinished: (VnSessionOutcome) -> Unit,
+    ): ActiveVnSession {
+        if (!activeSessionLock.compareAndSet(false, true)) {
+            error("已有作品正在运行，请先退出当前会话后再启动新作品")
+        }
+
+        var xConnector: XConnectorEpoll? = null
+        var shmConnector: XConnectorEpoll? = null
+        var alsaConnector: XConnectorEpoll? = null
+        var sysVSharedMemory: SysVSharedMemory? = null
+        var surfaceAttached = false
+        var startedProcess: Process? = null
+
+        fun rollbackAllResources() {
+            startedProcess?.let { proc ->
+                terminateProcessBounded(proc)
+            }
+            if (surfaceAttached) {
+                runCatching { surfaceHost.attachXServer(null) }
+                surfaceAttached = false
+            }
+            // Stop X11 consumer BEFORE deleting SysVSHM segments so XServer never reads unmapped SHM
+            runCatching { alsaConnector?.stop() }
+            val xStopped = runCatching { xConnector?.stop() ?: true }.getOrDefault(false)
+            val shmStopped = runCatching { shmConnector?.stop() ?: true }.getOrDefault(false)
+            if (xStopped && shmStopped) {
+                runCatching { sysVSharedMemory?.deleteAllAfterConsumersStopped() }
+                activeSessionLock.set(false)
+            } else {
+                // Defer SHM unmap & session lock release until wedged connectors actually exit
+                val xc = xConnector
+                val sc = shmConnector
+                val shm = sysVSharedMemory
+                Thread({
+                    runCatching { xc?.awaitStop(5_000L) }
+                    runCatching { sc?.awaitStop(5_000L) }
+                    runCatching { shm?.deleteAllAfterConsumersStopped() }
+                    activeSessionLock.set(false)
+                }, "shioribox-deferred-reap").apply { isDaemon = true }.start()
+            }
+        }
+
+        val sessionId = UUID.randomUUID().toString()
+        val plan: PreparedLaunchPlan
+        val xServer: XServer
+        val logFile: File
+        val startedAtMs: Long
+
+        try {
+            val status = runtimeManager.getStatus()
+            require(status.isReadyToLaunch) {
+                "黄金运行底座尚未就绪（缺少：${status.missingRequiredIds.joinToString(", ")}，或尚未初始化容器）"
+            }
+
+            plan = prepareEnvironment(request)
+            val imageFsRoot = runtimeManager.getImageFsRoot().absolutePath
+
+            val screenInfo = runCatching { ScreenInfo(request.resolution) }.getOrDefault(ScreenInfo(1280, 720))
+            xServer = XServer(screenInfo)
+
+            xConnector = XConnectorEpoll(
+                UnixSocketConfig.createSocket(imageFsRoot, UnixSocketConfig.XSERVER_PATH),
+                XClientConnectionHandler(xServer),
+                XClientRequestHandler(),
+            ).apply {
+                initialInputBufferCapacity = 262_144
+                isCanReceiveAncillaryMessages = true
+                start()
+            }
+
+            sysVSharedMemory = SysVSharedMemory()
+            shmConnector = XConnectorEpoll(
+                UnixSocketConfig.createSocket(imageFsRoot, UnixSocketConfig.SYSVSHM_SERVER_PATH),
+                SysVSHMConnectionHandler(sysVSharedMemory),
+                SysVSHMRequestHandler(),
+            ).apply {
+                start()
+            }
+            xServer.setSHMSegmentManager(SHMSegmentManager(sysVSharedMemory))
+
+            alsaConnector = XConnectorEpoll(
+                UnixSocketConfig.createSocket(imageFsRoot, UnixSocketConfig.ALSA_SERVER_PATH),
+                ALSAClientConnectionHandler(),
+                ALSARequestHandler(),
+            ).apply {
+                isMultithreadedClients = true
+                start()
+            }
+
+            surfaceHost.attachXServer(xServer)
+            surfaceAttached = true
+
+            val logsDir = runtimeManager.getLogsDir()
+            DiagnosticBundleBuilder.enforceLogQuota(logsDir)
+            logFile = File(logsDir, "session_${sessionId.take(8)}.log")
+            startedAtMs = System.currentTimeMillis()
+
+            val pb = ProcessBuilder(plan.command)
+                .directory(plan.workingDir)
+                .redirectErrorStream(true)
+            pb.environment().putAll(plan.environment)
+
+            startedProcess = pb.start()
+        } catch (t: Throwable) {
+            rollbackAllResources()
+            throw t
+        }
+
+        val process = startedProcess!!
+        val stopped = AtomicBoolean(false)
+        val logSnippet = StringBuilder()
+
+        fun cleanupServicesOnce() {
+            if (!stopped.compareAndSet(false, true)) return
+            rollbackAllResources()
+        }
+
+        val monitorThread = Thread({
+            var exitCode = -1
+            try {
+                logFile.bufferedWriter().use { writer ->
+                    writer.write("# ShioriBox Session $sessionId | ${request.gameTitle}\n")
+                    writer.write("# WorkDir=${plan.workingDir.absolutePath}\n")
+                    writer.write("# Locale=${plan.effectiveLocale.unixLocale} Overrides=${plan.wineDllOverrides}\n")
+                    BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            writer.write(line)
+                            writer.newLine()
+                            if (logSnippet.length < 32_768) {
+                                logSnippet.append(line).append('\n')
+                            }
+                            onLogLine(line)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                logSnippet.append("ShioriBox launcher error: ").append(t.message).append('\n')
+            } finally {
+                // Always reap direct child process even if log streaming threw
+                exitCode = runCatching {
+                    if (!process.waitFor(2, TimeUnit.SECONDS)) {
+                        terminateProcessBounded(process)
+                    }
+                    process.exitValue()
+                }.getOrDefault(-1)
+
+                val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                cleanupServicesOnce()
+
+                val findings = CrashDoctorEngine.diagnose(
+                    logText = logSnippet.toString(),
+                    context = CrashContext(
+                        exitCode = exitCode,
+                        runDurationMs = durationMs,
+                        activeLocale = plan.effectiveLocale,
+                        wineRuntime = request.wineRuntime,
+                        renderer = request.renderer,
+                        videoSafeMode = request.videoSafeMode,
+                        detectedDisabledHookDlls = request.disabledHookDlls.toList(),
+                    ),
+                )
+                onFinished(
+                    VnSessionOutcome(
+                        sessionId = sessionId,
+                        exitCode = exitCode,
+                        durationMs = durationMs,
+                        logFile = logFile.takeIf { it.isFile },
+                        rawLogSnippet = logSnippet.toString(),
+                        findings = findings,
+                    ),
+                )
+            }
+        }, "shioribox-proc-${sessionId.take(6)}").apply { isDaemon = true }
+        monitorThread.start()
+
+        return object : ActiveVnSession {
+            override val sessionId: String = sessionId
+
+            override fun sendMouseClick(x: Int, y: Int, rightButton: Boolean) {
+                xServer.injectPointerMove(x, y)
+                val btn = if (rightButton) Pointer.Button.BUTTON_RIGHT else Pointer.Button.BUTTON_LEFT
+                xServer.injectPointerButtonPress(btn)
+                xServer.injectPointerButtonRelease(btn)
+            }
+
+            override fun sendMouseScroll(up: Boolean) {
+                val btn = if (up) Pointer.Button.BUTTON_SCROLL_UP else Pointer.Button.BUTTON_SCROLL_DOWN
+                xServer.injectPointerButtonPress(btn)
+                xServer.injectPointerButtonRelease(btn)
+            }
+
+            override fun setCtrlHeld(held: Boolean) {
+                if (held) xServer.injectKeyPress(XKeycode.KEY_CTRL_L)
+                else xServer.injectKeyRelease(XKeycode.KEY_CTRL_L)
+            }
+
+            override fun sendKeyTap(xKeySym: Int) {
+                val keycode = when (xKeySym) {
+                    android.view.KeyEvent.KEYCODE_SPACE -> XKeycode.KEY_SPACE
+                    android.view.KeyEvent.KEYCODE_ENTER -> XKeycode.KEY_ENTER
+                    android.view.KeyEvent.KEYCODE_ESCAPE -> XKeycode.KEY_ESC
+                    else -> XKeycode.KEY_SPACE
+                }
+                xServer.injectKeyPress(keycode)
+                xServer.injectKeyRelease(keycode)
+            }
+
+            override fun stopGracefully() {
+                terminateProcessBounded(process)
+                cleanupServicesOnce()
+            }
+        }
+    }
+
+    private fun terminateProcessBounded(process: Process) {
+        runCatching {
+            if (process.isAlive) {
+                process.destroy()
+                if (!process.waitFor(1200, TimeUnit.MILLISECONDS)) {
+                    process.destroyForcibly()
+                    process.waitFor(800, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+    }
+
+    private fun stageDxvkComponent(
+        dxvkId: String,
+        prefixRoot: File,
+        syswow64Dir: File,
+        system32Dir: File,
+    ) {
+        val baseDir = File(runtimeManager.getComponentsDir(), "dxvk/$dxvkId")
+        require(baseDir.isDirectory) {
+            "已选择 $dxvkId，但尚未在「运行底座」安装该 DXVK 组件；请先安装或切回默认 WineD3D"
+        }
+        val dllNames = listOf("d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
+        val x32Dir = baseDir.walkTopDown().firstOrNull { it.isDirectory && it.name.equals("x32", ignoreCase = true) }
+        val x64Dir = baseDir.walkTopDown().firstOrNull { it.isDirectory && it.name.equals("x64", ignoreCase = true) }
+
+        var stagedCount = 0
+        if (x32Dir != null) {
+            dllNames.forEach { name ->
+                val f = File(x32Dir, name)
+                if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    ArchiveExtractor.safeCopyFileNoFollow(f, prefixRoot, File(syswow64Dir, name))
+                    stagedCount++
+                }
+            }
+        }
+        if (x64Dir != null) {
+            dllNames.forEach { name ->
+                val f = File(x64Dir, name)
+                if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    ArchiveExtractor.safeCopyFileNoFollow(f, prefixRoot, File(system32Dir, name))
+                    stagedCount++
+                }
+            }
+        }
+        // Fallback for flat Winlator .tzst layout (e.g. syswow64 / system32 or root DLLs)
+        if (stagedCount == 0) {
+            dllNames.forEach { name ->
+                findRegularFile(baseDir, name)?.let { f ->
+                    ArchiveExtractor.safeCopyFileNoFollow(f, prefixRoot, File(syswow64Dir, name))
+                    stagedCount++
+                }
+            }
+        }
+        require(stagedCount > 0) {
+            "已安装的 $dxvkId 目录中未找到可用 DXVK DLL（d3d9/d3d11/dxgi），请尝试重新安装"
+        }
+    }
+
+    private fun findRegularFile(dir: File, exactName: String): File? {
+        if (!dir.isDirectory) return null
+        return dir.walkTopDown().firstOrNull {
+            it.name.equals(exactName, ignoreCase = true) &&
+                Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS)
+        }
+    }
+}

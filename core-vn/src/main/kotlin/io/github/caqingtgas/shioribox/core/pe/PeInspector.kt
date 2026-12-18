@@ -1,0 +1,199 @@
+package io.github.caqingtgas.shioribox.core.pe
+
+import io.github.caqingtgas.shioribox.core.model.PeArchitecture
+import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.util.Locale
+
+/**
+ * Inspect on-disk structures only; this does not load the executable or resolve its imports.
+ * See https://learn.microsoft.com/en-us/windows/win32/debug/pe-format.
+ */
+object PeInspector {
+    fun inspect(file: File): PeInspectionResult = guarded {
+        if (!file.isFile) malformed("executable is not a regular file")
+        RandomAccessFile(file, "r").use { parse(DiskSource(it)) }
+    }
+
+    fun inspect(bytes: ByteArray): PeInspectionResult = guarded { parse(ByteSource(bytes)) }
+
+    private inline fun guarded(block: () -> PeInspectionResult): PeInspectionResult = try {
+        block()
+    } catch (e: MalformedPe) {
+        PeInspectionResult(isValidPe = false, errorMessage = e.message)
+    } catch (_: IOException) {
+        PeInspectionResult(isValidPe = false, errorMessage = "unable to read complete PE data")
+    } catch (_: SecurityException) {
+        PeInspectionResult(isValidPe = false, errorMessage = "unable to access executable")
+    }
+
+    private fun parse(source: Source): PeInspectionResult {
+        val dos = source.read(0, 64)
+        checkPe(dos.u16(0) == 0x5a4d, "missing MZ signature")
+        val peOffset = dos.u32(0x3c)
+        checkPe(peOffset >= 64, "invalid e_lfanew")
+        val coff = source.read(peOffset, 24)
+        checkPe(coff.u32(0) == 0x4550L, "missing PE signature")
+        val arch = when (coff.u16(4)) {
+            0x014c -> PeArchitecture.X86_32
+            0x8664 -> PeArchitecture.X86_64
+            0xaa64 -> PeArchitecture.ARM64
+            else -> PeArchitecture.UNKNOWN
+        }
+        val sectionCount = coff.u16(6)
+        checkPe(sectionCount in 1..96, "invalid section count")
+        val optionalSize = coff.u16(20)
+        checkPe(optionalSize >= 2, "missing optional header")
+        val optional = source.read(peOffset + 24, optionalSize)
+        val dirOffset = when (optional.u16(0)) {
+            0x010b -> {
+                checkPe(arch != PeArchitecture.X86_64 && arch != PeArchitecture.ARM64, "machine/PE32 mismatch")
+                96
+            }
+            0x020b -> {
+                checkPe(arch != PeArchitecture.X86_32, "machine/PE32+ mismatch")
+                112
+            }
+            else -> malformed("unrecognized optional header magic")
+        }
+        checkPe(optionalSize >= dirOffset, "truncated optional header")
+        val dirCount = optional.u32(dirOffset - 4)
+        checkPe(dirCount <= (optionalSize - dirOffset) / 8, "truncated data directory table")
+        val headerSize = optional.u32(60)
+        val sectionTableOffset = peOffset + 24 + optionalSize
+        val sectionTableSize = sectionCount * 40
+        checkPe(headerSize >= sectionTableOffset + sectionTableSize && headerSize <= source.size, "invalid SizeOfHeaders")
+        val table = source.read(sectionTableOffset, sectionTableSize)
+        val sections = (0 until sectionCount).map { index ->
+            val base = index * 40
+            Section(
+                table.u32(base + 12), table.u32(base + 8), table.u32(base + 20), table.u32(base + 16)
+            ).also {
+                checkPe(it.rva + it.size <= RVA_SPACE, "section RVA range wraps")
+                if (it.rawSize > 0) {
+                    checkPe(it.rawOffset >= headerSize, "section raw data overlaps headers")
+                    source.checkRange(it.rawOffset, it.rawSize)
+                }
+            }
+        }.filter { it.size > 0 }.sortedBy { it.rva }
+        var previousEnd = headerSize
+        for (s in sections) {
+            checkPe(s.rva >= previousEnd, "ambiguous section RVA ranges")
+            previousEnd = s.rva + s.size
+        }
+        val map = RvaMap(headerSize, sections)
+        fun directory(index: Int): Directory? {
+            if (index >= dirCount) return null
+            val pos = dirOffset + index * 8
+            val rva = optional.u32(pos)
+            val size = optional.u32(pos + 4)
+            if (rva == 0L && size == 0L) return null
+            checkPe(rva != 0L && size != 0L, "incomplete directory #$index")
+            return Directory(map.offset(rva, size), size)
+        }
+
+        val imports = directory(1)?.let { readImports(source, map, it) }.orEmpty()
+        val isDotNet = directory(14)?.let { clr ->
+            checkPe(clr.size >= CLR_HEADER_SIZE, "truncated CLR header")
+            val cb = source.read(clr.offset, 4).u32(0)
+            checkPe(cb >= CLR_HEADER_SIZE && cb <= clr.size, "invalid CLR header size")
+            true
+        } ?: false
+        return PeInspectionResult(
+            isValidPe = true,
+            architecture = arch,
+            isDotNet = isDotNet,
+            importedDlls = imports,
+            requiresVcRedist = imports.any { it.startsWith("msvcp") || it.startsWith("vcruntime") || it.startsWith("msvcr") },
+            requiresD3dx9 = imports.any { it.startsWith("d3dx9_") },
+            usesDirectDraw = "ddraw.dll" in imports,
+            usesDirect3d9 = "d3d9.dll" in imports,
+            usesDirect3d11 = "d3d11.dll" in imports
+        )
+    }
+
+    private fun readImports(source: Source, map: RvaMap, table: Directory): List<String> {
+        val names = linkedSetOf<String>()
+        val byRva = mutableMapOf<Long, String>()
+        val descriptorCount = minOf(table.size / 20, MAX_IMPORTS.toLong() + 1).toInt()
+        // One bounded read even for a malformed Directory.Size advertising gigabytes.
+        val descriptors = source.read(table.offset, descriptorCount * 20)
+        for (i in 0 until descriptorCount) {
+            val p = i * 20
+            if ((0 until 5).all { descriptors.u32(p + it * 4) == 0L }) return names.toList()
+            checkPe(i < MAX_IMPORTS, "import descriptor limit exceeded")
+            val nameRva = descriptors.u32(p + 12)
+            checkPe(nameRva != 0L, "import descriptor has no DLL name")
+            names.add(byRva.getOrPut(nameRva) {
+                val span = map.span(nameRva)
+                val data = source.read(span.offset, minOf(span.size, MAX_DLL_NAME.toLong() + 1).toInt())
+                val end = data.indexOf(0)
+                checkPe(end > 0, "empty or unterminated import DLL name")
+                checkPe((0 until end).all { data[it].toInt() in 32..126 }, "invalid import DLL name")
+                String(data, 0, end, Charsets.US_ASCII).lowercase(Locale.ROOT)
+            })
+        }
+        malformed("import descriptor table has no terminator")
+    }
+
+    private class RvaMap(private val headerSize: Long, private val sections: List<Section>) {
+        fun span(rva: Long): Directory {
+            if (rva < headerSize) return Directory(rva, headerSize - rva)
+            val s = sections.firstOrNull { rva >= it.rva && rva - it.rva < it.rawSize }
+                ?: malformed("RVA has no file-backed bytes")
+            val relative = rva - s.rva
+            return Directory(s.rawOffset + relative, s.rawSize - relative)
+        }
+
+        fun offset(rva: Long, length: Long): Long {
+            val span = span(rva)
+            checkPe(length <= span.size, "directory exceeds file-backed RVA range")
+            return span.offset
+        }
+    }
+
+    private data class Section(val rva: Long, val virtualSize: Long, val rawOffset: Long, val rawSize: Long) {
+        val size: Long get() = maxOf(virtualSize, rawSize)
+    }
+
+    private data class Directory(val offset: Long, val size: Long)
+
+    private interface Source {
+        val size: Long
+        fun read(offset: Long, length: Int): ByteArray
+        fun checkRange(offset: Long, length: Long) {
+            checkPe(offset >= 0 && length >= 0 && offset <= size && length <= size - offset, "truncated or out-of-bounds PE data")
+        }
+    }
+
+    private class ByteSource(private val data: ByteArray) : Source {
+        override val size = data.size.toLong()
+        override fun read(offset: Long, length: Int): ByteArray {
+            checkRange(offset, length.toLong())
+            return data.copyOfRange(offset.toInt(), offset.toInt() + length)
+        }
+    }
+
+    private class DiskSource(private val file: RandomAccessFile) : Source {
+        override val size = file.length()
+        override fun read(offset: Long, length: Int): ByteArray {
+            checkRange(offset, length.toLong())
+            file.seek(offset)
+            return ByteArray(length).also { file.readFully(it) }
+        }
+    }
+
+    private fun ByteArray.u8(at: Int) = this[at].toInt() and 0xff
+    private fun ByteArray.u16(at: Int) = u8(at) or (u8(at + 1) shl 8)
+    private fun ByteArray.u32(at: Int) = u16(at).toLong() or (u16(at + 2).toLong() shl 16)
+    private fun checkPe(condition: Boolean, reason: String) { if (!condition) malformed(reason) }
+    private fun malformed(reason: String): Nothing = throw MalformedPe(reason)
+    private class MalformedPe(reason: String) : RuntimeException(reason)
+
+    private const val RVA_SPACE = 0x1_0000_0000L
+    private const val CLR_HEADER_SIZE = 72L
+    private const val MAX_IMPORTS = 4096
+    private const val MAX_DLL_NAME = 4096
+}

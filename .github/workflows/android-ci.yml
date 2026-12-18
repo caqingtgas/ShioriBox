@@ -1,0 +1,188 @@
+name: Android CI & Release
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shioribox-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Setup Android SDK tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK, Build-Tools, CMake & NDK packages
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
+
+      - name: Run pure-JVM :core-vn unit tests
+        run: ./gradlew :core-vn:test --no-daemon --max-workers=2 --stacktrace
+
+      - name: Run :core-runtime unit tests
+        run: ./gradlew :core-runtime:testDebugUnitTest --no-daemon --max-workers=2 --stacktrace
+
+      - name: Build Debug & Release APKs
+        run: ./gradlew :app:assembleDebug :app:assembleRelease --no-daemon --max-workers=2 --stacktrace
+
+      - name: Verify APK structure, 16 KiB ELF alignment & third-party notices
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tempfile, zipfile
+
+          ndk_readelf = os.path.join(
+              os.environ["ANDROID_HOME"],
+              "ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf",
+          )
+          readelf = ndk_readelf if os.path.isfile(ndk_readelf) else "readelf"
+
+          candidates = [
+              ("debug", "app/build/outputs/apk/debug/app-debug.apk"),
+              ("release-unsigned", "app/build/outputs/apk/release/app-release-unsigned.apk"),
+          ]
+          for variant, path in candidates:
+              apk = pathlib.Path(path)
+              assert apk.is_file(), f"Missing APK: {apk}"
+              with zipfile.ZipFile(apk) as z:
+                  names = set(z.namelist())
+                  for forbidden in (".jks", ".keystore", ".p12", ".pfx", "keystore.properties"):
+                      assert not any(n.lower().endswith(forbidden) for n in names), f"Keystore artifact in {apk}"
+                  assert "lib/arm64-v8a/libvnlocale.so" in names, f"Missing libvnlocale.so in {apk}"
+                  assert "lib/arm64-v8a/libwinlator.so" in names, f"Missing libwinlator.so in {apk}"
+                  assert "lib/arm64-v8a/libvnzstd.so" in names, f"Missing libvnzstd.so in {apk}"
+                  assert "assets/THIRD_PARTY_NOTICES.txt" in names, f"Missing THIRD_PARTY_NOTICES.txt in {apk}"
+
+                  with tempfile.TemporaryDirectory() as td:
+                      so_files = sorted(n for n in names if n.startswith("lib/arm64-v8a/") and n.endswith(".so"))
+                      for so in so_files:
+                          extracted = pathlib.Path(td) / pathlib.Path(so).name
+                          extracted.write_bytes(z.read(so))
+                          out = subprocess.check_output([readelf, "-l", str(extracted)], text=True)
+                          loads = []
+                          relros = []
+                          for ln in out.splitlines():
+                              parts = ln.split()
+                              if not parts:
+                                  continue
+                              if parts[0] == "LOAD":
+                                  va = int(parts[2], 16)
+                                  ms = int(parts[5], 16)
+                                  flg = parts[-2]
+                                  al = int(parts[-1], 16)
+                                  assert al >= 0x4000, f"{so} LOAD alignment {hex(al)} < 0x4000 (16 KiB)"
+                                  loads.append((va, ms, flg, al))
+                              elif parts[0] == "GNU_RELRO":
+                                  relros.append((int(parts[2], 16), int(parts[5], 16)))
+                          assert loads, f"No LOAD segments in {so}"
+                          # Enforce Android 16 KiB GNU_RELRO security check:
+                          # no writable non-RELRO bytes may share a 16 KiB page with GNU_RELRO.
+                          for r_va, r_ms in relros:
+                              if r_ms <= 0:
+                                  continue
+                              r_end = r_va + r_ms
+                              r_start_page = r_va // 0x4000
+                              r_end_page = (r_end - 1) // 0x4000
+                              for va, ms, flg, _ in loads:
+                                  if "W" not in flg or ms <= 0:
+                                      continue
+                                  seg_end = va + ms
+                                  # Writable portion strictly after RELRO end
+                                  w_start = max(va, r_end) if va < r_end else va
+                                  if w_start < seg_end:
+                                      w_start_page = w_start // 0x4000
+                                      assert not (r_start_page <= w_start_page <= r_end_page), (
+                                          f"{so}: 16 KiB GNU_RELRO violation — RELRO [{hex(r_va)}, {hex(r_end)}) "
+                                          f"shares 16 KiB page with writable data at {hex(w_start)}"
+                                      )
+                  print(f"[OK] {variant}: {apk.stat().st_size / 1048576:.2f} MiB, {len(so_files)} arm64 .so libs passed 16 KiB LOAD + RELRO")
+          PY
+
+      - name: Upload built APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShioriBox-APKs-${{ github.sha }}
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/release/app-release-unsigned.apk
+          retention-days: 30
+
+  publish-release:
+    needs: verify-and-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ShioriBox-APKs-${{ github.sha }}
+          path: dist-apks
+
+      - name: Prepare release assets (sign if production secrets are configured)
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p release-assets
+          cp dist-apks/debug/app-debug.apk "release-assets/ShioriBox-${TAG}-preview-debug.apk"
+          cp dist-apks/release/app-release-unsigned.apk "release-assets/ShioriBox-${TAG}-release-unsigned.apk"
+
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
+            APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
+            ZIPALIGN="$(ls -d "$ANDROID_HOME"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -n 1)"
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > release.keystore
+            "$ZIPALIGN" -f -P 16 4 "release-assets/ShioriBox-${TAG}-release-unsigned.apk" aligned.apk
+            "$APKSIGNER" sign \
+              --ks release.keystore \
+              --ks-pass "env:RELEASE_STORE_PASSWORD" \
+              --ks-key-alias "$RELEASE_KEY_ALIAS" \
+              --key-pass "env:RELEASE_KEY_PASSWORD" \
+              --out "release-assets/ShioriBox-${TAG}-release-signed.apk" \
+              aligned.apk
+            "$APKSIGNER" verify --verbose "release-assets/ShioriBox-${TAG}-release-signed.apk"
+            rm -f release.keystore aligned.apk
+          else
+            echo "[ShioriBox] Production signing secrets not configured; publishing clearly labeled preview-debug & release-unsigned APKs."
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*.apk
+          generate_release_notes: true

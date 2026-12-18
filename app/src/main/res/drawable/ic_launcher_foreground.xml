@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist open book + crimson-gold shiori bookmark silhouette -->
+    <path
+        android:fillColor="#1E202B"
+        android:pathData="M24,26 L84,26 Q88,26 88,30 L88,78 Q88,82 84,82 L24,82 Q20,82 20,78 L20,30 Q20,26 24,26 Z" />
+    <path
+        android:fillColor="#2C3040"
+        android:pathData="M26,30 L52,30 L52,78 L26,78 Z" />
+    <path
+        android:fillColor="#252836"
+        android:pathData="M56,30 L82,30 L82,78 L56,78 Z" />
+    <!-- Bookmark ribbon (栞) -->
+    <path
+        android:fillColor="#E5A96D"
+        android:pathData="M61,24 L75,24 L75,66 L68,58 L61,66 Z" />
+    <path
+        android:fillColor="#D97A7E"
+        android:pathData="M65,24 L71,24 L71,54 L68,50 L65,54 Z" />
+    <!-- Subtle book text lines on left page -->
+    <path
+        android:fillColor="#908B82"
+        android:pathData="M31,39 L47,39 L47,42 L31,42 Z M31,47 L45,47 L45,50 L31,50 Z M31,55 L46,55 L46,58 L31,58 Z M31,63 L42,63 L42,66 L31,66 Z" />
+</vector>

@@ -1,0 +1,97 @@
+package io.github.caqingtgas.shioribox.core
+
+import io.github.caqingtgas.shioribox.core.doctor.*
+import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import java.io.RandomAccessFile
+import java.nio.file.Path
+import java.util.zip.ZipFile
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+
+class CrashDoctorTest {
+    @TempDir lateinit var temp: Path
+    private val context = CrashContext(1, 3000, GameLocale.ZH_CN, WineRuntimeMode.ARM64EC_FEX, RendererBackend.DXVK_MODERN,
+        videoSafeMode = false, detectedDisabledHookDlls = listOf("version.dll"))
+
+    @Test
+    fun recognizesSpecificCausesAndOnlyUsesFallbackIfNeeded() {
+        val log = """
+            err:module:import_dll Library MSVCP140.dll needed by "C:\My Folder\Game.exe" not found
+            err:module:import_dll Library d3dx9_43.dll not found
+            0010:err:quartz:filtergraph GStreamer error
+            err:module invalid multibyte sequence (CP932)
+            DXVK error: vkCreateDevice VK_ERROR_INITIALIZATION_FAILED
+            FEX error: unsupported i386 image
+        """.trimIndent()
+        val results = CrashDoctorEngine.diagnose(log, context)
+        assertEquals(setOf(
+            RepairActionType.INSTALL_VC_REDIST, RepairActionType.ENABLE_HOOK_DLLS,
+            RepairActionType.ENABLE_VIDEO_SAFE_MODE, RepairActionType.SWITCH_LOCALE_JP,
+            RepairActionType.SWITCH_DRIVER_SYSTEM, RepairActionType.SWITCH_WINE_WOW64_BOX64,
+            RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE
+        ), results.map { it.actionType }.toSet())
+        assertEquals("缺少 Visual C++ 2015–2022 运行库", results.first().titleZh)
+        assertFalse(results.any { "My Folder" in it.matchedEvidence })
+        val unrevealing = context.copy(detectedDisabledHookDlls = emptyList())
+        assertEquals("early-exit", CrashDoctorEngine.diagnose("", unrevealing).single().ruleId)
+        assertTrue(CrashDoctorEngine.diagnose("", unrevealing.copy(exitCode = 0)).isEmpty())
+        assertFalse(CrashDoctorEngine.diagnose("err:quartz startup error", context.copy(videoSafeMode = true))
+            .any { it.actionType == RepairActionType.ENABLE_VIDEO_SAFE_MODE })
+    }
+
+    @Test
+    fun diagnosticZipKeepsUsefulMetadataButScrubsPrivatePathsAndUnapprovedFields() {
+        val game = "/storage/emulated/0/My Private Folder/SecretGame"
+        val log = """
+            start "$game/game.exe"
+            "Z:\storage\emulated\0\My Private Folder\SecretSet\save.dat"
+            opening /home/alice/Private Notes/some.file
+            "C:\Users\Bob Hidden\AppData\Roaming\slot.sav"
+            url content://com.android.externalstorage.documents/document/primary%3ASecretPhoto
+            Authorization: Bearer a-secret-token
+        """.trimIndent()
+        val zipFile = temp.resolve("diag.zip").toFile()
+        DiagnosticBundleBuilder.createSanitizedZip(zipFile, "session-001",
+            """{"gpuRenderer":"Adreno (TM) 740","androidSdk":35,"locale":"JA_JP","gameDirPath":"$game","privateField":"private text"}""",
+            mapOf("wine.log" to log, "private/session-other.log" to "second line"), game)
+        ZipFile(zipFile).use { zip ->
+            val artifact = zip.entries().toList().associate { entry ->
+                assertFalse(entry.name.contains("private/") || entry.name.startsWith("/"))
+                entry.name to zip.getInputStream(entry).bufferedReader().readText()
+            }
+            val combined = artifact.values.joinToString("\n")
+            for (secret in listOf("My Private Folder", "SecretGame", "SecretSet", "alice", "Bob Hidden", "a-secret-token",
+                "SecretPhoto", "privateField", "private text", "gameDirPath")) assertFalse(secret in combined, secret)
+            assertTrue("<GAME_DIR>/game.exe" in combined)
+            assertTrue("<USER_STORAGE>/..." in combined)
+            assertTrue("Adreno (TM) 740" in artifact.getValue("metadata.json"))
+            assertTrue("session-001" in artifact.getValue("metadata.json"))
+        }
+    }
+
+    @Test
+    fun deletesExpiredLogsThenEvictsOldestUntilWithinQuotaWithoutFollowingLinks() {
+        val now = 1_800_000_000_000L
+        val day = 86_400_000L
+        val logs = temp.resolve("logs").toFile().apply { mkdir() }
+        val expired = logs.resolve("expired.log").apply { writeText("old"); setLastModified(now - 8 * day) }
+        val older = logs.resolve("older/roll.log").apply {
+            parentFile.mkdirs()
+            RandomAccessFile(this, "rw").use { it.setLength(20L * 1024 * 1024) }
+            setLastModified(now - 2 * day)
+        }
+        val newer = logs.resolve("newer.log").apply {
+            RandomAccessFile(this, "rw").use { it.setLength(20L * 1024 * 1024) }
+            setLastModified(now - day)
+        }
+        DiagnosticBundleBuilder.enforceLogQuota(logs, now)
+        assertFalse(expired.exists())
+        assertFalse(older.exists())
+        assertTrue(newer.exists())
+        assertTrue(newer.length() <= DiagnosticBundleBuilder.MAX_TOTAL_LOG_BYTES)
+        assertEquals(7, DiagnosticBundleBuilder.MAX_RETENTION_DAYS)
+    }
+}

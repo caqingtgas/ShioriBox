@@ -1,0 +1,100 @@
+package io.github.caqingtgas.shioribox.core.engine
+
+import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
+import io.github.caqingtgas.shioribox.core.model.GameInspectionReport
+import io.github.caqingtgas.shioribox.core.pe.PeInspector
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.util.Locale
+
+object GameDirectoryScanner {
+    fun discoverExecutables(gameDir: File): List<File> {
+        val gameName = gameDir.name.key()
+        val root = children(gameDir)
+        val dirs = root.filter(::isDirectory)
+        val firstLevels = listOf("bin", "binaries", "win32", "win64", "x64", "x86")
+        val candidates = root.toMutableList()
+        for (dir in dirs) {
+            if (dir.name.key() in firstLevels) {
+                val entries = children(dir)
+                candidates.addAll(entries)
+                candidates.addAll(entries.filter { isDirectory(it) && it.name.key() in firstLevels }.flatMap(::children))
+            } else {
+                // Packaged Unreal games often nest <game>/Binaries/Win64 alongside a stub.
+                val binaries = children(dir).firstOrNull { it.name.equals("binaries", true) && isDirectory(it) }
+                if (binaries != null) candidates.addAll(children(binaries)
+                    .filter { isDirectory(it) && it.name.key() in firstLevels }.flatMap(::children))
+            }
+        }
+        return candidates.filter { it.extension.equals("exe", true) && isFile(it) }
+            .sortedWith(compareByDescending<File> { scoreExecutable(it, gameDir, gameName) }
+                .thenBy { it.relativeTo(gameDir).invariantSeparatorsPath.key() }
+                .thenBy { it.relativeTo(gameDir).invariantSeparatorsPath })
+    }
+
+    fun inspectGame(gameDir: File, executableFile: File, gpuRenderer: String? = null): GameInspectionReport {
+        val actualExe = if (!executableFile.isAbsolute && executableFile.parent == null) File(gameDir, executableFile.path) else executableFile
+        val game = gameDir.canonicalFile
+        val exe = actualExe.canonicalFile
+        require(exe.toPath() != game.toPath() && exe.toPath().startsWith(game.toPath())) { "executable must be inside the game directory" }
+        val pe = PeInspector.inspect(exe)
+        val exeDir = exe.parentFile
+        val rootEngine = EngineFingerprinter.identify(game, pe)
+        val engine = if (exeDir != game) {
+            val nested = EngineFingerprinter.identify(exeDir, pe)
+            if (nested.confidence > rootEngine.confidence) nested else rootEngine
+        } else rootEngine
+        return GameInspectionReport(
+            gameDirPath = gameDir.absolutePath,
+            executableName = exe.name,
+            pe = pe,
+            engine = engine,
+            hookDlls = HookDllScanner.scanDirectory(exeDir),
+            recommendedPreset = AdrenoPresetRouter.recommendPreset(engine, pe, gpuRenderer),
+            detectedCoverRelativePath = (findCover(game) ?: (if (exeDir != game) findCover(exeDir) else null))
+                ?.relativeTo(game)?.invariantSeparatorsPath,
+            detectedSaveSubdirs = listOf(game, exeDir).distinct().flatMap(::saveDirs)
+                .map { it.relativeTo(game).invariantSeparatorsPath }.distinct().sorted()
+        )
+    }
+
+    private fun scoreExecutable(file: File, root: File, gameName: String): Int {
+        val name = file.nameWithoutExtension.key()
+        if (AUXILIARY.any { name.contains(it) } || name.startsWith("setup")) return -100
+        val rootBonus = if (file.parentFile == root) 6 else 0
+        return rootBonus + when {
+            name == gameName -> 40
+            name.endsWith("-win64-shipping") || name.endsWith("-win32-shipping") -> 32
+            name in GAME_EXE_NAMES -> 24
+            name.endsWith("launcher") -> 0
+            else -> 12
+        }
+    }
+
+    private fun findCover(dir: File): File? = children(dir).filter(::isFile)
+        .filter { it.nameWithoutExtension.key() in COVER_NAMES && it.extension.key() in COVER_EXTS }
+        .minWithOrNull(compareBy({ COVER_NAMES.indexOf(it.nameWithoutExtension.key()) },
+            { COVER_EXTS.indexOf(it.extension.key()) }, { it.name }))
+
+    private fun saveDirs(root: File): List<File> = children(root).filter(::isDirectory).flatMap { dir ->
+        when (dir.name.key()) {
+            in SAVE_NAMES -> listOf(dir)
+            "data" -> children(dir).filter { isDirectory(it) && it.name.key() in SAVE_NAMES }
+            else -> emptyList()
+        }
+    }
+
+    private fun File.nameKey() = name.key()
+    private fun String.key() = lowercase(Locale.ROOT)
+    private fun isFile(file: File) = Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)
+    private fun isDirectory(file: File) = Files.isDirectory(file.toPath(), NOFOLLOW_LINKS)
+    private fun children(dir: File) = dir.listFiles().orEmpty().sortedWith(compareBy({ it.nameKey() }, { it.name }))
+    private val AUXILIARY = listOf("unins", "uninstall", "redist", "crashhandler", "crashreport",
+        "crashpad", "dxsetup", "updater", "config", "benchmark", "install", "dotnet", "register")
+    private val GAME_EXE_NAMES = setOf("game", "main", "start", "bgi", "bgi2", "krkr", "krkrz",
+        "siglusengine", "reallive", "advhd", "cs2", "system40", "nscripter", "onscripter")
+    private val COVER_NAMES = listOf("cover", "folder", "icon", "title", "banner")
+    private val COVER_EXTS = listOf("png", "jpg", "jpeg", "webp", "bmp")
+    private val SAVE_NAMES = setOf("save", "saves", "savedata", "save_data", "save data", "userdata", "user_data", "saved games")
+}

@@ -1,0 +1,511 @@
+package io.github.caqingtgas.shioribox.ui.game
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuOpen
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import io.github.caqingtgas.shioribox.ShioriBoxApplication
+import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
+import io.github.caqingtgas.shioribox.data.GameEntryEntity
+import io.github.caqingtgas.shioribox.runtime.ActiveVnSession
+import io.github.caqingtgas.shioribox.runtime.VnDirectTouchView
+import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
+import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+class VnGameActivity : ComponentActivity() {
+
+    private val app by lazy { application as ShioriBoxApplication }
+    private val activeSessionRef = AtomicReference<ActiveVnSession?>(null)
+    private val activityClosed = AtomicBoolean(false)
+    private var touchView: VnDirectTouchView? = null
+    private var currentGame: GameEntryEntity? = null
+    private val launchInProgress = AtomicBoolean(false)
+
+    private val isLaunchingState = mutableStateOf(true)
+    private val launchBannerState = mutableStateOf("正在装配 CJK 字体、区域与兼容环境…")
+    private val crashOutcomeState = mutableStateOf<VnSessionOutcome?>(null)
+    private val ctrlLockedState = mutableStateOf(false)
+    private val precisionModeState = mutableStateOf(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        enterImmersiveMode()
+
+        val gameId = intent.getStringExtra(EXTRA_GAME_ID)
+        if (gameId.isNullOrBlank()) {
+            finish()
+            return
+        }
+
+        val initialSettings = app.preferences.settings.value
+        precisionModeState.value = initialSettings.gestureConfig.precisionTrackpadMode
+
+        setContent {
+            ShioriBoxTheme(themeMode = initialSettings.themeMode) {
+                VnGameScreen(
+                    isLaunching = isLaunchingState.value,
+                    launchBanner = launchBannerState.value,
+                    ctrlLocked = ctrlLockedState.value,
+                    precisionMode = precisionModeState.value,
+                    initialCapsuleExpanded = initialSettings.showCapsuleOnLaunch,
+                    crashOutcome = crashOutcomeState.value,
+                    gameTitle = currentGame?.title ?: "视觉小说",
+                    onTouchViewReady = { view ->
+                        touchView = view
+                        view.updateGestureConfig(initialSettings.gestureConfig)
+                        view.setOnCtrlStateChangedListener { held ->
+                            runOnUiThread { ctrlLockedState.value = held }
+                        }
+                        if (activeSessionRef.get() == null && crashOutcomeState.value == null && !activityClosed.get()) {
+                            launchGameById(gameId, view)
+                        }
+                    },
+                    onRightClick = { touchView?.triggerRightClickCenter() },
+                    onToggleCtrlLock = {
+                        val next = !ctrlLockedState.value
+                        ctrlLockedState.value = next
+                        touchView?.setCtrlSkipLocked(next)
+                    },
+                    onSendSpace = { touchView?.triggerKeyPress(KeyEvent.KEYCODE_SPACE) },
+                    onTogglePrecision = {
+                        val next = !precisionModeState.value
+                        precisionModeState.value = next
+                        val updated = app.preferences.settings.value.gestureConfig.copy(
+                            directTouchEnabled = !next,
+                            precisionTrackpadMode = next,
+                        )
+                        touchView?.updateGestureConfig(updated)
+                    },
+                    onToggleSoftKeyboard = { showSoftKeyboard() },
+                    onSafeExit = { stopAndFinish() },
+                    onApplyRepairAndRetry = { action -> handleRepairAction(gameId, action) },
+                    onExportDiagnostic = { exportDiagnostic(crashOutcomeState.value?.sessionId ?: "crash") },
+                    onDismissCrash = { finish() },
+                )
+            }
+        }
+    }
+
+    private fun launchGameById(gameId: String, view: VnDirectTouchView) {
+        if (!launchInProgress.compareAndSet(false, true)) return
+        lifecycleScope.launch {
+            try {
+                isLaunchingState.value = true
+                crashOutcomeState.value = null
+                launchBannerState.value = "正在校验运行时与 CJK 字体环境…"
+
+                val game = app.repository.getGame(gameId)
+                if (game == null) {
+                    Toast.makeText(this@VnGameActivity, "未找到游戏记录", Toast.LENGTH_SHORT).show()
+                    finish()
+                    return@launch
+                }
+                currentGame = game
+                launchBannerState.value = "正在启动《${game.title}》…"
+
+                val session = withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (activityClosed.get()) return@runCatching null
+                        val request = app.repository.buildLaunchRequest(game)
+                        val started = app.launchOrchestrator.startSession(
+                            request = request,
+                            surfaceHost = view,
+                            onLogLine = { line ->
+                                if (line.contains("wineboot", ignoreCase = true)) {
+                                    runOnUiThread { launchBannerState.value = "正在初始化容器配置…" }
+                                }
+                            },
+                            onFinished = { outcome ->
+                                runOnUiThread {
+                                    activeSessionRef.set(null)
+                                    view.attachSession(null)
+                                    ctrlLockedState.value = false
+                                    isLaunchingState.value = false
+
+                                    lifecycleScope.launch {
+                                        app.repository.recordSession(
+                                            gameId = game.id,
+                                            durationMs = outcome.durationMs,
+                                            exitCode = outcome.exitCode,
+                                            diagnosisTitle = outcome.findings.firstOrNull()?.titleZh,
+                                        )
+                                    }
+
+                                    val abnormal = outcome.exitCode != 0 || outcome.findings.isNotEmpty()
+                                    if (abnormal && outcome.findings.isNotEmpty()) {
+                                        crashOutcomeState.value = outcome
+                                    } else if (!isFinishing && !isDestroyed) {
+                                        finish()
+                                    }
+                                }
+                            },
+                        )
+                        // Publish immediately inside IO block before coroutine cancellation can drop the return value
+                        if (activityClosed.get()) {
+                            started.stopGracefully()
+                            return@runCatching null
+                        }
+                        val previous = activeSessionRef.getAndSet(started)
+                        previous?.let { stopSessionAsync(it) }
+                        if (activityClosed.get()) {
+                            activeSessionRef.getAndSet(null)?.stopGracefully()
+                            return@runCatching null
+                        }
+                        started
+                    }
+                }.getOrElse { err ->
+                    if (!activityClosed.get()) {
+                        Toast.makeText(
+                            this@VnGameActivity,
+                            "启动失败：${err.message ?: "请检查底座状态"}",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        finish()
+                    }
+                    return@launch
+                }
+
+                if (session == null || activityClosed.get()) {
+                    return@launch
+                }
+
+                view.attachSession(session)
+                view.postDelayed({ isLaunchingState.value = false }, 1200L)
+            } finally {
+                launchInProgress.set(false)
+            }
+        }
+    }
+
+    private fun handleRepairAction(gameId: String, action: RepairActionType) {
+        if (action == RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE) {
+            exportDiagnostic(crashOutcomeState.value?.sessionId ?: "repair")
+            return
+        }
+        if (action == RepairActionType.INSTALL_VC_REDIST) {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://aka.ms/vs/17/release/vc_redist.x86.exe"))
+            runCatching { startActivity(intent) }
+            return
+        }
+        lifecycleScope.launch {
+            app.repository.applyRepairAction(gameId, action)
+            val view = touchView ?: return@launch
+            crashOutcomeState.value = null
+            launchGameById(gameId, view)
+        }
+    }
+
+    private fun exportDiagnostic(sessionId: String) {
+        lifecycleScope.launch {
+            val extra = crashOutcomeState.value?.rawLogSnippet?.let { mapOf("last-session.log" to it) }
+                ?: emptyMap()
+            app.repository.exportDiagnosticBundle(sessionId, currentGame, extra)
+                .onSuccess { zip ->
+                    val uri = FileProvider.getUriForFile(
+                        this@VnGameActivity,
+                        "${packageName}.fileprovider",
+                        zip,
+                    )
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "application/zip"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(shareIntent, "分享脱敏诊断包"))
+                }
+                .onFailure {
+                    Toast.makeText(this@VnGameActivity, "导出失败：${it.message}", Toast.LENGTH_SHORT).show()
+                }
+        }
+    }
+
+    private fun showSoftKeyboard() {
+        val v = touchView ?: window.decorView
+        v.requestFocus()
+        WindowInsetsControllerCompat(window, v).show(WindowInsetsCompat.Type.ime())
+    }
+
+    private fun stopSessionAsync(sessionToStop: ActiveVnSession?) {
+        if (sessionToStop == null) return
+        Thread({
+            runCatching { sessionToStop.stopGracefully() }
+        }, "shioribox-stop").apply { isDaemon = true }.start()
+    }
+
+    private fun stopAndFinish() {
+        activityClosed.set(true)
+        val s = activeSessionRef.getAndSet(null)
+        touchView?.attachSession(null)
+        stopSessionAsync(s)
+        finish()
+    }
+
+    override fun onDestroy() {
+        activityClosed.set(true)
+        val s = activeSessionRef.getAndSet(null)
+        touchView?.setOnCtrlStateChangedListener(null)
+        stopSessionAsync(s)
+        super.onDestroy()
+    }
+
+    private fun enterImmersiveMode() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    }
+
+    companion object {
+        private const val EXTRA_GAME_ID = "extra_game_id"
+
+        fun createIntent(context: Context, gameId: String): Intent =
+            Intent(context, VnGameActivity::class.java).putExtra(EXTRA_GAME_ID, gameId)
+    }
+}
+
+@Composable
+private fun VnGameScreen(
+    isLaunching: Boolean,
+    launchBanner: String,
+    ctrlLocked: Boolean,
+    precisionMode: Boolean,
+    initialCapsuleExpanded: Boolean,
+    crashOutcome: VnSessionOutcome?,
+    gameTitle: String,
+    onTouchViewReady: (VnDirectTouchView) -> Unit,
+    onRightClick: () -> Unit,
+    onToggleCtrlLock: () -> Unit,
+    onSendSpace: () -> Unit,
+    onTogglePrecision: () -> Unit,
+    onToggleSoftKeyboard: () -> Unit,
+    onSafeExit: () -> Unit,
+    onApplyRepairAndRetry: (RepairActionType) -> Unit,
+    onExportDiagnostic: () -> Unit,
+    onDismissCrash: () -> Unit,
+) {
+    var capsuleExpanded by remember { mutableStateOf(initialCapsuleExpanded) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A0B0F)),
+    ) {
+        AndroidView(
+            factory = { ctx ->
+                VnDirectTouchView(ctx).also(onTouchViewReady)
+            },
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        // 启动过渡轻遮罩
+        AnimatedVisibility(
+            visible = isLaunching,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Surface(
+                color = Color(0xCC161820),
+                shape = RoundedCornerShape(20.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.5.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = launchBanner,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = Color(0xFFF1EDE6),
+                    )
+                }
+            }
+        }
+
+        // 右上侧极简半透明可折叠悬浮胶囊（严格避开底部字幕框）
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .safeDrawingPadding()
+                .padding(12.dp),
+        ) {
+            if (!capsuleExpanded) {
+                Surface(
+                    onClick = { capsuleExpanded = true },
+                    color = Color(0x881A1C24),
+                    shape = CircleShape,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = "展开快捷胶囊",
+                        tint = Color(0xFFE5A96D),
+                        modifier = Modifier.padding(10.dp).size(20.dp),
+                    )
+                }
+            } else {
+                Surface(
+                    color = Color(0xC8181A22),
+                    shape = RoundedCornerShape(24.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        CapsuleAction(
+                            icon = Icons.AutoMirrored.Rounded.MenuOpen,
+                            label = "菜单",
+                            highlighted = false,
+                            onClick = onRightClick,
+                        )
+                        CapsuleAction(
+                            icon = Icons.Rounded.FastForward,
+                            label = "快进",
+                            highlighted = ctrlLocked,
+                            onClick = onToggleCtrlLock,
+                        )
+                        CapsuleAction(
+                            icon = Icons.Rounded.PlayArrow,
+                            label = "推进",
+                            highlighted = false,
+                            onClick = onSendSpace,
+                        )
+                        CapsuleAction(
+                            icon = if (precisionMode) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                            label = if (precisionMode) "触控板" else "直触",
+                            highlighted = precisionMode,
+                            onClick = onTogglePrecision,
+                        )
+                        CapsuleAction(
+                            icon = Icons.Rounded.Keyboard,
+                            label = "键盘",
+                            highlighted = false,
+                            onClick = onToggleSoftKeyboard,
+                        )
+                        IconButton(onClick = { capsuleExpanded = false }) {
+                            Icon(
+                                Icons.Rounded.Tune,
+                                contentDescription = "收起胶囊",
+                                tint = Color(0xFFA9A39A),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        IconButton(onClick = onSafeExit) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "安全退出",
+                                tint = Color(0xFFF28B82),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 闪退自动诊断弹窗
+        if (crashOutcome != null && crashOutcome.findings.isNotEmpty()) {
+            CrashDoctorDialog(
+                gameTitle = gameTitle,
+                exitCode = crashOutcome.exitCode,
+                findings = crashOutcome.findings,
+                onApplyRepairAndRetry = onApplyRepairAndRetry,
+                onExportDiagnostic = onExportDiagnostic,
+                onDismiss = onDismissCrash,
+            )
+        }
+    }
+}
+
+@Composable
+private fun CapsuleAction(
+    icon: ImageVector,
+    label: String,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        color = if (highlighted) Color(0x66E5A96D) else Color.Transparent,
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (highlighted) Color(0xFFFFDFC0) else Color(0xFFF1EDE6),
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (highlighted) Color(0xFFFFDFC0) else Color(0xFFC8C2B8),
+            )
+        }
+    }
+}

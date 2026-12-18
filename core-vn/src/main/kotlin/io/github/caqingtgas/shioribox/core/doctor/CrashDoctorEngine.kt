@@ -1,0 +1,149 @@
+package io.github.caqingtgas.shioribox.core.doctor
+
+import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+
+object CrashDoctorEngine {
+    private val vc = Regex("""\b(?:msvcp|vcruntime|msvcr)[a-z0-9_]*\.dll\b""", RegexOption.IGNORE_CASE)
+    private val dx9 = Regex("""\bd3dx9_[a-z0-9_]+\.dll\b""", RegexOption.IGNORE_CASE)
+    private val missing = Regex("""(?i)\b(?:import_dll|not found|missing|cannot (?:find|load)|could not (?:find|load)|failed to (?:open|load)|unresolved)\b""")
+    private val failure = Regex("""(?i)(?:\berr:|\b(?:error|fail(?:ed|ure)?|crash(?:ed)?|fatal|unsupported|exception|segfault|cannot|could not|not found|abort(?:ed)?)\b|\b(?:VK_ERROR_[A-Z_]+|c0000135|c0000005|0x800402[0-9a-f]{2})\b)""")
+    private val video = Regex("""(?i)\b(?:directshow|dshow|quartz|winegstreamer|gstreamer|mfplat|media foundation|lav(?:video|splitter|audio))\b""")
+    private val graphics = Regex("""(?i)\b(?:Vulkan|DXVK|Turnip|vkCreateInstance|vkCreateDevice|freedreno|VK_ERROR_[A-Z_]+)\b""")
+    private val driverError = Regex("""(?i)\b(?:turnip|freedreno|vkCreateInstance|vkCreateDevice|VK_ERROR_(?:INCOMPATIBLE_DRIVER|INITIALIZATION_FAILED|DEVICE_LOST)|no (?:suitable )?(?:physical )?device)\b""")
+    private val localeError = Regex("""(?i)(?:invalid (?:byte|character|multibyte)(?: sequence)?|illegal (?:byte|character|multibyte) sequence|invalid (?:file ?name|path)|(?:code ?page|shift[- ]?jis|CP932|CP936|CP950|locale).{0,44}(?:mismatch|not supported|fail|invalid|wrong)|(?:failed to (?:open|find)|no such file).{0,200}[\u0080-\uFFFF]|乱码|文字化け|\uFFFD)""")
+    private val wantsJapanese = Regex("""(?i)\b(?:cp932|shift[-_ ]?jis|ja[_-]JP|932)\b|[\u3040-\u30ff]""")
+    private val x86 = Regex("""(?i)\b(?:i[3-6]86|x86(?![_-]?64)|32[- ]?bit|win32|wow64|PE32(?!\+))\b""")
+    private val translator = Regex("""(?i)\b(?:ARM64EC|FEX(?:Core)?|WOWBox64|STATUS_INVALID_IMAGE_FORMAT|c000007b)\b""")
+
+    fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
+        val evidence = logText.lineSequence().map { it.take(4096) }.filter(String::isNotBlank)
+        val earlyAbort = context.exitCode != 0 && context.runDurationMs in 0..15_000
+        val findings = mutableListOf<DiagnosticFinding>()
+        fun find(
+            id: String, severity: DiagnosisSeverity, title: String, explanation: String, label: String,
+            action: RepairActionType, line: String
+        ) {
+            findings.add(DiagnosticFinding(id, severity, title, explanation, label, action, scrubSensitivePaths(line).take(400)))
+        }
+        evidence.firstOrNull { vc.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
+            val dll = vc.find(line)?.value.orEmpty()
+            val is14 = Regex("""(?i)(?:msvcp|msvcr|vcruntime)14\d""").containsMatchIn(dll)
+            find("missing-vc-redist", DiagnosisSeverity.HIGH,
+                if (is14) "缺少 Visual C++ 2015–2022 运行库" else "缺少 Visual C++ 运行库",
+                "程序找不到 $dll。按游戏位数从微软官方安装对应运行库后再试。",
+                "查看安装指引", RepairActionType.INSTALL_VC_REDIST, line)
+        }
+        evidence.firstOrNull { dx9.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
+            val dll = dx9.find(line)?.value.orEmpty()
+            find("missing-d3dx9", DiagnosisSeverity.HIGH, "缺少旧版 DirectX 9 组件",
+                "程序找不到 $dll。切换渲染后端不会补齐该文件，请用游戏自带或官方 DirectX 安装程序补装；也可导出日志定位。",
+                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+        }
+        if (context.detectedDisabledHookDlls.isNotEmpty() && context.exitCode != 0) {
+            val safeNames = context.detectedDisabledHookDlls.mapNotNull { name ->
+                name.takeIf { Regex("""(?i)[a-z0-9_.-]{1,80}""").matches(it) }
+            }.sorted().distinct()
+            find("disabled-hook-dlls", DiagnosisSeverity.MEDIUM, "同目录的外挂补丁尚未启用",
+                "如这款游戏依赖汉化或兼容补丁，可以启用已识别的同目录代理库后重试。",
+                "启用外挂 DLL", RepairActionType.ENABLE_HOOK_DLLS, safeNames.joinToString("、"))
+        }
+        if (!context.videoSafeMode && earlyAbort) evidence.firstOrNull {
+            video.containsMatchIn(it) && failure.containsMatchIn(it)
+        }?.let { line ->
+            find("op-video-decode", DiagnosisSeverity.HIGH, "片头过场视频解码异常",
+                "游戏在初始化视频时退出。开启视频安全模式再试，游戏原文件不会被改动。",
+                "开启视频安全模式", RepairActionType.ENABLE_VIDEO_SAFE_MODE, line)
+        }
+        if (context.exitCode != 0) evidence.firstOrNull { localeError.containsMatchIn(it) }?.let { line ->
+            val useJp = when {
+                context.activeLocale == GameLocale.JA_JP -> false
+                wantsJapanese.containsMatchIn(line) -> true
+                context.activeLocale in listOf(GameLocale.ZH_TW, GameLocale.EN_US) -> false
+                else -> true
+            }
+            find("locale-or-path", DiagnosisSeverity.MEDIUM, "疑似区域编码或游戏路径不兼容",
+                "尝试${if (useJp) "日区" else "简体中文"}重试。若仍找不到文件，可先把游戏移到较短、仅含英文字母和数字的目录。",
+                if (useJp) "切换到日区" else "切换到简体中文",
+                if (useJp) RepairActionType.SWITCH_LOCALE_JP else RepairActionType.SWITCH_LOCALE_ZH_CN, line)
+        }
+        if (context.exitCode != 0) evidence.firstOrNull {
+            graphics.containsMatchIn(it) && failure.containsMatchIn(it)
+        }?.let { line ->
+            val system = driverError.containsMatchIn(line) || context.renderer == RendererBackend.WINED3D
+            find("graphics-init", DiagnosisSeverity.HIGH, "图形驱动或渲染后端初始化失败",
+                if (system) "改用设备原生 Vulkan 驱动重试，避开当前驱动兼容问题。"
+                else "改用 WineD3D 重试，避开当前 DXVK 初始化问题。",
+                if (system) "使用系统驱动" else "切换到 WineD3D",
+                if (system) RepairActionType.SWITCH_DRIVER_SYSTEM else RepairActionType.SWITCH_RENDERER_WINED3D, line)
+        }
+        if (context.wineRuntime == WineRuntimeMode.ARM64EC_FEX && context.exitCode != 0) {
+            val bit = evidence.firstOrNull { x86.containsMatchIn(it) }
+            val transFail = evidence.firstOrNull { translator.containsMatchIn(it) && failure.containsMatchIn(it) }
+            if (bit != null && (transFail != null || earlyAbort)) {
+                find("x86-translation", DiagnosisSeverity.HIGH, "当前运行时与 32 位游戏可能不兼容",
+                    "对老旧 32 位游戏，WoW64 + Box64 是更稳妥的默认选项。",
+                    "切换到 WoW64 + Box64", RepairActionType.SWITCH_WINE_WOW64_BOX64, transFail ?: bit)
+            }
+        }
+        if (context.exitCode != 0) evidence.firstOrNull {
+            it.contains("import_dll", ignoreCase = true) && missing.containsMatchIn(it) &&
+                !vc.containsMatchIn(it) && !dx9.containsMatchIn(it) && !video.containsMatchIn(it)
+        }?.let { line ->
+            find("missing-import-dll", DiagnosisSeverity.HIGH, "缺少游戏依赖的 DLL",
+                "程序启动时没找到一个依赖库。先确认游戏文件齐全，再用脱敏日志核对缺失项。",
+                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+        }
+        if (findings.isEmpty() && earlyAbort) {
+            val line = evidence.firstOrNull(failure::containsMatchIn) ?: "exitCode=${context.exitCode}, durationMs=${context.runDurationMs}"
+            find("early-exit", DiagnosisSeverity.INFO, "游戏启动后很快退出",
+                "日志没有足够信息定位原因。导出脱敏诊断包便于定位问题。",
+                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+        }
+        return findings.sortedBy { it.severity.ordinal }
+    }
+
+    fun scrubSensitivePaths(logText: String, gameDirPath: String? = null): String {
+        var result = logText
+        val game = gameDirPath?.trim()?.trimEnd('/', '\\')
+        if (!game.isNullOrEmpty() && game.length > 2) {
+            val gamePath = game.replace('\\', '/')
+            val segments = gamePath.split('/').filter(String::isNotEmpty)
+            val flexible = segments.joinToString(SLASH) { Regex.escape(it) }
+            val rooted = if (gamePath.startsWith('/')) "(?:[a-z]:)?$SLASH$flexible" else flexible
+            val knownGame = Regex("""(?i)(?<![\w./\\])$rooted(?=$SLASH|["'\s,;)\]}]|$)(?:$SLASH([^"'\r\n\t,;<>|]+))?""")
+            result = knownGame.replace(result) { match ->
+                val tail = match.groups[1]?.value.orEmpty()
+                val simpleExe = Regex("""(?i)^[\w.-]{1,100}\.exe(?=$|[ )\]}])""").find(tail)?.value
+                when {
+                    simpleExe != null -> "<GAME_DIR>/$simpleExe"
+                    tail.isNotEmpty() -> "<GAME_DIR>/..."
+                    else -> "<GAME_DIR>"
+                }
+            }
+        }
+        result = privateUri.replace(result, "<PRIVATE_URI>")
+        result = storage.replace(result, "<USER_STORAGE>/...")
+        result = privatePosix.replace(result, "<PRIVATE_PATH>/...")
+        result = windowsDrive.replace(result, "<PRIVATE_PATH>/...")
+        result = unc.replace(result, "<PRIVATE_PATH>/...")
+        result = genericPosix.replace(result, "<PRIVATE_PATH>/...")
+        result = urlCredentials.replace(result, "$1<REDACTED>@")
+        result = bearer.replace(result, "Bearer <REDACTED>")
+        return secretAssignment.replace(result, "$1<REDACTED>")
+    }
+
+    // One or two backslashes: Wine paths can arrive in ordinary logs or JSON-escaped logs.
+    private const val SLASH = """(?:/|\\{1,2})"""
+    private const val TAIL = """[^"'\r\n\t,;<>|]*"""
+    private val privateUri = Regex("""(?i)\b(?:content|file):/{2,3}$TAIL""")
+    private val storage = Regex("""(?i)(?:file:/{2,3})?(?:[a-z]:)?$SLASH(?:storage|sdcard|mnt$SLASH(?:user|media_rw|runtime|sdcard))(?=$SLASH|["'\s,;]|$)$TAIL""")
+    private val privatePosix = Regex("""(?i)(?:file:/{2,3})?(?:[a-z]:)?$SLASH(?:home|users|data|root|private|var|tmp|run${SLASH}media)(?=$SLASH|["'\s,;]|$)$TAIL""")
+    private val windowsDrive = Regex("""(?i)(?<![\w])([a-z]:$SLASH)$TAIL""")
+    private val unc = Regex("""(?<!\\)\\{2,4}[^"'\s\\]+\\{1,2}$TAIL""")
+    private val genericPosix = Regex("""(?<![\w.:/<>])/(?!/)[\p{L}\d._~-]+/(?![.\s"']|$)$TAIL""")
+    private val urlCredentials = Regex("""(?i)(https?://)[^/\s"']+:[^/@\s"']+@""")
+    private val bearer = Regex("""(?i)\bbearer[ \t]+[a-z0-9_~+/=-]+""")
+    private val secretAssignment = Regex("""(?i)(\b(?:access[_-]?token|refresh[_-]?token|api[_-]?key|password|authorization|cookie)\b["']?\s*[:=]\s*)[^,\r\n;<>]+""")
+}

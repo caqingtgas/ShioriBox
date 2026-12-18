@@ -1,0 +1,3 @@
+-keep class com.winlator.cmod.** { *; }
+-keep class io.github.caqingtgas.shioribox.runtime.** { *; }
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod

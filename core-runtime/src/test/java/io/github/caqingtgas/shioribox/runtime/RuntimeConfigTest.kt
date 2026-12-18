@@ -1,0 +1,216 @@
+package io.github.caqingtgas.shioribox.runtime
+
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+
+class RuntimeConfigTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun defaultTouchGestureConfigEnablesVisualNovelGestures() {
+        val config = TouchGestureConfig()
+        assertTrue(config.directTouchEnabled)
+        assertTrue(config.twoFingerTapRightClick)
+        assertTrue(config.twoFingerVerticalScroll)
+        assertTrue(config.longPressCtrlSkip)
+        assertFalse(config.precisionTrackpadMode)
+        assertEquals(450L, config.longPressThresholdMs)
+    }
+
+    @Test
+    fun runtimeInstallStatusReportsMissingRequiredAccurately() {
+        val status = RuntimeInstallStatus(
+            isReadyToLaunch = false,
+            installedIds = setOf("noto-sans-cjk"),
+            missingRequiredIds = listOf("bionic-imagefs", "proton-10.0-4-x86_64", "box64-0.4.4"),
+            imageFsVersion = null,
+            wineBinaryPath = null,
+            box64BinaryPath = null,
+            notoFontInstalled = true,
+            lavFiltersInstalled = false,
+        )
+        assertFalse(status.isReadyToLaunch)
+        assertTrue(status.notoFontInstalled)
+        assertEquals(3, status.missingRequiredIds.size)
+    }
+
+    @Test
+    fun sanitizeDisplayNameStripsPathSeparators() {
+        assertEquals("evil.bin", ArchiveExtractor.sanitizeDisplayName("../../data/data/evil.bin"))
+        assertEquals("runtime_package.bin", ArchiveExtractor.sanitizeDisplayName(".."))
+        assertEquals("pack.shioripack", ArchiveExtractor.sanitizeDisplayName("C:\\tmp\\pack.shioripack"))
+    }
+
+    @Test
+    fun validateFlatFileNameRejectsSubpathsAndTraversal() {
+        assertEquals("imagefs.tar.zst", ArchiveExtractor.validateFlatFileName("imagefs.tar.zst"))
+        val badNames = listOf("../secret", "sub/file.tar", "a\\b", "..", ".", "")
+        for (bad in badNames) {
+            try {
+                ArchiveExtractor.validateFlatFileName(bad)
+                fail("Expected SecurityException for $bad")
+            } catch (_: SecurityException) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    fun extractTarSafelyAllowsInternalAndAndroidSysLibSymlinks() {
+        val tarFile = tempFolder.newFile("valid.tar")
+        val destDir = tempFolder.newFolder("dest_valid")
+        TarArchiveOutputStream(FileOutputStream(tarFile)).use { tos ->
+            val targetEntry = TarArchiveEntry("usr/lib/libfoo.so.1")
+            val content = "hello".toByteArray()
+            targetEntry.size = content.size.toLong()
+            tos.putArchiveEntry(targetEntry)
+            tos.write(content)
+            tos.closeArchiveEntry()
+
+            val relLink = TarArchiveEntry("usr/lib/libfoo.so", TarArchiveEntry.LF_SYMLINK)
+            relLink.linkName = "libfoo.so.1"
+            tos.putArchiveEntry(relLink)
+            tos.closeArchiveEntry()
+
+            val sysLink = TarArchiveEntry("usr/lib/libc.so", TarArchiveEntry.LF_SYMLINK)
+            sysLink.linkName = "/system/lib64/libc.so"
+            tos.putArchiveEntry(sysLink)
+            tos.closeArchiveEntry()
+
+            val hardLink = TarArchiveEntry("usr/lib/libfoo_hard.so", TarArchiveEntry.LF_LINK)
+            hardLink.linkName = "usr/lib/libfoo.so.1"
+            tos.putArchiveEntry(hardLink)
+            tos.closeArchiveEntry()
+        }
+
+        ArchiveExtractor.extractTarSafely(tarFile, destDir)
+
+        assertTrue(Files.isSymbolicLink(File(destDir, "usr/lib/libfoo.so").toPath()))
+        assertTrue(Files.isSymbolicLink(File(destDir, "usr/lib/libc.so").toPath()))
+        assertEquals("hello", File(destDir, "usr/lib/libfoo_hard.so").readText())
+    }
+
+    @Test
+    fun extractTarSafelyRejectsEscapingSymlinkAndArbitraryAbsoluteSymlink() {
+        val escapeTar = tempFolder.newFile("escape_rel.tar")
+        TarArchiveOutputStream(FileOutputStream(escapeTar)).use { tos ->
+            val bad = TarArchiveEntry("usr/bad", TarArchiveEntry.LF_SYMLINK)
+            bad.linkName = "../../outside.txt"
+            tos.putArchiveEntry(bad)
+            tos.closeArchiveEntry()
+        }
+        try {
+            ArchiveExtractor.extractTarSafely(escapeTar, tempFolder.newFolder("dest_escape_rel"))
+            fail("Expected SecurityException for escaping relative symlink")
+        } catch (_: SecurityException) {
+            // expected
+        }
+
+        val absTar = tempFolder.newFile("escape_abs.tar")
+        TarArchiveOutputStream(FileOutputStream(absTar)).use { tos ->
+            val bad = TarArchiveEntry("usr/etc/passwd", TarArchiveEntry.LF_SYMLINK)
+            bad.linkName = "/etc/passwd"
+            tos.putArchiveEntry(bad)
+            tos.closeArchiveEntry()
+        }
+        try {
+            ArchiveExtractor.extractTarSafely(absTar, tempFolder.newFolder("dest_escape_abs"))
+            fail("Expected SecurityException for arbitrary absolute symlink")
+        } catch (_: SecurityException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun safeWriteTextNoFollowRejectsSymlinkParentDir() {
+        val root = tempFolder.newFolder("nofollow_root")
+        val outside = tempFolder.newFolder("nofollow_outside")
+        val linkDir = File(root, "etc")
+        Files.createSymbolicLink(linkDir.toPath(), outside.toPath())
+
+        try {
+            ArchiveExtractor.safeWriteTextNoFollow(root, File(linkDir, "fonts.conf"), "test")
+            fail("Expected SecurityException when parent is a symlink")
+        } catch (_: SecurityException) {
+            // expected
+        }
+        assertFalse(File(outside, "fonts.conf").exists())
+    }
+
+    @Test
+    fun extractTarSafelyRejectsChainedMultiHopSymlinkEscapeAndHardlinkThroughSymlinkParent() {
+        val chainedTar = tempFolder.newFile("chained_escape.tar")
+        TarArchiveOutputStream(FileOutputStream(chainedTar)).use { tos ->
+            // usr/sub/up -> ../.. (lands on root)
+            val hop1 = TarArchiveEntry("usr/sub/up", TarArchiveEntry.LF_SYMLINK)
+            hop1.linkName = "../.."
+            tos.putArchiveEntry(hop1)
+            tos.closeArchiveEntry()
+
+            // usr/sub/escape -> up/.. (lexically resolves to usr/sub/.. == usr, but via hop1 resolves to root/.. == OUTSIDE!)
+            val hop2 = TarArchiveEntry("usr/sub/escape", TarArchiveEntry.LF_SYMLINK)
+            hop2.linkName = "up/.."
+            tos.putArchiveEntry(hop2)
+            tos.closeArchiveEntry()
+        }
+        try {
+            ArchiveExtractor.extractTarSafely(chainedTar, tempFolder.newFolder("dest_chained"))
+            fail("Expected SecurityException for multi-hop symlink chain escape")
+        } catch (_: SecurityException) {
+            // expected
+        }
+
+        val hardlinkThroughSymTar = tempFolder.newFile("hardlink_sym_parent.tar")
+        TarArchiveOutputStream(FileOutputStream(hardlinkThroughSymTar)).use { tos ->
+            val realFile = TarArchiveEntry("real/a.txt")
+            val data = "secret".toByteArray()
+            realFile.size = data.size.toLong()
+            tos.putArchiveEntry(realFile)
+            tos.write(data)
+            tos.closeArchiveEntry()
+
+            val dirSym = TarArchiveEntry("alias", TarArchiveEntry.LF_SYMLINK)
+            dirSym.linkName = "real"
+            tos.putArchiveEntry(dirSym)
+            tos.closeArchiveEntry()
+
+            val hardLink = TarArchiveEntry("copy.txt", TarArchiveEntry.LF_LINK)
+            hardLink.linkName = "alias/a.txt"
+            tos.putArchiveEntry(hardLink)
+            tos.closeArchiveEntry()
+        }
+        try {
+            ArchiveExtractor.extractTarSafely(hardlinkThroughSymTar, tempFolder.newFolder("dest_hl_sym"))
+            fail("Expected SecurityException when hardlink target traverses symlink parent")
+        } catch (_: SecurityException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun deleteRecursivelyNoFollowDoesNotDeleteTargetOutsideSymlink() {
+        val staging = tempFolder.newFolder("staging_del")
+        val external = tempFolder.newFolder("external_keep")
+        val sentinel = File(external, "keep_me.txt").apply { writeText("intact") }
+        Files.createSymbolicLink(File(staging, "ext_link").toPath(), external.toPath())
+
+        ArchiveExtractor.deleteRecursivelyNoFollow(staging)
+
+        assertFalse(staging.exists())
+        assertTrue(sentinel.isFile)
+        assertEquals("intact", sentinel.readText())
+    }
+}

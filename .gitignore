@@ -1,0 +1,47 @@
+# Build & IDE
+.gradle/
+.kotlin/
+.cxx/
+*/.cxx/
+build/
+*/build/
+.idea/
+*.iml
+local.properties
+*.keystore
+*.jks
+*.apk
+*.aab
+
+# Native / Container / Rootfs artifacts (large binaries & generated images)
+rootfs/
+artifacts/
+prebuilt/
+out/
+dist/
+*.tar.xz
+*.tar.zst
+*.tar.gz
+*.txz
+*.tzst
+*.obb
+*.wcp
+
+# Local temp & caches
+.cache/
+.tmp/
+tmp/
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+node_modules/
+
+# Local test games or private user files (never commit game assets)
+games/
+samples/local/
+.env
+.env.*
+keystore.properties
+*.shioripack
+*.vnsave.zip

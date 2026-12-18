@@ -1,0 +1,80 @@
+package io.github.caqingtgas.shioribox.core.manifest
+
+/** Pinned open-source runtime artifacts; no Microsoft redistributables or game data. */
+object RuntimeCatalog {
+    fun defaultComponents(): List<RuntimeComponentSpec> = listOf(
+        // Parts are concatenated in order, then verified against the full imagefs digest.
+        RuntimeComponentSpec(
+            "bionic-imagefs", RuntimeComponentType.IMAGEFS, "Bionic 容器底座", "imagefs-v2", true,
+            listOf(
+                "https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/main/imagefs.tar.zst.00",
+                "https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/main/imagefs.tar.zst.01",
+            ),
+            "7838756e6a05c91afff68f4bf12aa2780f815877753f8dd354e203e99b9caf8a", 193_425_249L, "LicenseRef-ImageFS-Open-Source-Aggregate", "split-tar-zst"
+        ),
+        RuntimeComponentSpec(
+            "proton-10.0-4-x86_64", RuntimeComponentType.WINE_PROTON, "Proton 10.0-4 x86_64 WoW64", "10.0-4", true,
+            listOf(
+                "https://downloads.gamenative.app/proton-10.0-4-x86_64.wcp",
+            ),
+            "36a21542e053cf035b5d87aeeef4fb27a207a850d49001ea29e74ea41da97a1b", 200_296_768L, "LGPL-2.1-or-later", "wcp"
+        ),
+        // Upstream Zstandard repackage of the 11.0-7 .wcp.xz, preserving its TAR payload.
+        RuntimeComponentSpec(
+            "proton-wine-11.0-7-arm64ec", RuntimeComponentType.WINE_PROTON, "Proton Wine 11.0-7 ARM64EC", "11.0-7", false,
+            listOf(
+                "https://github.com/stevenmx2/winlator-imagefs-v2/releases/download/proton11-zstd22-58ce04c/proton-11.0-7-arm64ec.tar.zst",
+            ),
+            "0f53fcbc0517a106b37c243eae68648c292932b5c540611ac02dcc0fff4673fb", 108_041_859L, "LGPL-2.1-or-later", "tar-zst"
+        ),
+        RuntimeComponentSpec(
+            "box64-0.4.4", RuntimeComponentType.BOX64, "Box64 0.4.4 Bionic", "0.4.4", true,
+            listOf(
+                "https://downloads.gamenative.app/box64-0.4.4.wcp",
+            ),
+            "2114616740833aebe8cf36a8406a3086db973b2fd389a25102f6ff5c4281d653", 3_653_712L, "MIT", "wcp"
+        ),
+        RuntimeComponentSpec(
+            "noto-sans-cjk", RuntimeComponentType.FONT_CJK, "Noto Sans CJK 全字形字体", "Sans 2.004", true,
+            listOf(
+                "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTC/NotoSansCJK-Regular.ttc",
+            ),
+            "b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a", 19_484_784L, "OFL-1.1", "ttc"
+        ),
+        RuntimeComponentSpec(
+            "lavfilters-0.79.2-x86", RuntimeComponentType.LAV_FILTERS, "LAV Filters 0.79.2 x86", "0.79.2", true,
+            listOf(
+                "https://github.com/Nevcairiel/LAVFilters/releases/download/0.79.2/LAVFilters-0.79.2-x86.zip",
+            ),
+            "489fa876fd160f7ebaf7f0f3d776bac37e510ca8db1a051ce604eea08b2cebae", 10_900_989L, "GPL-2.0-or-later", "zip"
+        ),
+        RuntimeComponentSpec(
+            "cnc-ddraw", RuntimeComponentType.CNC_DDRAW, "cnc-ddraw 经典 2D 兼容", "7.1.0.0", false,
+            listOf(
+                "https://github.com/FunkyFr3sh/cnc-ddraw/releases/download/v7.1.0.0/cnc-ddraw.zip",
+            ),
+            "0b13ab89a64c9918189b1dadd449ef6ed3cb3b7b19cabd96d8adbd95505bb908", 2_688_079L, "MIT", "zip"
+        ),
+        RuntimeComponentSpec(
+            "dxvk-1.11.1-sarek", RuntimeComponentType.DXVK, "DXVK 1.11.1 Sarek", "1.11.1-sarek", false,
+            listOf(
+                "https://raw.githubusercontent.com/utkarshdalal/GameNative/master/app/src/main/assets/dxwrapper/dxvk-1.11.1-sarek.tzst",
+            ),
+            "ce37f7d779e1f9ec51bc01997a7bedc31ad5e5c16f96c26840f9389f034fe3f2", 3_645_431L, "Zlib", "tar-zst"
+        ),
+        RuntimeComponentSpec(
+            "dxvk-2.4.1", RuntimeComponentType.DXVK, "DXVK 2.4.1", "2.4.1", false,
+            listOf(
+                "https://github.com/doitsujin/dxvk/releases/download/v2.4.1/dxvk-2.4.1.tar.gz",
+            ),
+            "7b23db4e1386b5d9a3ec0d83daa8b06096b758639185c11a673373a5ae478d54", 9_276_868L, "Zlib", "tar-gz"
+        ),
+        RuntimeComponentSpec(
+            "turnip", RuntimeComponentType.TURNIP, "Mesa Turnip Vulkan 驱动", "26.08.28", false,
+            listOf(
+                "https://github.com/The412Banner/winlator-contents/releases/download/rutabaga-drivers-v1/Rutabaga-26.08.28.zip",
+            ),
+            "1a24b144cec7eef905060599b4e0db34a64c1ecafcfb5e75c6d2f22dca0ab3b7", 3_078_142L, "MIT", "zip"
+        ),
+    )
+}
