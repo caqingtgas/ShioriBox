@@ -40,6 +40,13 @@ class CrashDoctorTest {
         assertTrue(CrashDoctorEngine.diagnose("", unrevealing.copy(exitCode = 0)).isEmpty())
         assertFalse(CrashDoctorEngine.diagnose("err:quartz startup error", context.copy(videoSafeMode = true))
             .any { it.actionType == RepairActionType.ENABLE_VIDEO_SAFE_MODE })
+
+        val prefixCrash = CrashDoctorEngine.diagnose(
+            """0024:err:module:init_wow64 could not load L"C:\windows\system32\wow64.dll", status c0000135""",
+            unrevealing,
+        )
+        assertEquals("wine-prefix-incomplete", prefixCrash.first().ruleId)
+        assertTrue("<WIN_SYS>/wow64.dll" in prefixCrash.first().matchedEvidence)
     }
 
     @Test

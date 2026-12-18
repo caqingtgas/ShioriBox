@@ -49,6 +49,20 @@ object RuntimeCatalog {
             "489fa876fd160f7ebaf7f0f3d776bac37e510ca8db1a051ce604eea08b2cebae", 10_900_989L, "GPL-2.0-or-later", "zip"
         ),
         RuntimeComponentSpec(
+            "vulkan-wrapper", RuntimeComponentType.GRAPHICS_WRAPPER, "Adreno Vulkan 桥接层", "cmod-26f65e9", true,
+            listOf(
+                "https://raw.githubusercontent.com/Stredohori/Winlator-CMOD/26f65e9f82cc314a4c1f2656f2c76786c59bf68f/app/src/main/assets/graphics_driver/wrapper.tzst",
+            ),
+            "2005169d30ab7558b0c404ff8a3d781cddfde2f012531e097ccc95c423a706a5", 3_795_109L, "MIT", "tar-zst"
+        ),
+        RuntimeComponentSpec(
+            "mesa-zink-gl", RuntimeComponentType.GRAPHICS_WRAPPER, "Mesa Zink OpenGL 运行库", "cmod-26f65e9", true,
+            listOf(
+                "https://raw.githubusercontent.com/Stredohori/Winlator-CMOD/26f65e9f82cc314a4c1f2656f2c76786c59bf68f/app/src/main/assets/graphics_driver/extra_libs.tzst",
+            ),
+            "e27859423f4f151ef48bb2f076043cda45fd46de1df5eea2ceed30bcf0ebd38a", 21_117_082L, "MIT", "tar-zst"
+        ),
+        RuntimeComponentSpec(
             "cnc-ddraw", RuntimeComponentType.CNC_DDRAW, "cnc-ddraw 经典 2D 兼容", "7.1.0.0", false,
             listOf(
                 "https://github.com/FunkyFr3sh/cnc-ddraw/releases/download/v7.1.0.0/cnc-ddraw.zip",

@@ -59,6 +59,7 @@ class ShioriRuntimeManager(private val context: Context) {
 
     private val appContext = context.applicationContext
     private val installMutex = Mutex()
+    private val prefixSyncLock = Any()
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(25, TimeUnit.SECONDS)
@@ -118,6 +119,8 @@ class ShioriRuntimeManager(private val context: Context) {
         val wineX64Bin = File(getWineRoot(false), "bin/wine")
         val wineArm64Bin = File(getWineRoot(true), "bin/wine")
         val box64Bin = File(imageFsRoot, "usr/bin/box64")
+        val vulkanWrapperSo = File(imageFsRoot, "usr/lib/libvulkan_wrapper.so")
+        val mesaGlSo = File(imageFsRoot, "usr/lib/libGL.so.1.5.0")
         val notoFontPrefix = File(getPrefixDir(), ".wine/drive_c/windows/Fonts/${CjkProfileGenerator.NOTO_CJK_FILENAME}")
         val notoFontSys = File(imageFsRoot, "usr/share/fonts/${CjkProfileGenerator.NOTO_CJK_FILENAME}")
         val lavSplitter = File(getComponentsDir(), "lavfilters/LAVSplitter.ax")
@@ -126,14 +129,23 @@ class ShioriRuntimeManager(private val context: Context) {
         val dxvkModernDll = findFileInDir(File(getComponentsDir(), "dxvk/dxvk-2.4.1"), "d3d11.dll")
 
         val fontsConfFile = File(imageFsRoot, "usr/etc/fonts/fonts.conf")
-        val prefixFontsDir = File(getPrefixDir(), ".wine/drive_c/windows/Fonts")
-        val prefixUserReg = File(getPrefixDir(), ".wine/user.reg")
-        val prefixSystemReg = File(getPrefixDir(), ".wine/system.reg")
+        val winePrefix = File(getPrefixDir(), ".wine")
+        val prefixFontsDir = File(winePrefix, "drive_c/windows/Fonts")
+        val prefixUserReg = File(winePrefix, "user.reg")
+        val prefixSystemReg = File(winePrefix, "system.reg")
+        val sys32Kernel32 = File(winePrefix, "drive_c/windows/system32/kernel32.dll")
+        val wow64Kernel32 = File(winePrefix, "drive_c/windows/syswow64/kernel32.dll")
+        val localeNls = File(winePrefix, "drive_c/windows/system32/locale.nls")
+
         val prefixReady = prefixFontsDir.isDirectory &&
             fontsConfFile.isFile &&
             prefixUserReg.isFile &&
             prefixSystemReg.isFile &&
-            notoFontPrefix.isFile
+            prefixSystemReg.length() >= 100_000L &&
+            notoFontPrefix.isFile &&
+            sys32Kernel32.exists() &&
+            wow64Kernel32.exists() &&
+            localeNls.isFile
 
         val catalog = RuntimeCatalog.defaultComponents()
         if (imageFsUsrLib.isDirectory) {
@@ -155,6 +167,12 @@ class ShioriRuntimeManager(private val context: Context) {
         }
         if (lavSplitter.isFile) {
             catalog.filter { it.type == RuntimeComponentType.LAV_FILTERS }.forEach { installed.add(it.id) }
+        }
+        if (Files.isRegularFile(vulkanWrapperSo.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            installed.add("vulkan-wrapper")
+        }
+        if (Files.isRegularFile(mesaGlSo.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            installed.add("mesa-zink-gl")
         }
         if (cncDdrawDll != null) installed.add("cnc-ddraw")
         if (dxvkSarekDll != null) installed.add("dxvk-1.11.1-sarek")
@@ -292,6 +310,34 @@ class ShioriRuntimeManager(private val context: Context) {
                             else "Bionic 基础环境 ($displayName · 本地自定义包)"
                         }
 
+                        lower.contains("wrapper") -> {
+                            val spec = catalogById["vulkan-wrapper"]
+                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                            deployGraphicsWrapperOverlay("vulkan-wrapper", tmpFile)
+                            recordInstalled(
+                                id = "vulkan-wrapper",
+                                version = if (matchedOfficial) spec!!.version else "local-custom",
+                                verifiedOfficial = matchedOfficial,
+                            )
+                            onProgress(RuntimeProgress("vulkan-wrapper", "Adreno Vulkan 桥接层导入完成", 100))
+                            if (matchedOfficial) "Vulkan Wrapper ($displayName · 官方校验通过)"
+                            else "Vulkan Wrapper ($displayName · 本地自定义包)"
+                        }
+
+                        lower.contains("extra_libs") || lower.contains("mesa-zink") -> {
+                            val spec = catalogById["mesa-zink-gl"]
+                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                            deployGraphicsWrapperOverlay("mesa-zink-gl", tmpFile)
+                            recordInstalled(
+                                id = "mesa-zink-gl",
+                                version = if (matchedOfficial) spec!!.version else "local-custom",
+                                verifiedOfficial = matchedOfficial,
+                            )
+                            onProgress(RuntimeProgress("mesa-zink-gl", "Mesa Zink OpenGL 运行库导入完成", 100))
+                            if (matchedOfficial) "Mesa Zink OpenGL ($displayName · 官方校验通过)"
+                            else "Mesa Zink OpenGL ($displayName · 本地自定义包)"
+                        }
+
                         lower.contains("box64") -> {
                             val spec = catalogById["box64-0.4.4"]
                             val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
@@ -359,81 +405,220 @@ class ShioriRuntimeManager(private val context: Context) {
     ): Result<Unit> = withContext(Dispatchers.IO) {
         installMutex.withLock {
             runCatching {
-                onProgress(RuntimeProgress("prefix", "装配标准 Wine 目录与 CJK 字体映射…", 85))
-                val imageFs = getImageFsRoot().apply { mkdirs() }
-                val prefixRoot = getPrefixDir().apply { mkdirs() }
-                val winePrefix = File(prefixRoot, ".wine")
-                val driveC = File(winePrefix, "drive_c")
-                val fontsDir = File(driveC, "windows/Fonts").apply { mkdirs() }
-                File(driveC, "windows/system32").mkdirs()
-                File(driveC, "windows/syswow64").mkdirs()
-                val userDir = File(driveC, "users/xuser")
-                File(userDir, "AppData/Roaming").mkdirs()
-                File(userDir, "AppData/Local").mkdirs()
-                File(userDir, "Documents").mkdirs()
-                File(userDir, "Saved Games").mkdirs()
-                File(imageFs, "usr/tmp").mkdirs()
-                File(imageFs, "usr/var/cache/fontconfig").mkdirs()
+                ensurePrefixBootstrappedBlocking(preferArm64Ec = false, onProgress = onProgress)
+            }
+        }
+    }
 
-                // Create dosdevices symlinks cleanly
-                val dosdevices = File(winePrefix, "dosdevices").apply { mkdirs() }
-                ensureSymlink(File(dosdevices, "c:"), "../drive_c")
-                ensureSymlink(File(dosdevices, "z:"), "/")
-                val extStorage = Environment.getExternalStorageDirectory()
-                if (extStorage != null) {
-                    ensureSymlink(File(dosdevices, "d:"), extStorage.absolutePath)
-                }
+    /**
+     * Ensures the default Wine prefix has:
+     * 1. Proton's bundled `prefixPack.txz` / `prefixPack.tzst` extracted (full 3.69 MiB system.reg,
+     *    user.reg, userdef.reg, `.update-timestamp=disable`, and all Windows `.nls` codepage tables),
+     *    while strictly preserving any existing user saves under `drive_c/users/xuser/`.
+     * 2. All Wine builtin PE binaries symlinked into `drive_c/windows/system32/` and `syswow64/`
+     *    (fixes `could not load kernel32.dll` / `init_wow64 could not load wow64.dll` status c0000135).
+     * 3. Clean `dosdevices` (`c:`, `z:`, `d:`), Noto Sans CJK, LAV Filters, dynamic `fonts.conf`,
+     *    dynamic `wrapper_icd.aarch64.json`, and 48 CJK font registry aliases.
+     */
+    fun ensurePrefixBootstrappedBlocking(
+        preferArm64Ec: Boolean = false,
+        onProgress: (RuntimeProgress) -> Unit = {},
+    ) {
+        synchronized(prefixSyncLock) {
+            onProgress(RuntimeProgress("prefix", "装配标准 Wine 目录与系统运行库…", 82))
+            val imageFs = getImageFsRoot().apply { mkdirs() }
+            val prefixRoot = getPrefixDir().apply { mkdirs() }
+            val winePrefix = File(prefixRoot, ".wine")
+            val driveC = File(winePrefix, "drive_c")
+            val system32Dir = File(driveC, "windows/system32").apply { mkdirs() }
+            val syswow64Dir = File(driveC, "windows/syswow64").apply { mkdirs() }
+            val fontsDir = File(driveC, "windows/Fonts").apply { mkdirs() }
+            val userDir = File(driveC, "users/xuser")
+            File(userDir, "AppData/Roaming").mkdirs()
+            File(userDir, "AppData/Local").mkdirs()
+            File(userDir, "Documents").mkdirs()
+            File(userDir, "Saved Games").mkdirs()
+            File(imageFs, "usr/tmp").mkdirs()
+            File(imageFs, "usr/var/cache/fontconfig").mkdirs()
 
-                // Ensure Noto Sans CJK is present in drive_c/windows/Fonts using NOFOLLOW copy
-                val cachedFont = File(imageFs, "usr/share/fonts/${CjkProfileGenerator.NOTO_CJK_FILENAME}")
-                val prefixFont = File(fontsDir, CjkProfileGenerator.NOTO_CJK_FILENAME)
-                if (cachedFont.isFile && !prefixFont.isFile) {
-                    ArchiveExtractor.safeCopyFileNoFollow(cachedFont, prefixRoot, prefixFont)
-                }
+            // Locate active Wine/Proton root
+            val preferredRoot = getWineRoot(preferArm64Ec)
+            val fallbackRoot = getWineRoot(!preferArm64Ec)
+            val (wineRoot, isArm64Ec) = when {
+                File(preferredRoot, "bin/wine").isFile -> preferredRoot to preferArm64Ec
+                File(fallbackRoot, "bin/wine").isFile -> fallbackRoot to !preferArm64Ec
+                else -> preferredRoot to preferArm64Ec
+            }
 
-                // Stage LAV Filters into syswow64/LAVFilters if installed
-                val lavSrc = File(getComponentsDir(), "lavfilters")
-                if (lavSrc.isDirectory) {
-                    val lavDst = File(driveC, "windows/syswow64/LAVFilters").apply { mkdirs() }
-                    lavSrc.listFiles()?.forEach { f ->
-                        if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                            ArchiveExtractor.safeCopyFileNoFollow(f, prefixRoot, File(lavDst, f.name))
-                        }
+            // 1. Extract Proton's prefixPack.txz / prefixPack.tzst if base registry or NLS tables are missing
+            val systemReg = File(winePrefix, "system.reg")
+            val updateStamp = File(winePrefix, ".update-timestamp")
+            val localeNls = File(system32Dir, "locale.nls")
+            val needsPrefixPack = !localeNls.isFile || !updateStamp.isFile || systemReg.length() < 100_000L
+            if (needsPrefixPack) {
+                val prefixPack = File(wineRoot, "prefixPack.tzst").takeIf { it.isFile }
+                    ?: File(wineRoot, "prefixPack.txz").takeIf { it.isFile }
+                if (prefixPack != null) {
+                    onProgress(RuntimeProgress("prefix", "解包 Proton 标准 Windows 注册表与 NLS 编码表…", 86))
+                    val staging = createStagingDir("prefixpack")
+                    try {
+                        ArchiveExtractor.extractTarSafely(
+                            archiveFile = prefixPack,
+                            destDir = staging,
+                            symlinkCreator = ::ensureSymlink,
+                            skipEntry = { name ->
+                                name == ".wine/dosdevices" || name.startsWith(".wine/dosdevices/")
+                            },
+                        )
+                        // Copy base prefix into prefixRoot while strictly preserving existing user saves
+                        ArchiveExtractor.copyTreeSafelyNoFollow(
+                            srcDir = staging,
+                            destRootDir = prefixRoot,
+                            destDir = prefixRoot,
+                            overwriteExisting = true,
+                            preserveExistingPredicate = { rel ->
+                                rel.startsWith(".wine/drive_c/users/")
+                            },
+                            symlinkCreator = ::ensureSymlink,
+                        )
+                    } finally {
+                        ArchiveExtractor.deleteRecursivelyNoFollow(staging)
                     }
                 }
-
-                // Generate clean fonts.conf safely with NOFOLLOW checks
-                val etcFonts = File(imageFs, "usr/etc/fonts").apply { mkdirs() }
-                val fontsConf = File(etcFonts, "fonts.conf")
-                ArchiveExtractor.safeWriteTextNoFollow(
-                    rootDir = imageFs,
-                    target = fontsConf,
-                    content = FontConfigGenerator.generateFontsConf(
-                        wineFontsDir = fontsDir.absolutePath,
-                        extraFontDirs = listOf(
-                            File(imageFs, "usr/share/fonts").absolutePath,
-                            "/system/fonts",
-                        ),
-                        cacheDir = File(imageFs, "usr/var/cache/fontconfig").absolutePath,
-                        locale = GameLocale.ZH_CN,
-                    ),
-                )
-
-                // Seed initial user.reg & system.reg with CJK defaults (validate ancestors first)
-                val userReg = File(winePrefix, "user.reg")
-                val systemReg = File(winePrefix, "system.reg")
-                ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
-                ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
-                WineRegistryPatcher.patchFile(
-                    userReg,
-                    CjkProfileGenerator.buildUserRegPatches(GameLocale.ZH_CN),
-                )
-                WineRegistryPatcher.patchFile(
-                    systemReg,
-                    CjkProfileGenerator.buildSystemRegPatches(GameLocale.ZH_CN),
-                )
-                onProgress(RuntimeProgress("prefix", "黄金底座初始化完成", 100))
             }
+
+            // 2. Link all Wine builtin PE binaries into system32 & syswow64 (zero extra disk, instant)
+            onProgress(RuntimeProgress("prefix", "链接 Wine 核心 DLL（kernel32 / wow64 / DirectX）…", 91))
+            val nativeArchDir = if (isArm64Ec) "aarch64-windows" else "x86_64-windows"
+            linkWineBuiltinBinaries(File(wineRoot, "lib/wine/$nativeArchDir"), system32Dir)
+            linkWineBuiltinBinaries(File(wineRoot, "lib/wine/i386-windows"), syswow64Dir)
+
+            // 3. Create dosdevices symlinks cleanly
+            val dosdevices = File(winePrefix, "dosdevices").apply { mkdirs() }
+            ensureSymlink(File(dosdevices, "c:"), "../drive_c")
+            ensureSymlink(File(dosdevices, "z:"), "/")
+            val extStorage = Environment.getExternalStorageDirectory()
+            if (extStorage != null) {
+                ensureSymlink(File(dosdevices, "d:"), extStorage.absolutePath)
+            }
+
+            // 4. Ensure Noto Sans CJK is present in drive_c/windows/Fonts using NOFOLLOW copy
+            val cachedFont = File(imageFs, "usr/share/fonts/${CjkProfileGenerator.NOTO_CJK_FILENAME}")
+            val prefixFont = File(fontsDir, CjkProfileGenerator.NOTO_CJK_FILENAME)
+            if (cachedFont.isFile && !prefixFont.isFile) {
+                ArchiveExtractor.safeCopyFileNoFollow(cachedFont, prefixRoot, prefixFont)
+            }
+
+            // 5. Stage LAV Filters into syswow64/LAVFilters if installed
+            val lavSrc = File(getComponentsDir(), "lavfilters")
+            if (lavSrc.isDirectory) {
+                val lavDst = File(driveC, "windows/syswow64/LAVFilters").apply { mkdirs() }
+                lavSrc.listFiles()?.forEach { f ->
+                    if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                        ArchiveExtractor.safeCopyFileNoFollow(f, prefixRoot, File(lavDst, f.name))
+                    }
+                }
+            }
+
+            // 6. Rewrite wrapper_icd.aarch64.json with our exact imagefs absolute path
+            writeDynamicVulkanWrapperIcd(imageFs)
+
+            // 7. Generate clean fonts.conf safely with NOFOLLOW checks
+            onProgress(RuntimeProgress("prefix", "写入 CJK 字体映射与区域注册表…", 96))
+            val etcFonts = File(imageFs, "usr/etc/fonts").apply { mkdirs() }
+            val fontsConf = File(etcFonts, "fonts.conf")
+            ArchiveExtractor.safeWriteTextNoFollow(
+                rootDir = imageFs,
+                target = fontsConf,
+                content = FontConfigGenerator.generateFontsConf(
+                    wineFontsDir = fontsDir.absolutePath,
+                    extraFontDirs = listOf(
+                        File(imageFs, "usr/share/fonts").absolutePath,
+                        "/system/fonts",
+                    ),
+                    cacheDir = File(imageFs, "usr/var/cache/fontconfig").absolutePath,
+                    locale = GameLocale.ZH_CN,
+                ),
+            )
+
+            // 8. Patch user.reg & system.reg with CJK defaults (validate ancestors first)
+            val userReg = File(winePrefix, "user.reg")
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
+            WineRegistryPatcher.patchFile(
+                userReg,
+                CjkProfileGenerator.buildUserRegPatches(GameLocale.ZH_CN),
+            )
+            WineRegistryPatcher.patchFile(
+                systemReg,
+                CjkProfileGenerator.buildSystemRegPatches(GameLocale.ZH_CN),
+            )
+            onProgress(RuntimeProgress("prefix", "黄金底座初始化完成", 100))
+        }
+    }
+
+    /**
+     * Restores Wine's original builtin DLL symlinks in system32 & syswow64 for the specified DLLs
+     * (used when switching back from DXVK or cnc-ddraw to WineD3D).
+     */
+    fun restoreWineBuiltinDlls(useArm64Ec: Boolean, dllNames: List<String>) {
+        val wineRoot = getWineRoot(useArm64Ec)
+        val winePrefix = File(getPrefixDir(), ".wine")
+        val system32Dir = File(winePrefix, "drive_c/windows/system32")
+        val syswow64Dir = File(winePrefix, "drive_c/windows/syswow64")
+        val nativeArchDir = if (useArm64Ec) "aarch64-windows" else "x86_64-windows"
+        val src64 = File(wineRoot, "lib/wine/$nativeArchDir")
+        val src32 = File(wineRoot, "lib/wine/i386-windows")
+
+        for (dll in dllNames) {
+            val builtin64 = File(src64, dll)
+            if (Files.isRegularFile(builtin64.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                ensureSymlink(File(system32Dir, dll), builtin64.absolutePath)
+            }
+            val builtin32 = File(src32, dll)
+            if (Files.isRegularFile(builtin32.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                ensureSymlink(File(syswow64Dir, dll), builtin32.absolutePath)
+            }
+        }
+    }
+
+    fun writeDynamicVulkanWrapperIcd(imageFs: File): File {
+        val icdDir = File(imageFs, "usr/share/vulkan/icd.d").apply { mkdirs() }
+        val icdFile = File(icdDir, "wrapper_icd.aarch64.json")
+        val wrapperSo = File(imageFs, "usr/lib/libvulkan_wrapper.so").absolutePath
+        val icdJson = """
+            {
+                "ICD": {
+                    "api_version": "1.3.289",
+                    "library_path": "$wrapperSo"
+                },
+                "file_format_version": "1.0.0"
+            }
+        """.trimIndent() + "\n"
+        ArchiveExtractor.safeWriteTextNoFollow(imageFs, icdFile, icdJson)
+        return icdFile
+    }
+
+    private fun linkWineBuiltinBinaries(srcDir: File, dstDir: File) {
+        if (!srcDir.isDirectory) return
+        dstDir.mkdirs()
+        val files = srcDir.listFiles() ?: return
+        for (src in files) {
+            val name = src.name
+            if (name.endsWith(".a", ignoreCase = true) ||
+                name.equals("tabtip.exe", ignoreCase = true) ||
+                name.equals("icu.dll", ignoreCase = true)
+            ) {
+                continue
+            }
+            if (!Files.isRegularFile(src.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+            val dst = File(dstDir, name)
+            val dstPath = dst.toPath()
+            // Preserve non-symlink regular files (e.g. DXVK/cnc-ddraw overrides); create or refresh symlinks
+            if (Files.exists(dstPath, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(dstPath)) {
+                continue
+            }
+            ensureSymlink(dst, src.absolutePath)
         }
     }
 
@@ -522,6 +707,7 @@ class ShioriRuntimeManager(private val context: Context) {
             )
             RuntimeComponentType.FONT_CJK -> deployCjkFontFile(file)
             RuntimeComponentType.LAV_FILTERS -> deployLavFiltersZip(file)
+            RuntimeComponentType.GRAPHICS_WRAPPER -> deployGraphicsWrapperOverlay(spec.id, file)
             RuntimeComponentType.CNC_DDRAW -> deployCncDdrawArchive(file, spec.archiveFormat == "zip")
             RuntimeComponentType.DXVK -> deployDxvkArchive(file, spec.id, spec.archiveFormat == "zip")
             RuntimeComponentType.TURNIP -> deployStagedDirectory(
@@ -535,17 +721,47 @@ class ShioriRuntimeManager(private val context: Context) {
         }
     }
 
+    private fun deployGraphicsWrapperOverlay(specId: String, archive: File) {
+        val staging = createStagingDir(specId)
+        try {
+            ArchiveExtractor.extractTarSafely(archive, staging, ::ensureSymlink)
+            when (specId) {
+                "vulkan-wrapper" -> require(
+                    Files.isRegularFile(File(staging, "usr/lib/libvulkan_wrapper.so").toPath(), LinkOption.NOFOLLOW_LINKS),
+                ) { "Vulkan 桥接包校验失败：缺少 usr/lib/libvulkan_wrapper.so" }
+
+                "mesa-zink-gl" -> require(
+                    Files.isRegularFile(File(staging, "usr/lib/libGL.so.1.5.0").toPath(), LinkOption.NOFOLLOW_LINKS),
+                ) { "Mesa Zink OpenGL 包校验失败：缺少 usr/lib/libGL.so.1.5.0" }
+            }
+            val imageFs = getImageFsRoot().apply { mkdirs() }
+            ArchiveExtractor.copyTreeSafelyNoFollow(
+                srcDir = staging,
+                destRootDir = imageFs,
+                destDir = imageFs,
+                overwriteExisting = true,
+                symlinkCreator = ::ensureSymlink,
+            )
+            writeDynamicVulkanWrapperIcd(imageFs)
+        } finally {
+            ArchiveExtractor.deleteRecursivelyNoFollow(staging)
+        }
+    }
+
     private fun deployImageFsArchive(archive: File) {
         val target = getImageFsRoot()
         val existingOpt = File(target, "opt")
         val existingBox64 = File(target, "usr/bin/box64")
         val existingNoto = File(target, "usr/share/fonts/${CjkProfileGenerator.NOTO_CJK_FILENAME}")
+        val existingWrapper = File(target, "usr/lib/libvulkan_wrapper.so")
+        val existingGl = File(target, "usr/lib/libGL.so.1.5.0")
+        val existingGlApi = File(target, "usr/lib/libglapi.so.0.0.0")
 
         deployStagedDirectory(
             target = target,
             extract = { staging ->
                 ArchiveExtractor.extractTarSafely(archive, staging, ::ensureSymlink)
-                // Preserve previously installed Wine/Box64/Noto inside imagefs safely (no symlink traversal)
+                // Preserve previously installed Wine/Box64/Noto/Graphics libs inside imagefs safely
                 if (existingOpt.isDirectory && !File(staging, "opt").exists()) {
                     ArchiveExtractor.copyTreeSafelyNoFollow(
                         srcDir = existingOpt,
@@ -564,6 +780,15 @@ class ShioriRuntimeManager(private val context: Context) {
                         staging,
                         File(staging, "usr/share/fonts/${CjkProfileGenerator.NOTO_CJK_FILENAME}"),
                     )
+                }
+                listOf(
+                    existingWrapper to "usr/lib/libvulkan_wrapper.so",
+                    existingGl to "usr/lib/libGL.so.1.5.0",
+                    existingGlApi to "usr/lib/libglapi.so.0.0.0",
+                ).forEach { (src, rel) ->
+                    if (Files.isRegularFile(src.toPath(), LinkOption.NOFOLLOW_LINKS) && !File(staging, rel).exists()) {
+                        ArchiveExtractor.safeCopyFileNoFollow(src, staging, File(staging, rel))
+                    }
                 }
             },
             validate = { staging ->
@@ -750,9 +975,12 @@ class ShioriRuntimeManager(private val context: Context) {
                 Triple(entry, file, verifiedOfficial)
             }
 
-            // Phase 2: deploy validated entries via staged swaps
-            validatedEntries.forEachIndexed { idx, (entry, file, verifiedOfficial) ->
-                val pct = 50 + ((idx * 45) / validatedEntries.size.coerceAtLeast(1))
+            // Phase 2: deploy validated entries via staged swaps (imagefs first so overlays stay intact)
+            val ordered = validatedEntries.sortedBy { (entry, _, _) ->
+                if (entry.id == "bionic-imagefs") 0 else 1
+            }
+            ordered.forEachIndexed { idx, (entry, file, verifiedOfficial) ->
+                val pct = 50 + ((idx * 45) / ordered.size.coerceAtLeast(1))
                 onProgress(RuntimeProgress(entry.id, "安装 ${entry.fileName}…", pct))
                 val spec = catalogById[entry.id]
                 if (spec != null) {

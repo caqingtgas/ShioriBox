@@ -102,6 +102,8 @@ object ArchiveExtractor {
         srcDir: File,
         destRootDir: File,
         destDir: File,
+        overwriteExisting: Boolean = false,
+        preserveExistingPredicate: (String) -> Boolean = { false },
         symlinkCreator: (File, String) -> Unit = { linkFile, target ->
             Files.createSymbolicLink(linkFile.toPath(), Path.of(target))
         },
@@ -126,8 +128,10 @@ object ArchiveExtractor {
 
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                     val rel = srcRoot.relativize(file)
+                    val relUnix = rel.toString().replace('\\', '/')
                     val outPath = dstBase.resolve(rel).normalize()
-                    if (Files.exists(outPath, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(outPath)) {
+                    val alreadyExists = Files.exists(outPath, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(outPath)
+                    if (alreadyExists && (!overwriteExisting || preserveExistingPredicate(relUnix))) {
                         return FileVisitResult.CONTINUE
                     }
                     ensureRealDirectoriesInsideRoot(dstRoot, outPath.parent!!)
@@ -135,6 +139,7 @@ object ArchiveExtractor {
                         attrs.isSymbolicLink -> {
                             val linkTarget = Files.readSymbolicLink(file).toString()
                             validateSymlinkTarget(dstRoot, outPath, linkTarget)
+                            if (alreadyExists) Files.deleteIfExists(outPath)
                             symlinkCreator(outPath.toFile(), linkTarget)
                         }
 
@@ -382,6 +387,7 @@ object ArchiveExtractor {
         symlinkCreator: (File, String) -> Unit = { linkFile, target ->
             Files.createSymbolicLink(linkFile.toPath(), Path.of(target))
         },
+        skipEntry: (String) -> Boolean = { false },
     ) {
         destDir.mkdirs()
         val rootPath = destDir.toPath().toAbsolutePath().normalize()
@@ -407,7 +413,7 @@ object ArchiveExtractor {
             while (true) {
                 val entry: TarArchiveEntry = tis.nextEntry ?: break
                 val cleanName = normalizeArchiveEntryName(entry.name)
-                if (cleanName.isBlank()) continue
+                if (cleanName.isBlank() || skipEntry(cleanName)) continue
                 val outPath = rootPath.resolve(cleanName).normalize()
                 if (outPath == rootPath || !outPath.startsWith(rootPath)) {
                     throw SecurityException("检测到非法归档路径穿越：${entry.name}")

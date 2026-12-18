@@ -345,6 +345,7 @@ Apache License
 - Box64 0.4.4 Bionic (MIT, ptitSeb/box64)
 - Noto Sans CJK Sans 2.004 (SIL Open Font License 1.1, notofonts/noto-cjk)
 - LAV Filters 0.79.2 x86 (GPL-2.0-or-later, Nevcairiel/LAVFilters)
+- Adreno Vulkan Wrapper & Mesa Zink OpenGL libs (MIT, Winlator-CMOD commit 26f65e9)
 - cnc-ddraw 7.1.0.0 (MIT, FunkyFr3sh/cnc-ddraw)
 - DXVK 1.11.1-sarek & DXVK 2.4.1 (zlib, pythonlover02/DXVK-Sarek & doitsujin/dxvk)
 

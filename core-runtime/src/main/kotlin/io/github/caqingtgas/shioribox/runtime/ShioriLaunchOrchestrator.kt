@@ -44,6 +44,7 @@ class ShioriLaunchOrchestrator(
     companion object {
         // Fixed Unix sockets + shared default Wine prefix require strict single-session exclusivity
         private val activeSessionLock = AtomicBoolean(false)
+        private val RENDERER_OVERRIDE_DLLS = listOf("ddraw.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
     }
 
     fun prepareEnvironment(request: VnLaunchRequest): PreparedLaunchPlan {
@@ -59,7 +60,26 @@ class ShioriLaunchOrchestrator(
         }
         val workingDir = exeCanon.parentFile?.takeIf { it.isDirectory } ?: gameDirCanon
 
+        // 2. Validate Wine runtime & auto-bootstrap prefix (extract prefixPack.txz + link system32/syswow64 DLLs)
+        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX
+        val wineRoot = runtimeManager.getWineRoot(useArm64Ec)
+        val wineBin = File(wineRoot, "bin/wine")
+        require(wineBin.isFile) {
+            if (useArm64Ec) {
+                "已选择 ARM64EC 引擎，但尚未安装 Proton Wine ARM64EC 组件；请先在「运行底座」安装或切回默认 Box64 + Proton"
+            } else {
+                "缺少 Proton x86_64 引擎二进制：${wineBin.absolutePath}"
+            }
+        }
         val imageFsRoot = runtimeManager.getImageFsRoot()
+        val box64Bin = File(imageFsRoot, "usr/bin/box64")
+        if (!useArm64Ec) {
+            require(box64Bin.isFile) { "缺少 Box64 转译器二进制：${box64Bin.absolutePath}" }
+        }
+
+        // Self-healing bootstrap: ensures prefixPack.txz + system32/syswow64 Wine DLL links exist
+        runtimeManager.ensurePrefixBootstrappedBlocking(preferArm64Ec = useArm64Ec)
+
         val prefixRoot = runtimeManager.getPrefixDir()
         val winePrefix = File(prefixRoot, ".wine").apply { mkdirs() }
         val driveC = File(winePrefix, "drive_c").apply { mkdirs() }
@@ -68,10 +88,11 @@ class ShioriLaunchOrchestrator(
         val system32Dir = File(driveC, "windows/system32").apply { mkdirs() }
         val etcFontsDir = File(imageFsRoot, "usr/etc/fonts").apply { mkdirs() }
         val fontCacheDir = File(imageFsRoot, "usr/var/cache/fontconfig").apply { mkdirs() }
+        val wrapperCacheDir = File(imageFsRoot, "usr/var/cache").apply { mkdirs() }
 
         val effectiveLocale = CjkProfileGenerator.resolveEffectiveLocale(request.locale)
 
-        // 2. Dynamic, package-independent fonts.conf written via NOFOLLOW guard
+        // 3. Dynamic, package-independent fonts.conf & wrapper_icd.aarch64.json written via NOFOLLOW guard
         val fontsConfFile = File(etcFontsDir, "fonts.conf")
         ArchiveExtractor.safeWriteTextNoFollow(
             rootDir = imageFsRoot,
@@ -86,8 +107,9 @@ class ShioriLaunchOrchestrator(
                 locale = effectiveLocale,
             ),
         )
+        val wrapperIcdFile = runtimeManager.writeDynamicVulkanWrapperIcd(imageFsRoot)
 
-        // 3. Patch user.reg & system.reg BEFORE launch (CJK Replacements + Codepages lock + SystemLink)
+        // 4. Patch user.reg & system.reg BEFORE launch (CJK Replacements + Codepages lock + SystemLink)
         val userReg = File(winePrefix, "user.reg")
         val systemReg = File(winePrefix, "system.reg")
         ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
@@ -101,15 +123,16 @@ class ShioriLaunchOrchestrator(
             CjkProfileGenerator.buildSystemRegPatches(effectiveLocale),
         )
 
-        // 4. Validate Vulkan driver mode truthfully (no dead knobs)
+        // 5. Validate Vulkan driver mode truthfully (no dead knobs)
         if (request.vulkanDriver == VulkanDriverMode.TURNIP) {
-            error("当前 v0.1 仅支持系统 Adreno Vulkan 驱动；Turnip 自定义驱动注入尚未接线，请切换为「自动 / 系统 Adreno」")
+            error("当前版本仅支持系统 Adreno Vulkan 驱动；Turnip 自定义驱动注入尚未接线，请切换为「自动 / 系统 Adreno」")
         }
 
-        // 5. Stage real renderer DLLs & compose WINEDLLOVERRIDES
+        // 6. Stage real renderer DLLs & compose WINEDLLOVERRIDES
         val extraOverrides = linkedMapOf<String, String>()
         when (request.renderer) {
             RendererBackend.WINED3D -> {
+                runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
                 extraOverrides["ddraw"] = "b"
                 extraOverrides["d3d9"] = "b"
                 extraOverrides["d3d10core"] = "b"
@@ -151,26 +174,21 @@ class ShioriLaunchOrchestrator(
             extraOverrides = extraOverrides,
         )
 
-        // 6. Resolve Wine & Box64 binaries strictly (no silent ARM64EC -> Box64 fallback)
-        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX
-        val wineRoot = runtimeManager.getWineRoot(useArm64Ec)
-        val wineBin = File(wineRoot, "bin/wine")
-        require(wineBin.isFile) {
-            if (useArm64Ec) {
-                "已选择 ARM64EC 引擎，但尚未安装 Proton Wine ARM64EC 组件；请先在「运行底座」安装或切回默认 Box64 + Proton"
-            } else {
-                "缺少 Proton x86_64 引擎二进制：${wineBin.absolutePath}"
-            }
-        }
-        val box64Bin = File(imageFsRoot, "usr/bin/box64")
-        if (!useArm64Ec) {
-            require(box64Bin.isFile) { "缺少 Box64 转译器二进制：${box64Bin.absolutePath}" }
-        }
-
         val env = linkedMapOf<String, String>()
         env["HOME"] = prefixRoot.absolutePath
         env["USER"] = "xuser"
         env["WINEPREFIX"] = winePrefix.absolutePath
+        env["WINEARCH"] = "win64"
+        env["WINELOADER"] = wineBin.absolutePath
+        env["WINESERVER"] = File(wineRoot, "bin/wineserver").absolutePath
+        val wineNativeLibDir = if (useArm64Ec) "aarch64-windows" else "x86_64-windows"
+        val wineUnixLibDir = if (useArm64Ec) "aarch64-unix" else "x86_64-unix"
+        env["WINEDLLPATH"] = listOf(
+            File(wineRoot, "lib/wine/$wineNativeLibDir").absolutePath,
+            File(wineRoot, "lib/wine/i386-windows").absolutePath,
+            File(wineRoot, "lib/wine/$wineUnixLibDir").absolutePath,
+        ).joinToString(":")
+
         env["TMPDIR"] = File(imageFsRoot, "usr/tmp").apply { mkdirs() }.absolutePath
         env["PREFIX"] = File(imageFsRoot, "usr").absolutePath
         env["DISPLAY"] = ":0"
@@ -180,11 +198,34 @@ class ShioriLaunchOrchestrator(
         env["XDG_CONFIG_DIRS"] = File(imageFsRoot, "usr/etc/xdg").absolutePath
         env["FONTCONFIG_PATH"] = etcFontsDir.absolutePath
         env["FONTCONFIG_FILE"] = fontsConfFile.absolutePath
+
+        // Graphics / Vulkan Wrapper / Mesa Zink OpenGL stack (matches Winlator-CMOD Bionic)
+        env["VK_ICD_FILENAMES"] = wrapperIcdFile.absolutePath
+        env["GALLIUM_DRIVER"] = "zink"
+        env["VK_LAYER_PATH"] = "${File(imageFsRoot, "usr/share/vulkan/implicit_layer.d").absolutePath}:" +
+            File(imageFsRoot, "usr/share/vulkan/explicit_layer.d").absolutePath
+        env["WRAPPER_LAYER_PATH"] = File(imageFsRoot, "usr/lib").absolutePath
+        env["WRAPPER_CACHE_PATH"] = wrapperCacheDir.absolutePath
+        env["WRAPPER_EMULATE_BCN"] = "3"
+        env["WRAPPER_DISABLE_PLACED"] = "1"
+        env["MESA_VK_WSI_PRESENT_MODE"] = "fifo"
+        if (request.renderer == RendererBackend.DXVK_SAREK) {
+            env["WRAPPER_NO_PATCH_OPCONSTCOMP"] = "1"
+        }
+
+        // TLS / Network / X11 / Media / Audio
+        env["OPENSSL_CONF"] = File(imageFsRoot, "usr/etc/tls/openssl.cnf").absolutePath
+        env["SSL_CERT_FILE"] = File(imageFsRoot, "usr/etc/tls/cert.pem").absolutePath
+        env["SSL_CERT_DIR"] = File(imageFsRoot, "usr/etc/tls/certs").absolutePath
+        env["ANDROID_RESOLV_DNS"] = "8.8.4.4"
         env["GST_PLUGIN_PATH"] = File(imageFsRoot, "usr/lib/gstreamer-1.0").absolutePath
         env["GST_PLUGIN_FEATURE_RANK"] = "ximagesink:3000"
+        env["WINE_X11FORCEGLX"] = "1"
         env["WINE_GST_NO_GL"] = "1"
         env["WINE_NO_DUPLICATE_EXPLORER"] = "1"
         env["WINE_DISABLE_FULLSCREEN_HACK"] = "1"
+        env["WINE_NEW_NDIS"] = "1"
+        env["SteamGameId"] = "0"
         env["ANDROID_SYSVSHM_SERVER"] = File(imageFsRoot, UnixSocketConfig.SYSVSHM_SERVER_PATH).absolutePath
         env["ANDROID_ALSA_SERVER"] = File(imageFsRoot, UnixSocketConfig.ALSA_SERVER_PATH).absolutePath
         env["ALSA_CONFIG_PATH"] = "${File(imageFsRoot, "usr/share/alsa/alsa.conf").absolutePath}:" +
@@ -211,7 +252,15 @@ class ShioriLaunchOrchestrator(
             env["LD_PRELOAD"] = preloads.joinToString(":")
         }
 
-        // Box64 AVG-stability tuned presets
+        // Box64 AVG-stability tuned presets (aligned with Winlator-CMOD Bionic defaults)
+        env["BOX64_DYNAREC"] = "1"
+        env["BOX64_NOBANNER"] = "1"
+        env["BOX64_NORCFILES"] = "1"
+        env["BOX64_X11GLX"] = "1"
+        env["BOX64_AVX"] = "0"
+        env["BOX64_UNITYPLAYER"] = "1"
+        env["BOX64_MMAP32"] = "0"
+        env["BOX64_DYNAREC_FORWARD"] = "128"
         when (request.translatorPreset) {
             TranslatorPreset.CONSERVATIVE -> {
                 env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
@@ -219,14 +268,20 @@ class ShioriLaunchOrchestrator(
                 env["BOX64_DYNAREC_BIGBLOCK"] = "0"
                 env["BOX64_DYNAREC_FASTNAN"] = "0"
                 env["BOX64_DYNAREC_FASTROUND"] = "0"
+                env["BOX64_DYNAREC_X87DOUBLE"] = "1"
+                env["BOX64_DYNAREC_CALLRET"] = "0"
+                env["BOX64_DYNAREC_WAIT"] = "0"
             }
 
             TranslatorPreset.COMPATIBILITY -> {
-                env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
+                env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
                 env["BOX64_DYNAREC_STRONGMEM"] = "1"
-                env["BOX64_DYNAREC_BIGBLOCK"] = "1"
-                env["BOX64_DYNAREC_FASTNAN"] = "1"
-                env["BOX64_DYNAREC_FASTROUND"] = "1"
+                env["BOX64_DYNAREC_BIGBLOCK"] = "0"
+                env["BOX64_DYNAREC_FASTNAN"] = "0"
+                env["BOX64_DYNAREC_FASTROUND"] = "0"
+                env["BOX64_DYNAREC_X87DOUBLE"] = "1"
+                env["BOX64_DYNAREC_CALLRET"] = "0"
+                env["BOX64_DYNAREC_WAIT"] = "1"
             }
 
             TranslatorPreset.PERFORMANCE -> {
@@ -235,6 +290,9 @@ class ShioriLaunchOrchestrator(
                 env["BOX64_DYNAREC_BIGBLOCK"] = "2"
                 env["BOX64_DYNAREC_FASTNAN"] = "1"
                 env["BOX64_DYNAREC_FASTROUND"] = "1"
+                env["BOX64_DYNAREC_X87DOUBLE"] = "0"
+                env["BOX64_DYNAREC_CALLRET"] = "1"
+                env["BOX64_DYNAREC_WAIT"] = "1"
             }
         }
 
@@ -293,7 +351,6 @@ class ShioriLaunchOrchestrator(
                 runCatching { sysVSharedMemory?.deleteAllAfterConsumersStopped() }
                 activeSessionLock.set(false)
             } else {
-                // Defer SHM unmap & session lock release until wedged connectors actually exit
                 val xc = xConnector
                 val sc = shmConnector
                 val shm = sysVSharedMemory
@@ -314,8 +371,8 @@ class ShioriLaunchOrchestrator(
 
         try {
             val status = runtimeManager.getStatus()
-            require(status.isReadyToLaunch) {
-                "黄金运行底座尚未就绪（缺少：${status.missingRequiredIds.joinToString(", ")}，或尚未初始化容器）"
+            require(status.missingRequiredIds.isEmpty() && status.wineBinaryPath != null) {
+                "黄金运行底座尚未就绪（缺少：${status.missingRequiredIds.joinToString(", ")}）"
             }
 
             plan = prepareEnvironment(request)
@@ -381,6 +438,14 @@ class ShioriLaunchOrchestrator(
             rollbackAllResources()
         }
 
+        val winePrefix = File(runtimeManager.getPrefixDir(), ".wine")
+        val imageFs = runtimeManager.getImageFsRoot()
+        val healthLine = "# Health: kernel32=${File(winePrefix, "drive_c/windows/system32/kernel32.dll").exists()} " +
+            "wow64=${File(winePrefix, "drive_c/windows/system32/wow64.dll").exists()} " +
+            "syswow64K32=${File(winePrefix, "drive_c/windows/syswow64/kernel32.dll").exists()} " +
+            "libGL=${File(imageFs, "usr/lib/libGL.so.1.5.0").isFile} " +
+            "vkWrapper=${File(imageFs, "usr/lib/libvulkan_wrapper.so").isFile}"
+
         val monitorThread = Thread({
             var exitCode = -1
             try {
@@ -388,6 +453,7 @@ class ShioriLaunchOrchestrator(
                     writer.write("# ShioriBox Session $sessionId | ${request.gameTitle}\n")
                     writer.write("# WorkDir=${plan.workingDir.absolutePath}\n")
                     writer.write("# Locale=${plan.effectiveLocale.unixLocale} Overrides=${plan.wineDllOverrides}\n")
+                    writer.write("$healthLine\n")
                     BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                         while (true) {
                             val line = reader.readLine() ?: break
@@ -403,7 +469,6 @@ class ShioriLaunchOrchestrator(
             } catch (t: Throwable) {
                 logSnippet.append("ShioriBox launcher error: ").append(t.message).append('\n')
             } finally {
-                // Always reap direct child process even if log streaming threw
                 exitCode = runCatching {
                     if (!process.waitFor(2, TimeUnit.SECONDS)) {
                         terminateProcessBounded(process)
@@ -524,7 +589,6 @@ class ShioriLaunchOrchestrator(
                 }
             }
         }
-        // Fallback for flat Winlator .tzst layout (e.g. syswow64 / system32 or root DLLs)
         if (stagedCount == 0) {
             dllNames.forEach { name ->
                 findRegularFile(baseDir, name)?.let { f ->

@@ -146,7 +146,9 @@ public class PresentExtension implements Extension {
         if (GPUImage.isSupported() && !mask.isEmpty()) {
             Drawable content = window.getContent();
             final Texture oldTexture = content.getTexture();
-            client.xServer.getRenderer().xServerView.queueEvent(oldTexture::destroy);
+            if (oldTexture != null && client.xServer.getRenderer() != null && client.xServer.getRenderer().xServerView != null) {
+                client.xServer.getRenderer().xServerView.queueEvent(oldTexture::destroy);
+            }
             content.setTexture(new GPUImage(content.width, content.height));
         }
 

@@ -14,6 +14,8 @@ import com.winlator.cmod.widget.XServerView
 import com.winlator.cmod.xserver.Pointer
 import com.winlator.cmod.xserver.XKeycode
 import com.winlator.cmod.xserver.XServer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -69,12 +71,17 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     }
 
     override fun attachXServer(xServer: XServer?) {
-        post {
+        val applyBlock = {
             releaseAllHeldInputs(clearLockedCtrl = true)
+            this.xServer?.setRenderer(null)
+            xServerView?.onPause()
             removeAllViews()
             this.xServer = xServer
             xServerView = if (xServer != null) {
                 XServerView(context, xServer).also { view ->
+                    // CRITICAL: bind GLRenderer back to XServer so Drawables trigger GLSurfaceView repaints
+                    view.renderer.setCursorVisible(config.precisionTrackpadMode)
+                    xServer.setRenderer(view.renderer)
                     addView(
                         view,
                         LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
@@ -84,6 +91,19 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
             } else {
                 null
             }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyBlock()
+        } else {
+            val latch = CountDownLatch(1)
+            mainHandler.post {
+                try {
+                    applyBlock()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            runCatching { latch.await(2, TimeUnit.SECONDS) }
         }
     }
 
@@ -130,6 +150,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
 
     fun updateGestureConfig(config: TouchGestureConfig) {
         this.config = config
+        xServerView?.renderer?.setCursorVisible(config.precisionTrackpadMode)
     }
 
     fun attachSession(session: ActiveVnSession?) {

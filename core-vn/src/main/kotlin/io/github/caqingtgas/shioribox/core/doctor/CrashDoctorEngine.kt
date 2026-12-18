@@ -16,6 +16,7 @@ object CrashDoctorEngine {
     private val wantsJapanese = Regex("""(?i)\b(?:cp932|shift[-_ ]?jis|ja[_-]JP|932)\b|[\u3040-\u30ff]""")
     private val x86 = Regex("""(?i)\b(?:i[3-6]86|x86(?![_-]?64)|32[- ]?bit|win32|wow64|PE32(?!\+))\b""")
     private val translator = Regex("""(?i)\b(?:ARM64EC|FEX(?:Core)?|WOWBox64|STATUS_INVALID_IMAGE_FORMAT|c000007b)\b""")
+    private val prefixCoreMissing = Regex("""(?i)(?:could not load kernel32\.dll|init_wow64 could not load)""")
 
     fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
         val evidence = logText.lineSequence().map { it.take(4096) }.filter(String::isNotBlank)
@@ -26,6 +27,11 @@ object CrashDoctorEngine {
             action: RepairActionType, line: String
         ) {
             findings.add(DiagnosticFinding(id, severity, title, explanation, label, action, scrubSensitivePaths(line).take(400)))
+        }
+        evidence.firstOrNull { prefixCoreMissing.containsMatchIn(it) }?.let { line ->
+            find("wine-prefix-incomplete", DiagnosisSeverity.HIGH, "Wine 容器系统目录尚未完整初始化",
+                "缺少核心系统 DLL（如 kernel32 / wow64）。请回到「底座」页点击初始化容器或重装 Proton 引擎后再试。",
+                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
         evidence.firstOrNull { vc.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
             val dll = vc.find(line)?.value.orEmpty()
@@ -123,6 +129,7 @@ object CrashDoctorEngine {
                 }
             }
         }
+        result = winSystemDll.replace(result, "<WIN_SYS>/$1")
         result = privateUri.replace(result, "<PRIVATE_URI>")
         result = storage.replace(result, "<USER_STORAGE>/...")
         result = privatePosix.replace(result, "<PRIVATE_PATH>/...")
@@ -137,6 +144,7 @@ object CrashDoctorEngine {
     // One or two backslashes: Wine paths can arrive in ordinary logs or JSON-escaped logs.
     private const val SLASH = """(?:/|\\{1,2})"""
     private const val TAIL = """[^"'\r\n\t,;<>|]*"""
+    private val winSystemDll = Regex("""(?i)(?<![\w])c:$SLASH(?:windows|winnt)$SLASH(?:system32|syswow64)$SLASH([a-z0-9_.-]{1,64}\.(?:dll|exe|drv|ax|nls))""")
     private val privateUri = Regex("""(?i)\b(?:content|file):/{2,3}$TAIL""")
     private val storage = Regex("""(?i)(?:file:/{2,3})?(?:[a-z]:)?$SLASH(?:storage|sdcard|mnt$SLASH(?:user|media_rw|runtime|sdcard))(?=$SLASH|["'\s,;]|$)$TAIL""")
     private val privatePosix = Regex("""(?i)(?:file:/{2,3})?(?:[a-z]:)?$SLASH(?:home|users|data|root|private|var|tmp|run${SLASH}media)(?=$SLASH|["'\s,;]|$)$TAIL""")

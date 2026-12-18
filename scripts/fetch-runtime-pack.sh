@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ShioriBox（栞匣）离线黄金底座包下载与打包脚本
+# ShioriBox（栞匣）离线黄金底座包下载与打包脚本（v2）
 # 仅从公开开源仓库拉取可自由分发的运行组件并强制核对固定 SHA-256（不含任何微软专有文件或版权游戏资产）。
 
 OUT_DIR="${1:-./out/runtime-pack}"
-PACK_FILE="${2:-./out/shioribox-golden-runtime-v1.shioripack}"
+PACK_FILE="${2:-./out/shioribox-golden-runtime-v2.shioripack}"
 mkdir -p "$OUT_DIR" "$(dirname "$PACK_FILE")"
 
 # Resolve absolute output path BEFORE changing working directory
@@ -20,6 +20,8 @@ SHA_PROTON="36a21542e053cf035b5d87aeeef4fb27a207a850d49001ea29e74ea41da97a1b"
 SHA_BOX64="2114616740833aebe8cf36a8406a3086db973b2fd389a25102f6ff5c4281d653"
 SHA_NOTO="b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a"
 SHA_LAV="489fa876fd160f7ebaf7f0f3d776bac37e510ca8db1a051ce604eea08b2cebae"
+SHA_WRAPPER="2005169d30ab7558b0c404ff8a3d781cddfde2f012531e097ccc95c423a706a5"
+SHA_ZINK_GL="e27859423f4f151ef48bb2f076043cda45fd46de1df5eea2ceed30bcf0ebd38a"
 
 verify_sha256() {
   local file="$1"
@@ -64,7 +66,7 @@ else
   echo "[ShioriBox] Reusing verified imagefs.tar.zst"
 fi
 
-# 2. Proton 10.0-4 x86_64 WoW64 (32-bit Visual Novel primary engine)
+# 2. Proton 10.0-4 x86_64 WoW64 (includes prefixPack.txz + Wine builtin DLLs)
 download_verified "proton-10.0-4-x86_64.wcp" "https://downloads.gamenative.app/proton-10.0-4-x86_64.wcp" "$SHA_PROTON"
 
 # 3. Box64 0.4.4 Bionic
@@ -76,9 +78,13 @@ download_verified "NotoSansCJK-Regular.ttc" "https://github.com/notofonts/noto-c
 # 5. LAV Filters 0.79.2 x86 (GPL-2.0, FFmpeg-based DirectShow OP video decoder)
 download_verified "LAVFilters-0.79.2-x86.zip" "https://github.com/Nevcairiel/LAVFilters/releases/download/0.79.2/LAVFilters-0.79.2-x86.zip" "$SHA_LAV"
 
-# 6 & 7. Verify pinned SHA-256 checksums, write shioripack.json, and atomically build uncompressed ZIP (.shioripack)
+# 6. Adreno Vulkan Wrapper + Mesa Zink OpenGL libraries (MIT, pinned Winlator-CMOD commit 26f65e9)
+download_verified "wrapper.tzst" "https://raw.githubusercontent.com/Stredohori/Winlator-CMOD/26f65e9f82cc314a4c1f2656f2c76786c59bf68f/app/src/main/assets/graphics_driver/wrapper.tzst" "$SHA_WRAPPER"
+download_verified "extra_libs.tzst" "https://raw.githubusercontent.com/Stredohori/Winlator-CMOD/26f65e9f82cc314a4c1f2656f2c76786c59bf68f/app/src/main/assets/graphics_driver/extra_libs.tzst" "$SHA_ZINK_GL"
+
+# 7 & 8. Verify pinned SHA-256 checksums, write shioripack.json, and atomically build uncompressed ZIP (.shioripack)
 trap 'rm -f "$PACK_TMP"' EXIT
-python3 - "$OUT_DIR_ABS" "$PACK_TMP" "$SHA_IMAGEFS" "$SHA_PROTON" "$SHA_BOX64" "$SHA_NOTO" "$SHA_LAV" <<'PY'
+python3 - "$OUT_DIR_ABS" "$PACK_TMP" "$SHA_IMAGEFS" "$SHA_PROTON" "$SHA_BOX64" "$SHA_NOTO" "$SHA_LAV" "$SHA_WRAPPER" "$SHA_ZINK_GL" <<'PY'
 import hashlib, json, pathlib, sys, zipfile
 out = pathlib.Path(sys.argv[1])
 pack_tmp = pathlib.Path(sys.argv[2])
@@ -88,6 +94,8 @@ pinned = [
     ("box64-0.4.4", "box64-0.4.4.wcp", sys.argv[5]),
     ("noto-sans-cjk", "NotoSansCJK-Regular.ttc", sys.argv[6]),
     ("lavfilters-0.79.2-x86", "LAVFilters-0.79.2-x86.zip", sys.argv[7]),
+    ("vulkan-wrapper", "wrapper.tzst", sys.argv[8]),
+    ("mesa-zink-gl", "extra_libs.tzst", sys.argv[9]),
 ]
 entries = []
 for cid, fname, expected in pinned:
@@ -104,7 +112,7 @@ for cid, fname, expected in pinned:
         "sizeBytes": p.stat().st_size,
         "sha256": digest,
     })
-manifest = {"schemaVersion": 1, "packName": "shioribox-golden-runtime-v1", "entries": entries}
+manifest = {"schemaVersion": 1, "packName": "shioribox-golden-runtime-v2", "entries": entries}
 manifest_path = out / "shioripack.json"
 manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 print("[ShioriBox] Verified manifest entries:", len(entries))

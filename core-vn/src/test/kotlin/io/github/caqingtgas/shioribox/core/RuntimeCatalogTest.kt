@@ -14,10 +14,21 @@ class RuntimeCatalogTest {
     @Test
     fun catalogIdsMatchOfflinePackAndRendererPresets() {
         val catalog = RuntimeCatalog.defaultComponents()
-        assertEquals(10, catalog.size)
-        assertEquals(10, catalog.map { it.id }.toSet().size)
+        assertEquals(12, catalog.size)
+        assertEquals(12, catalog.map { it.id }.toSet().size)
         val required = catalog.filter { it.requiredForMvp }.map { it.id }.toSet()
-        assertEquals(setOf("bionic-imagefs", "proton-10.0-4-x86_64", "box64-0.4.4", "noto-sans-cjk", "lavfilters-0.79.2-x86"), required)
+        assertEquals(
+            setOf(
+                "bionic-imagefs",
+                "proton-10.0-4-x86_64",
+                "box64-0.4.4",
+                "noto-sans-cjk",
+                "lavfilters-0.79.2-x86",
+                "vulkan-wrapper",
+                "mesa-zink-gl",
+            ),
+            required,
+        )
         val imagefs = catalog.single { it.type == RuntimeComponentType.IMAGEFS }
         assertEquals("split-tar-zst", imagefs.archiveFormat)
         assertTrue(imagefs.urls[0].endsWith(".00") && imagefs.urls[1].endsWith(".01"))

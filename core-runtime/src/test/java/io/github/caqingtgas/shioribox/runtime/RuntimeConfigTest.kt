@@ -213,4 +213,57 @@ class RuntimeConfigTest {
         assertTrue(sentinel.isFile)
         assertEquals("intact", sentinel.readText())
     }
+
+    @Test
+    fun prefixPackExtractionSkipsDosdevicesAndPreservesExistingUserSaves() {
+        val tarFile = tempFolder.newFile("prefixPack.tar")
+        TarArchiveOutputStream(FileOutputStream(tarFile)).use { tos ->
+            val zLink = TarArchiveEntry(".wine/dosdevices/z:", TarArchiveEntry.LF_SYMLINK)
+            zLink.linkName = "/"
+            tos.putArchiveEntry(zLink)
+            tos.closeArchiveEntry()
+
+            val sysReg = TarArchiveEntry(".wine/system.reg")
+            val regData = "WINE REGISTRY Version 2\n#real\n".toByteArray()
+            sysReg.size = regData.size.toLong()
+            tos.putArchiveEntry(sysReg)
+            tos.write(regData)
+            tos.closeArchiveEntry()
+
+            val userSave = TarArchiveEntry(".wine/drive_c/users/xuser/Documents/save.dat")
+            val defaultSave = "empty".toByteArray()
+            userSave.size = defaultSave.size.toLong()
+            tos.putArchiveEntry(userSave)
+            tos.write(defaultSave)
+            tos.closeArchiveEntry()
+        }
+
+        val staging = tempFolder.newFolder("prefix_stage")
+        val prefixRoot = tempFolder.newFolder("prefix_live")
+        val existingSave = File(prefixRoot, ".wine/drive_c/users/xuser/Documents/save.dat").apply {
+            parentFile?.mkdirs()
+            writeText("player-progress-chapter-9")
+        }
+        val oldStubReg = File(prefixRoot, ".wine/system.reg").apply {
+            parentFile?.mkdirs()
+            writeText("stub")
+        }
+
+        ArchiveExtractor.extractTarSafely(
+            archiveFile = tarFile,
+            destDir = staging,
+            skipEntry = { it == ".wine/dosdevices" || it.startsWith(".wine/dosdevices/") },
+        )
+        ArchiveExtractor.copyTreeSafelyNoFollow(
+            srcDir = staging,
+            destRootDir = prefixRoot,
+            destDir = prefixRoot,
+            overwriteExisting = true,
+            preserveExistingPredicate = { rel -> rel.startsWith(".wine/drive_c/users/") },
+        )
+
+        assertTrue(oldStubReg.readText().contains("#real"))
+        assertEquals("player-progress-chapter-9", existingSave.readText())
+        assertFalse(File(prefixRoot, ".wine/dosdevices/z:").exists())
+    }
 }
