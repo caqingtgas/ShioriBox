@@ -1,6 +1,8 @@
 package io.github.caqingtgas.shioribox.runtime
 
 import android.content.Context
+import android.os.Environment
+import android.os.Process as AndroidProcess
 import com.winlator.cmod.alsaserver.ALSAClientConnectionHandler
 import com.winlator.cmod.alsaserver.ALSARequestHandler
 import com.winlator.cmod.sysvshm.SysVSHMConnectionHandler
@@ -21,6 +23,7 @@ import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
 import io.github.caqingtgas.shioribox.core.locale.FontConfigGenerator
+import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
@@ -34,6 +37,7 @@ import java.nio.file.LinkOption
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class ShioriLaunchOrchestrator(
     private val context: Context,
@@ -42,12 +46,48 @@ class ShioriLaunchOrchestrator(
     private val appContext = context.applicationContext
 
     companion object {
-        // Fixed Unix sockets + shared default Wine prefix require strict single-session exclusivity
-        private val activeSessionLock = AtomicBoolean(false)
+        // Fixed Unix sockets + shared default Wine prefix require single-session exclusivity,
+        // coordinated via monitor lock so a newly launched game cleanly waits for any winding-down session.
+        private val sessionStateLock = Object()
+        private var sessionActive = false
+        private val activeSessionHolder = AtomicReference<ActiveVnSession?>(null)
         private val RENDERER_OVERRIDE_DLLS = listOf("ddraw.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
+        private const val SESSION_ACQUIRE_TIMEOUT_MS = 4_000L
+
+        /**
+         * Converts a canonical host file path into a Wine DOS path (`D:\...` when under Android
+         * external storage mapped to `dosdevices/d:`, otherwise `Z:\...`).
+         */
+        fun toWindowsDosPath(file: File, externalStorageRoot: File?): String {
+            val filePath = file.absolutePath
+            if (externalStorageRoot != null) {
+                val extPath = externalStorageRoot.absolutePath.trimEnd('/')
+                if (filePath == extPath) return "D:\\"
+                if (filePath.startsWith("$extPath/")) {
+                    val rel = filePath.substring(extPath.length + 1).replace('/', '\\')
+                    return "D:\\$rel"
+                }
+            }
+            val stripped = filePath.trimStart('/').replace('/', '\\')
+            return "Z:\\$stripped"
+        }
+
+        private fun releaseSessionSlot() {
+            synchronized(sessionStateLock) {
+                sessionActive = false
+                activeSessionHolder.set(null)
+                sessionStateLock.notifyAll()
+            }
+        }
     }
 
-    fun prepareEnvironment(request: VnLaunchRequest): PreparedLaunchPlan {
+    fun prepareEnvironment(
+        request: VnLaunchRequest,
+        onStage: (String) -> Unit = {},
+    ): PreparedLaunchPlan {
+        val logsDir = runtimeManager.getLogsDir()
+        val t0 = System.currentTimeMillis()
+
         // 1. Validate canonical executable boundary & determine exact working directory
         val gameDirCanon = request.gameDir.canonicalFile
         val exeCanon = request.executableFile.canonicalFile
@@ -77,8 +117,12 @@ class ShioriLaunchOrchestrator(
             require(box64Bin.isFile) { "缺少 Box64 转译器二进制：${box64Bin.absolutePath}" }
         }
 
-        // Self-healing bootstrap: ensures prefixPack.txz + system32/syswow64 Wine DLL links exist
-        runtimeManager.ensurePrefixBootstrappedBlocking(preferArm64Ec = useArm64Ec)
+        onStage("校验容器与 Wine 系统运行库…")
+        // Self-healing bootstrap without redundant ZH_CN reg patch (we patch effectiveLocale once right below)
+        runtimeManager.ensurePrefixBootstrappedBlocking(
+            preferArm64Ec = useArm64Ec,
+            patchDefaultLocale = false,
+        )
 
         val prefixRoot = runtimeManager.getPrefixDir()
         val winePrefix = File(prefixRoot, ".wine").apply { mkdirs() }
@@ -90,9 +134,14 @@ class ShioriLaunchOrchestrator(
         val fontCacheDir = File(imageFsRoot, "usr/var/cache/fontconfig").apply { mkdirs() }
         val wrapperCacheDir = File(imageFsRoot, "usr/var/cache").apply { mkdirs() }
 
+        // Ensure no leftover wineserver / explorer.exe from a previous crash holds old X11 sockets
+        cleanupStaleWineProcesses(useArm64Ec, wineRoot, imageFsRoot, winePrefix, logsDir)
+        clearStaleWineTmpSockets(File(imageFsRoot, "usr/tmp"))
+
         val effectiveLocale = CjkProfileGenerator.resolveEffectiveLocale(request.locale)
 
         // 3. Dynamic, package-independent fonts.conf & wrapper_icd.aarch64.json written via NOFOLLOW guard
+        onStage("写入 CJK 字体映射与区域注册表…")
         val fontsConfFile = File(etcFontsDir, "fonts.conf")
         ArchiveExtractor.safeWriteTextNoFollow(
             rootDir = imageFsRoot,
@@ -109,18 +158,31 @@ class ShioriLaunchOrchestrator(
         )
         val wrapperIcdFile = runtimeManager.writeDynamicVulkanWrapperIcd(imageFsRoot)
 
-        // 4. Patch user.reg & system.reg BEFORE launch (CJK Replacements + Codepages lock + SystemLink)
+        // 4. Patch user.reg & system.reg ONCE BEFORE launch:
+        //    - CJK Replacements + Codepages lock + SystemLink
+        //    - Audio driver = alsa (matches our embedded ALSAServer)
+        //    - Native Wine virtual desktop (HKCU\Software\Wine\Explorer\Desktops) so box64 wine <exe>
+        //      spawns the desktop automatically while preserving the game's real exit code & Crash Doctor!
+        val tReg = System.currentTimeMillis()
         val userReg = File(winePrefix, "user.reg")
         val systemReg = File(winePrefix, "system.reg")
         ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
         ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
-        WineRegistryPatcher.patchFile(
-            userReg,
-            CjkProfileGenerator.buildUserRegPatches(effectiveLocale),
+        val safeResolution = request.resolution.takeIf { Regex("^\\d{3,4}x\\d{3,4}$").matches(it) } ?: "1280x720"
+        val userRegPatches = CjkProfileGenerator.buildUserRegPatches(effectiveLocale) + listOf(
+            WineRegistryEntry("Software\\Wine\\Drivers", "Audio", "alsa"),
+            WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", if (request.virtualDesktop) "Default" else ""),
+            WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", if (request.virtualDesktop) safeResolution else ""),
         )
+        WineRegistryPatcher.patchFile(userReg, userRegPatches)
         WineRegistryPatcher.patchFile(
             systemReg,
             CjkProfileGenerator.buildSystemRegPatches(effectiveLocale),
+        )
+        LauncherLogger.info(
+            logsDir,
+            "PrepareEnv",
+            "Patched user.reg+system.reg (${effectiveLocale.unixLocale}, vd=${request.virtualDesktop}:$safeResolution) in ${System.currentTimeMillis() - tReg}ms",
         )
 
         // 5. Validate Vulkan driver mode truthfully (no dead knobs)
@@ -179,6 +241,7 @@ class ShioriLaunchOrchestrator(
         env["USER"] = "xuser"
         env["WINEPREFIX"] = winePrefix.absolutePath
         env["WINEARCH"] = "win64"
+        env["WINEESYNC"] = "1"
         env["WINELOADER"] = wineBin.absolutePath
         env["WINESERVER"] = File(wineRoot, "bin/wineserver").absolutePath
         val wineNativeLibDir = if (useArm64Ec) "aarch64-windows" else "x86_64-windows"
@@ -199,21 +262,25 @@ class ShioriLaunchOrchestrator(
         env["FONTCONFIG_PATH"] = etcFontsDir.absolutePath
         env["FONTCONFIG_FILE"] = fontsConfFile.absolutePath
 
-        // Graphics / Vulkan Wrapper / Mesa Zink OpenGL stack (matches Winlator-CMOD Bionic)
+        // Graphics / Vulkan Wrapper / Mesa Zink OpenGL stack (aligned with Winlator-CMOD Bionic)
         env["VK_ICD_FILENAMES"] = wrapperIcdFile.absolutePath
         env["GALLIUM_DRIVER"] = "zink"
         env["VK_LAYER_PATH"] = "${File(imageFsRoot, "usr/share/vulkan/implicit_layer.d").absolutePath}:" +
             File(imageFsRoot, "usr/share/vulkan/explicit_layer.d").absolutePath
         env["WRAPPER_LAYER_PATH"] = File(imageFsRoot, "usr/lib").absolutePath
         env["WRAPPER_CACHE_PATH"] = wrapperCacheDir.absolutePath
+        env["WRAPPER_VK_VERSION"] = "1.3.289"
+        env["WRAPPER_RESOURCE_TYPE"] = "auto"
         env["WRAPPER_EMULATE_BCN"] = "3"
+        env["WRAPPER_USE_BCN_CACHE"] = "0"
         env["WRAPPER_DISABLE_PLACED"] = "1"
+        env["WRAPPER_DISABLE_PRESENT_WAIT"] = "1"
         env["MESA_VK_WSI_PRESENT_MODE"] = "fifo"
         if (request.renderer == RendererBackend.DXVK_SAREK) {
             env["WRAPPER_NO_PATCH_OPCONSTCOMP"] = "1"
         }
 
-        // TLS / Network / X11 / Media / Audio
+        // TLS / Network / X11 / Media / Audio (aligned with Winlator-CMOD Bionic Proton 10.0-4)
         env["OPENSSL_CONF"] = File(imageFsRoot, "usr/etc/tls/openssl.cnf").absolutePath
         env["SSL_CERT_FILE"] = File(imageFsRoot, "usr/etc/tls/cert.pem").absolutePath
         env["SSL_CERT_DIR"] = File(imageFsRoot, "usr/etc/tls/certs").absolutePath
@@ -226,14 +293,16 @@ class ShioriLaunchOrchestrator(
         env["WINE_DISABLE_FULLSCREEN_HACK"] = "1"
         env["WINE_NEW_NDIS"] = "1"
         env["SteamGameId"] = "0"
+        env["PROTON_AUDIO_CONVERT"] = "0"
+        env["PROTON_VIDEO_CONVERT"] = "0"
+        env["PROTON_DEMUX"] = "0"
         env["ANDROID_SYSVSHM_SERVER"] = File(imageFsRoot, UnixSocketConfig.SYSVSHM_SERVER_PATH).absolutePath
         env["ANDROID_ALSA_SERVER"] = File(imageFsRoot, UnixSocketConfig.ALSA_SERVER_PATH).absolutePath
+        env["ANDROID_ASERVER_USE_SHM"] = "true"
         env["ALSA_CONFIG_PATH"] = "${File(imageFsRoot, "usr/share/alsa/alsa.conf").absolutePath}:" +
             File(imageFsRoot, "usr/etc/alsa/conf.d/android_aserver.conf").absolutePath
         env["ALSA_PLUGIN_DIR"] = File(imageFsRoot, "usr/lib/alsa-lib").absolutePath
         env["WINEDEBUG"] = "err+module,err+dshow,err+seh,fixme-all"
-
-        // Preserve Proton's video/audio pipeline (do NOT force PROTON_VIDEO_CONVERT=0 / PROTON_DEMUX=0)
 
         // Locale variables for libvnlocale.so + Wine ntdll
         env.putAll(CjkProfileGenerator.buildLocaleEnvVars(effectiveLocale))
@@ -296,17 +365,24 @@ class ShioriLaunchOrchestrator(
             }
         }
 
-        // Assemble command
+        // Assemble command: invoke `box64 wine <WindowsDOSPath>` directly.
+        // Virtual desktop is driven via HKCU\Software\Wine\Explorer\Desktops so Wine spawns the
+        // virtual desktop automatically while preserving the game's real exit code (never silently
+        // failing inside `explorer.exe /desktop=... /storage/...` POSIX-path parsing!).
+        val extStorage = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
+        val windowsExePath = toWindowsDosPath(exeCanon, extStorage)
         val cmd = mutableListOf<String>()
         if (!useArm64Ec) {
             cmd.add(box64Bin.absolutePath)
         }
         cmd.add(wineBin.absolutePath)
-        if (request.virtualDesktop) {
-            cmd.add("explorer")
-            cmd.add("/desktop=shell,${request.resolution}")
-        }
-        cmd.add(exeCanon.absolutePath)
+        cmd.add(windowsExePath)
+
+        LauncherLogger.info(
+            logsDir,
+            "PrepareEnv",
+            "Prepared launch in ${System.currentTimeMillis() - t0}ms (renderer=${request.renderer}, mode=${request.wineRuntime}, preset=${request.translatorPreset})",
+        )
 
         return PreparedLaunchPlan(
             command = cmd,
@@ -323,10 +399,13 @@ class ShioriLaunchOrchestrator(
         surfaceHost: VnDisplaySurfaceHost,
         onLogLine: (String) -> Unit,
         onFinished: (VnSessionOutcome) -> Unit,
+        onStage: (String) -> Unit = {},
     ): ActiveVnSession {
-        if (!activeSessionLock.compareAndSet(false, true)) {
-            error("已有作品正在运行，请先退出当前会话后再启动新作品")
-        }
+        val logsDir = runtimeManager.getLogsDir()
+
+        // Acquire single-session slot: if a previous session is still active or winding down,
+        // proactively stop it and await clean teardown up to 4s instead of immediately rejecting!
+        acquireSessionSlotOrThrow(logsDir, onStage)
 
         var xConnector: XConnectorEpoll? = null
         var shmConnector: XConnectorEpoll? = null
@@ -334,11 +413,16 @@ class ShioriLaunchOrchestrator(
         var sysVSharedMemory: SysVSharedMemory? = null
         var surfaceAttached = false
         var startedProcess: Process? = null
+        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX
+        val wineRoot = runtimeManager.getWineRoot(useArm64Ec)
+        val imageFsRootFile = runtimeManager.getImageFsRoot()
+        val winePrefixDir = File(runtimeManager.getPrefixDir(), ".wine")
 
         fun rollbackAllResources() {
             startedProcess?.let { proc ->
                 terminateProcessBounded(proc)
             }
+            cleanupStaleWineProcesses(useArm64Ec, wineRoot, imageFsRootFile, winePrefixDir, logsDir)
             if (surfaceAttached) {
                 runCatching { surfaceHost.attachXServer(null) }
                 surfaceAttached = false
@@ -349,16 +433,16 @@ class ShioriLaunchOrchestrator(
             val shmStopped = runCatching { shmConnector?.stop() ?: true }.getOrDefault(false)
             if (xStopped && shmStopped) {
                 runCatching { sysVSharedMemory?.deleteAllAfterConsumersStopped() }
-                activeSessionLock.set(false)
+                releaseSessionSlot()
             } else {
                 val xc = xConnector
                 val sc = shmConnector
                 val shm = sysVSharedMemory
                 Thread({
-                    runCatching { xc?.awaitStop(5_000L) }
-                    runCatching { sc?.awaitStop(5_000L) }
+                    runCatching { xc?.awaitStop(3_000L) }
+                    runCatching { sc?.awaitStop(3_000L) }
                     runCatching { shm?.deleteAllAfterConsumersStopped() }
-                    activeSessionLock.set(false)
+                    releaseSessionSlot()
                 }, "shioribox-deferred-reap").apply { isDaemon = true }.start()
             }
         }
@@ -370,14 +454,16 @@ class ShioriLaunchOrchestrator(
         val startedAtMs: Long
 
         try {
+            onStage("校验黄金运行底座…")
             val status = runtimeManager.getStatus()
             require(status.missingRequiredIds.isEmpty() && status.wineBinaryPath != null) {
                 "黄金运行底座尚未就绪（缺少：${status.missingRequiredIds.joinToString(", ")}）"
             }
 
-            plan = prepareEnvironment(request)
-            val imageFsRoot = runtimeManager.getImageFsRoot().absolutePath
+            plan = prepareEnvironment(request, onStage)
+            val imageFsRoot = imageFsRootFile.absolutePath
 
+            onStage("启动 X11 显示与音频服务…")
             val screenInfo = runCatching { ScreenInfo(request.resolution) }.getOrDefault(ScreenInfo(1280, 720))
             xServer = XServer(screenInfo)
 
@@ -413,18 +499,24 @@ class ShioriLaunchOrchestrator(
             surfaceHost.attachXServer(xServer)
             surfaceAttached = true
 
-            val logsDir = runtimeManager.getLogsDir()
             DiagnosticBundleBuilder.enforceLogQuota(logsDir)
             logFile = File(logsDir, "session_${sessionId.take(8)}.log")
             startedAtMs = System.currentTimeMillis()
 
+            onStage("正在拉起 Wine 与《${request.gameTitle}》…")
             val pb = ProcessBuilder(plan.command)
                 .directory(plan.workingDir)
                 .redirectErrorStream(true)
             pb.environment().putAll(plan.environment)
 
             startedProcess = pb.start()
+            LauncherLogger.info(
+                logsDir,
+                "Launch",
+                "Started session ${sessionId.take(8)} (${request.gameTitle}) cmd=${plan.command.firstOrNull()} -> ${plan.command.lastOrNull()}",
+            )
         } catch (t: Throwable) {
+            LauncherLogger.error(logsDir, "Launch", "startSession failed for ${request.gameTitle}: ${t.message}", t)
             rollbackAllResources()
             throw t
         }
@@ -438,13 +530,11 @@ class ShioriLaunchOrchestrator(
             rollbackAllResources()
         }
 
-        val winePrefix = File(runtimeManager.getPrefixDir(), ".wine")
-        val imageFs = runtimeManager.getImageFsRoot()
-        val healthLine = "# Health: kernel32=${File(winePrefix, "drive_c/windows/system32/kernel32.dll").exists()} " +
-            "wow64=${File(winePrefix, "drive_c/windows/system32/wow64.dll").exists()} " +
-            "syswow64K32=${File(winePrefix, "drive_c/windows/syswow64/kernel32.dll").exists()} " +
-            "libGL=${File(imageFs, "usr/lib/libGL.so.1.5.0").isFile} " +
-            "vkWrapper=${File(imageFs, "usr/lib/libvulkan_wrapper.so").isFile}"
+        val healthLine = "# Health: kernel32=${File(winePrefixDir, "drive_c/windows/system32/kernel32.dll").exists()} " +
+            "wow64=${File(winePrefixDir, "drive_c/windows/system32/wow64.dll").exists()} " +
+            "syswow64K32=${File(winePrefixDir, "drive_c/windows/syswow64/kernel32.dll").exists()} " +
+            "libGL=${File(imageFsRootFile, "usr/lib/libGL.so.1.5.0").isFile} " +
+            "vkWrapper=${File(imageFsRootFile, "usr/lib/libvulkan_wrapper.so").isFile}"
 
         val monitorThread = Thread({
             var exitCode = -1
@@ -454,11 +544,15 @@ class ShioriLaunchOrchestrator(
                     writer.write("# WorkDir=${plan.workingDir.absolutePath}\n")
                     writer.write("# Locale=${plan.effectiveLocale.unixLocale} Overrides=${plan.wineDllOverrides}\n")
                     writer.write("$healthLine\n")
+                    // Flush header immediately so diagnostic bundles NEVER miss a launched session
+                    writer.flush()
+
                     BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                         while (true) {
                             val line = reader.readLine() ?: break
                             writer.write(line)
                             writer.newLine()
+                            writer.flush()
                             if (logSnippet.length < 32_768) {
                                 logSnippet.append(line).append('\n')
                             }
@@ -468,6 +562,7 @@ class ShioriLaunchOrchestrator(
                 }
             } catch (t: Throwable) {
                 logSnippet.append("ShioriBox launcher error: ").append(t.message).append('\n')
+                LauncherLogger.error(logsDir, "Monitor", "Session ${sessionId.take(8)} stream error: ${t.message}", t)
             } finally {
                 exitCode = runCatching {
                     if (!process.waitFor(2, TimeUnit.SECONDS)) {
@@ -477,6 +572,11 @@ class ShioriLaunchOrchestrator(
                 }.getOrDefault(-1)
 
                 val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                LauncherLogger.info(
+                    logsDir,
+                    "Monitor",
+                    "Session ${sessionId.take(8)} ended: exitCode=$exitCode durationMs=$durationMs",
+                )
                 cleanupServicesOnce()
 
                 val findings = CrashDoctorEngine.diagnose(
@@ -505,7 +605,7 @@ class ShioriLaunchOrchestrator(
         }, "shioribox-proc-${sessionId.take(6)}").apply { isDaemon = true }
         monitorThread.start()
 
-        return object : ActiveVnSession {
+        val activeSession = object : ActiveVnSession {
             override val sessionId: String = sessionId
 
             override fun sendMouseClick(x: Int, y: Int, rightButton: Boolean) {
@@ -542,15 +642,132 @@ class ShioriLaunchOrchestrator(
                 cleanupServicesOnce()
             }
         }
+        activeSessionHolder.set(activeSession)
+        return activeSession
+    }
+
+    private fun acquireSessionSlotOrThrow(logsDir: File, onStage: (String) -> Unit) {
+        val existingToStop: ActiveVnSession? = synchronized(sessionStateLock) {
+            if (!sessionActive) {
+                sessionActive = true
+                return
+            }
+            activeSessionHolder.get()
+        }
+
+        if (existingToStop != null) {
+            onStage("正在关闭上一场游戏会话…")
+            LauncherLogger.info(logsDir, "Session", "Stopping previous session ${existingToStop.sessionId.take(8)} before new launch")
+            Thread({ runCatching { existingToStop.stopGracefully() } }, "shioribox-pre-stop").apply { isDaemon = true }.start()
+        } else {
+            onStage("等待上一场会话清理完成…")
+        }
+
+        val deadline = System.currentTimeMillis() + SESSION_ACQUIRE_TIMEOUT_MS
+        synchronized(sessionStateLock) {
+            while (sessionActive) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0L) {
+                    LauncherLogger.error(logsDir, "Session", "Timed out waiting for previous session to exit")
+                    error("上一场游戏会话仍在释放资源，请稍候 2 秒后再试")
+                }
+                runCatching { sessionStateLock.wait(remaining) }
+            }
+            sessionActive = true
+        }
     }
 
     private fun terminateProcessBounded(process: Process) {
         runCatching {
             if (process.isAlive) {
                 process.destroy()
-                if (!process.waitFor(1200, TimeUnit.MILLISECONDS)) {
+                if (!process.waitFor(1000, TimeUnit.MILLISECONDS)) {
                     process.destroyForcibly()
-                    process.waitFor(800, TimeUnit.MILLISECONDS)
+                    process.waitFor(600, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
+    }
+
+    /**
+     * Stops stray `wineserver` / `wine` / `box64` child processes belonging exclusively to our app's
+     * UID and runtime paths so zombie background Wine daemons never hijack X11 sockets or lock the prefix.
+     */
+    private fun cleanupStaleWineProcesses(
+        useArm64Ec: Boolean,
+        wineRoot: File,
+        imageFsRoot: File,
+        winePrefix: File,
+        logsDir: File,
+    ) {
+        runCatching {
+            val wineserverBin = File(wineRoot, "bin/wineserver")
+            val box64Bin = File(imageFsRoot, "usr/bin/box64")
+            if (wineserverBin.isFile && (useArm64Ec || box64Bin.isFile)) {
+                val cmd = if (useArm64Ec) {
+                    listOf(wineserverBin.absolutePath, "-k")
+                } else {
+                    listOf(box64Bin.absolutePath, wineserverBin.absolutePath, "-k")
+                }
+                val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+                val env = pb.environment()
+                env["WINEPREFIX"] = winePrefix.absolutePath
+                env["TMPDIR"] = File(imageFsRoot, "usr/tmp").apply { mkdirs() }.absolutePath
+                env["LD_LIBRARY_PATH"] = "${File(imageFsRoot, "usr/lib").absolutePath}:/system/lib64"
+                env["BOX64_NOBANNER"] = "1"
+                env["BOX64_NORCFILES"] = "1"
+                val proc = pb.start()
+                if (!proc.waitFor(700, TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                }
+            }
+        }
+
+        runCatching {
+            val myPid = AndroidProcess.myPid()
+            val myUid = AndroidProcess.myUid()
+            val imageFsPath = imageFsRoot.absolutePath
+            val procDir = File("/proc")
+            val pids = procDir.list { _, name -> name.all(Char::isDigit) } ?: return
+            val targetPids = mutableListOf<Int>()
+            for (pidStr in pids) {
+                val pid = pidStr.toIntOrNull() ?: continue
+                if (pid == myPid || pid <= 1) continue
+                val pidDir = File(procDir, pidStr)
+                val ownerUid = runCatching { android.system.Os.stat(pidDir.absolutePath).st_uid }.getOrNull()
+                if (ownerUid != null && ownerUid != myUid) continue
+                val cmdline = runCatching {
+                    File(pidDir, "cmdline").readBytes().toString(Charsets.UTF_8)
+                }.getOrNull() ?: continue
+                if (cmdline.contains(imageFsPath) ||
+                    cmdline.contains("wineserver") ||
+                    cmdline.contains("wine-preloader") ||
+                    cmdline.contains("/box64") ||
+                    cmdline.contains(".exe", ignoreCase = true)
+                ) {
+                    targetPids.add(pid)
+                }
+            }
+            if (targetPids.isNotEmpty()) {
+                targetPids.forEach { pid -> runCatching { AndroidProcess.sendSignal(pid, 15) } } // SIGTERM
+                Thread.sleep(150)
+                targetPids.forEach { pid ->
+                    if (File(procDir, pid.toString()).exists()) {
+                        runCatching { AndroidProcess.sendSignal(pid, 9) } // SIGKILL
+                    }
+                }
+                LauncherLogger.info(logsDir, "Cleanup", "Terminated ${targetPids.size} stray Wine/Box64 process(es)")
+            }
+        }
+    }
+
+    private fun clearStaleWineTmpSockets(tmpDir: File) {
+        if (!tmpDir.isDirectory) return
+        runCatching {
+            tmpDir.listFiles()?.forEach { entry ->
+                val name = entry.name
+                if (name.startsWith(".wine-") || name.startsWith("wine-")) {
+                    ArchiveExtractor.deleteRecursivelyNoFollow(entry)
                 }
             }
         }

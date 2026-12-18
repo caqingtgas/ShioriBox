@@ -2,6 +2,7 @@ package io.github.caqingtgas.shioribox.data
 
 import android.content.Context
 import android.os.Build
+import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
@@ -15,6 +16,7 @@ import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManifest
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
 import io.github.caqingtgas.shioribox.core.saves.SaveLocator
 import io.github.caqingtgas.shioribox.core.saves.SaveRootType
+import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
 import io.github.caqingtgas.shioribox.runtime.VnLaunchRequest
 import kotlinx.coroutines.Dispatchers
@@ -292,7 +294,11 @@ class GameLibraryRepository(
             val outZip = File(exportsDir, "shioribox-diag-${sessionId.take(12)}.zip")
             val collected = linkedMapOf<String, String>()
             collected.putAll(extraLogs)
-            logsDir.listFiles { f -> f.isFile && f.extension == "log" }
+            val launcherLogFile = File(logsDir, LauncherLogger.LOG_FILENAME)
+            if (launcherLogFile.isFile) {
+                collected[LauncherLogger.LOG_FILENAME] = runCatching { launcherLogFile.readText() }.getOrDefault("")
+            }
+            logsDir.listFiles { f -> f.isFile && f.extension == "log" && f.name != LauncherLogger.LOG_FILENAME }
                 ?.sortedByDescending { it.lastModified() }
                 ?.take(5)
                 ?.forEach { f ->
@@ -302,6 +308,7 @@ class GameLibraryRepository(
             val meta = buildString {
                 appendLine("{")
                 appendLine("""  "app": "ShioriBox",""")
+                appendLine("""  "appVersionName": "${BuildConfig.VERSION_NAME}",""")
                 appendLine("""  "sessionId": "$sessionId",""")
                 appendLine("""  "device": "${Build.MANUFACTURER} ${Build.MODEL}",""")
                 appendLine("""  "androidSdk": ${Build.VERSION.SDK_INT},""")

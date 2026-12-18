@@ -79,7 +79,7 @@ Java_com_winlator_cmod_xconnector_XConnectorEpoll_doEpollIndefinitely(JNIEnv *en
                 else (*env)->CallVoidMethod(env, obj, handleNewConnection, clientFd);
             }
         }
-        else if (events[i].events & EPOLLIN) {
+        else if (events[i].events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
             (*env)->CallVoidMethod(env, obj, handleExistingConnection, events[i].data.fd);
         }
     }

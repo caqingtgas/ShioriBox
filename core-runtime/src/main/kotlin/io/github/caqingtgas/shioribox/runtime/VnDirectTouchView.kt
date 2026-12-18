@@ -12,6 +12,8 @@ import android.widget.FrameLayout
 import com.winlator.cmod.renderer.ViewTransformation
 import com.winlator.cmod.widget.XServerView
 import com.winlator.cmod.xserver.Pointer
+import com.winlator.cmod.xserver.Window
+import com.winlator.cmod.xserver.WindowManager
 import com.winlator.cmod.xserver.XKeycode
 import com.winlator.cmod.xserver.XServer
 import java.util.concurrent.CountDownLatch
@@ -37,6 +39,9 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     private val viewTransform = ViewTransformation()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var onCtrlStateChanged: ((Boolean) -> Unit)? = null
+    private var onFirstWindowMapped: (() -> Unit)? = null
+    private var windowListener: WindowManager.OnWindowModificationListener? = null
+    private var firstWindowSignaled = false
 
     private var ctrlSkipLocked = false
     private var ctrlLongPressActive = false
@@ -70,14 +75,50 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
         onCtrlStateChanged = listener
     }
 
+    fun setOnFirstWindowMappedListener(listener: (() -> Unit)?) {
+        onFirstWindowMapped = listener
+    }
+
+    fun onHostResume() {
+        xServerView?.onResume()
+        xServerView?.requestRender()
+    }
+
+    fun onHostPause() {
+        xServerView?.onPause()
+    }
+
     override fun attachXServer(xServer: XServer?) {
         val applyBlock = {
             releaseAllHeldInputs(clearLockedCtrl = true)
+            windowListener?.let { oldListener ->
+                this.xServer?.windowManager?.removeOnWindowModificationListener(oldListener)
+            }
+            windowListener = null
+            firstWindowSignaled = false
             this.xServer?.setRenderer(null)
             xServerView?.onPause()
             removeAllViews()
             this.xServer = xServer
             xServerView = if (xServer != null) {
+                val listener = object : WindowManager.OnWindowModificationListener {
+                    override fun onMapWindow(window: Window) {
+                        if (!firstWindowSignaled && window != xServer.windowManager.rootWindow) {
+                            firstWindowSignaled = true
+                            onFirstWindowMapped?.invoke()
+                        }
+                    }
+
+                    override fun onUpdateWindowContent(window: Window) {
+                        if (!firstWindowSignaled && window != xServer.windowManager.rootWindow) {
+                            firstWindowSignaled = true
+                            onFirstWindowMapped?.invoke()
+                        }
+                    }
+                }
+                windowListener = listener
+                xServer.windowManager.addOnWindowModificationListener(listener)
+
                 XServerView(context, xServer).also { view ->
                     // CRITICAL: bind GLRenderer back to XServer so Drawables trigger GLSurfaceView repaints
                     view.renderer.setCursorVisible(config.precisionTrackpadMode)
@@ -87,6 +128,8 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
                         LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
                     )
                     updateTransform(width, height, xServer)
+                    view.onResume()
+                    view.requestRender()
                 }
             } else {
                 null

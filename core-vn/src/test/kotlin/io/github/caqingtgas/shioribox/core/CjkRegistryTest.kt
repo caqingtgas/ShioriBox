@@ -94,4 +94,28 @@ class CjkRegistryTest {
         assertTrue("Noto Sans CJK JP" in text)
         assertFalse("com.winlator.cmod" in text)
     }
+
+    @Test
+    fun patchesLarge85kLineSystemRegInLinearTimeWithoutRegexBacktracking() {
+        val sb = StringBuilder(4_000_000)
+        sb.append("WINE REGISTRY Version 2\n;; All keys relative to REGISTRY\\\\Machine\n\n#arch=win64\n\n")
+        for (i in 0 until 21_000) {
+            sb.append("[Software\\\\Classes\\\\CLSID\\\\{00000000-0000-0000-0000-").append(i.toString().padStart(12, '0')).append("}] 1751446768\n")
+            sb.append("#time=1dbeb2f9e1bbf20\n")
+            sb.append("@=\"Sample COM Class ").append(i).append("\"\n\n")
+        }
+        sb.append("[System\\\\ControlSet001\\\\Control\\\\Nls\\\\CodePage] 1751446768\n")
+        sb.append("\"ACP\"=\"1252\"\n")
+        sb.append("\"OEMCP\"=\"437\"\n")
+        val hugeReg = sb.toString()
+
+        val startNs = System.nanoTime()
+        val patched = WineRegistryPatcher.patchContent(hugeReg, CjkProfileGenerator.buildSystemRegPatches(GameLocale.JA_JP))
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+        assertTrue("\"ACP\"=\"932\"" in patched)
+        assertTrue("\"OEMCP\"=\"932\"" in patched)
+        assertTrue(elapsedMs < 2_000L, "Expected fast linear patching, took ${elapsedMs}ms")
+        assertEquals(patched, WineRegistryPatcher.patchContent(patched, CjkProfileGenerator.buildSystemRegPatches(GameLocale.JA_JP)))
+    }
 }

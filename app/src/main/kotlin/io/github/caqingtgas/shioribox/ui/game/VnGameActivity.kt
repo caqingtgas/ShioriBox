@@ -32,12 +32,15 @@ import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +81,7 @@ class VnGameActivity : ComponentActivity() {
 
     private val isLaunchingState = mutableStateOf(true)
     private val launchBannerState = mutableStateOf("正在装配 CJK 字体、区域与兼容环境…")
+    private val launchErrorState = mutableStateOf<String?>(null)
     private val crashOutcomeState = mutableStateOf<VnSessionOutcome?>(null)
     private val ctrlLockedState = mutableStateOf(false)
     private val precisionModeState = mutableStateOf(false)
@@ -101,6 +105,7 @@ class VnGameActivity : ComponentActivity() {
                 VnGameScreen(
                     isLaunching = isLaunchingState.value,
                     launchBanner = launchBannerState.value,
+                    launchError = launchErrorState.value,
                     ctrlLocked = ctrlLockedState.value,
                     precisionMode = precisionModeState.value,
                     initialCapsuleExpanded = initialSettings.showCapsuleOnLaunch,
@@ -112,7 +117,14 @@ class VnGameActivity : ComponentActivity() {
                         view.setOnCtrlStateChangedListener { held ->
                             runOnUiThread { ctrlLockedState.value = held }
                         }
-                        if (activeSessionRef.get() == null && crashOutcomeState.value == null && !activityClosed.get()) {
+                        view.setOnFirstWindowMappedListener {
+                            runOnUiThread { isLaunchingState.value = false }
+                        }
+                        if (activeSessionRef.get() == null &&
+                            crashOutcomeState.value == null &&
+                            launchErrorState.value == null &&
+                            !activityClosed.get()
+                        ) {
                             launchGameById(gameId, view)
                         }
                     },
@@ -135,7 +147,7 @@ class VnGameActivity : ComponentActivity() {
                     onToggleSoftKeyboard = { showSoftKeyboard() },
                     onSafeExit = { stopAndFinish() },
                     onApplyRepairAndRetry = { action -> handleRepairAction(gameId, action) },
-                    onExportDiagnostic = { exportDiagnostic(crashOutcomeState.value?.sessionId ?: "crash") },
+                    onExportDiagnostic = { exportDiagnostic(crashOutcomeState.value?.sessionId ?: "launch-err") },
                     onDismissCrash = { finish() },
                 )
             }
@@ -147,6 +159,7 @@ class VnGameActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 isLaunchingState.value = true
+                launchErrorState.value = null
                 crashOutcomeState.value = null
                 launchBannerState.value = "正在校验运行时与 CJK 字体环境…"
 
@@ -170,6 +183,9 @@ class VnGameActivity : ComponentActivity() {
                                 if (line.contains("wineboot", ignoreCase = true)) {
                                     runOnUiThread { launchBannerState.value = "正在初始化容器配置…" }
                                 }
+                            },
+                            onStage = { stage ->
+                                runOnUiThread { launchBannerState.value = stage }
                             },
                             onFinished = { outcome ->
                                 runOnUiThread {
@@ -211,12 +227,8 @@ class VnGameActivity : ComponentActivity() {
                     }
                 }.getOrElse { err ->
                     if (!activityClosed.get()) {
-                        Toast.makeText(
-                            this@VnGameActivity,
-                            "启动失败：${err.message ?: "请检查底座状态"}",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                        finish()
+                        isLaunchingState.value = false
+                        launchErrorState.value = err.message ?: "启动过程中出现未知异常，请导出诊断包排查"
                     }
                     return@launch
                 }
@@ -226,7 +238,7 @@ class VnGameActivity : ComponentActivity() {
                 }
 
                 view.attachSession(session)
-                view.postDelayed({ isLaunchingState.value = false }, 1200L)
+                view.postDelayed({ isLaunchingState.value = false }, 3500L)
             } finally {
                 launchInProgress.set(false)
             }
@@ -296,10 +308,22 @@ class VnGameActivity : ComponentActivity() {
         finish()
     }
 
+    override fun onResume() {
+        super.onResume()
+        enterImmersiveMode()
+        touchView?.onHostResume()
+    }
+
+    override fun onPause() {
+        touchView?.onHostPause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         activityClosed.set(true)
         val s = activeSessionRef.getAndSet(null)
         touchView?.setOnCtrlStateChangedListener(null)
+        touchView?.setOnFirstWindowMappedListener(null)
         stopSessionAsync(s)
         super.onDestroy()
     }
@@ -324,6 +348,7 @@ class VnGameActivity : ComponentActivity() {
 private fun VnGameScreen(
     isLaunching: Boolean,
     launchBanner: String,
+    launchError: String?,
     ctrlLocked: Boolean,
     precisionMode: Boolean,
     initialCapsuleExpanded: Boolean,
@@ -463,6 +488,25 @@ private fun VnGameScreen(
                     }
                 }
             }
+        }
+
+        // 启动前异常明确弹窗（支持一键导出完整诊断包）
+        if (launchError != null) {
+            AlertDialog(
+                onDismissRequest = onDismissCrash,
+                title = { Text("《$gameTitle》未能启动") },
+                text = { Text(launchError) },
+                confirmButton = {
+                    Button(onClick = onExportDiagnostic) {
+                        Text("导出诊断包")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismissCrash) {
+                        Text("返回书架")
+                    }
+                },
+            )
         }
 
         // 闪退自动诊断弹窗

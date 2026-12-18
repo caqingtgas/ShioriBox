@@ -16,16 +16,13 @@ enum class RegValueType { SZ, DWORD, MULTI_SZ }
 /** Patches Wine's prefix files, not the Windows Regedit export format. Run while wineserver is stopped. */
 object WineRegistryPatcher {
     private const val HEADER = "WINE REGISTRY Version 2"
-    private val physicalLine = Regex("([^\\r\\n]*)(\\r\\n|\\r|\\n|$)")
-    private val hexValue = Regex("""^\s*hex(?:\([0-9a-fA-F]+\))?\s*:""")
     private val digits = "0123456789abcdef"
 
     fun patchContent(existingContent: String, patches: List<WineRegistryEntry>): String {
         if (patches.isEmpty()) return existingContent
         val source = existingContent.ifBlank { "$HEADER\n\n#arch=win64\n" }
-        require(source.lineSequence().first() == HEADER) { "not a Wine registry Version 2 file" }
-        val lines = physicalLine.findAll(source).filter { it.value.isNotEmpty() }
-            .map { Line(it.groupValues[1], it.groupValues[2]) }.toList()
+        val lines = splitPhysicalLines(source)
+        require(lines.firstOrNull()?.text == HEADER) { "not a Wine registry Version 2 file" }
         val eol = lines.firstNotNullOfOrNull { it.eol.takeIf(String::isNotEmpty) } ?: "\n"
         val patchesBySection = linkedMapOf<String, Group>()
         for (p in patches) {
@@ -77,7 +74,7 @@ object WineRegistryPatcher {
             }
         }
 
-        return buildString {
+        return buildString(source.length + 4096) {
             var i = 0
             var sectionKey: String? = null
             val keysAt = headers.associate { it.line to it.key }
@@ -160,10 +157,61 @@ object WineRegistryPatcher {
         val rest = text.substring(name.second).trimStart()
         if (!rest.startsWith('=')) return null
         var end = i + 1
-        if (hexValue.containsMatchIn(rest.substring(1))) {
+        if (isHexValueStart(rest, 1)) {
             while (end < limit && lines[end - 1].text.trimEnd().endsWith('\\')) end++
         }
         return Value(name.first, end)
+    }
+
+    /**
+     * Linear O(N) physical line splitter avoiding Kotlin Regex.findAll(), which on Android ART
+     * instantiates a new ICU4C Matcher per match and copies the entire input buffer O(N^2) times.
+     */
+    private fun splitPhysicalLines(source: String): List<Line> {
+        val len = source.length
+        val result = ArrayList<Line>((len / 48).coerceAtLeast(16))
+        var i = 0
+        while (i < len) {
+            var lineEnd = i
+            while (lineEnd < len) {
+                val c = source[lineEnd]
+                if (c == '\n' || c == '\r') break
+                lineEnd++
+            }
+            val text = source.substring(i, lineEnd)
+            val eol = if (lineEnd < len) {
+                if (source[lineEnd] == '\r' && lineEnd + 1 < len && source[lineEnd + 1] == '\n') {
+                    i = lineEnd + 2
+                    "\r\n"
+                } else {
+                    val ch = source[lineEnd]
+                    i = lineEnd + 1
+                    if (ch == '\n') "\n" else "\r"
+                }
+            } else {
+                i = len
+                ""
+            }
+            result.add(Line(text, eol))
+        }
+        return result
+    }
+
+    private fun isHexValueStart(text: String, startIndex: Int): Boolean {
+        val len = text.length
+        var i = startIndex
+        while (i < len && text[i].isWhitespace()) i++
+        if (i + 3 > len || text[i] != 'h' || text[i + 1] != 'e' || text[i + 2] != 'x') return false
+        i += 3
+        if (i < len && text[i] == '(') {
+            i++
+            val hexStart = i
+            while (i < len && text[i].lowercaseChar() in digits) i++
+            if (i == hexStart || i >= len || text[i] != ')') return false
+            i++
+        }
+        while (i < len && text[i].isWhitespace()) i++
+        return i < len && text[i] == ':'
     }
 
     private fun parsed(text: String, from: Int, delimiter: Char): Pair<String, Int>? {

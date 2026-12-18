@@ -96,7 +96,12 @@ object ArchiveExtractor {
 
     /**
      * Copies a directory tree into [destDir] without following symlinks and verifying every symlink
-     * target stays within allowed boundaries.
+     * inside [srcDir] stays strictly within allowed boundaries BEFORE copying.
+     *
+     * Note: We intentionally validate [srcRoot] (and each individual copied symlink target against
+     * [dstRoot]) rather than re-scanning unrelated pre-existing symlinks in [destRootDir], because
+     * live Wine prefixes legitimately contain `dosdevices/z: -> /`, `dosdevices/d: -> /storage/...`,
+     * and Wine builtin DLL symlinks under `system32/` created by the runtime manager.
      */
     fun copyTreeSafelyNoFollow(
         srcDir: File,
@@ -115,6 +120,11 @@ object ArchiveExtractor {
             throw SecurityException("复制目标越出允许根目录：$destDir")
         }
         if (!Files.isDirectory(srcRoot, LinkOption.NOFOLLOW_LINKS)) return
+
+        // Validate ALL single-hop and multi-hop symlink chains in the source staging tree BEFORE writing anything
+        verifyAllSymlinksStayInsideRoot(srcRoot)
+
+        val copiedSymlinks = mutableListOf<Path>()
 
         Files.walkFileTree(
             srcRoot,
@@ -141,6 +151,7 @@ object ArchiveExtractor {
                             validateSymlinkTarget(dstRoot, outPath, linkTarget)
                             if (alreadyExists) Files.deleteIfExists(outPath)
                             symlinkCreator(outPath.toFile(), linkTarget)
+                            copiedSymlinks.add(outPath)
                         }
 
                         attrs.isRegularFile -> {
@@ -154,7 +165,9 @@ object ArchiveExtractor {
                 }
             },
         )
-        verifyAllSymlinksStayInsideRoot(dstRoot)
+        for (sym in copiedSymlinks) {
+            resolveSymlinkBounded(dstRoot, sym)
+        }
     }
 
     fun assertNoSymlinkAncestors(rootDir: File, target: File) {

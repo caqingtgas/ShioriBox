@@ -248,6 +248,11 @@ class RuntimeConfigTest {
             parentFile?.mkdirs()
             writeText("stub")
         }
+        // Simulate pre-existing live prefix dosdevices symlinks from an earlier app version (v0.1.0 -> v0.1.2 upgrade)
+        val dosdevices = File(prefixRoot, ".wine/dosdevices").apply { mkdirs() }
+        Files.createSymbolicLink(File(dosdevices, "c:").toPath(), Path.of("../drive_c"))
+        Files.createSymbolicLink(File(dosdevices, "z:").toPath(), Path.of("/"))
+        Files.createSymbolicLink(File(dosdevices, "d:").toPath(), Path.of("/tmp"))
 
         ArchiveExtractor.extractTarSafely(
             archiveFile = tarFile,
@@ -264,6 +269,50 @@ class RuntimeConfigTest {
 
         assertTrue(oldStubReg.readText().contains("#real"))
         assertEquals("player-progress-chapter-9", existingSave.readText())
-        assertFalse(File(prefixRoot, ".wine/dosdevices/z:").exists())
+        assertTrue(Files.isSymbolicLink(File(prefixRoot, ".wine/dosdevices/z:").toPath()))
+    }
+
+    @Test
+    fun copyTreeSafelyNoFollowStillRejectsEscapingSymlinkInSourceTree() {
+        val src = tempFolder.newFolder("bad_src")
+        val dst = tempFolder.newFolder("bad_dst")
+        Files.createSymbolicLink(File(src, "escape").toPath(), Path.of("/etc/passwd"))
+        try {
+            ArchiveExtractor.copyTreeSafelyNoFollow(src, dst, dst, overwriteExisting = true)
+            fail("Expected SecurityException for escaping symlink in source tree")
+        } catch (_: SecurityException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun toWindowsDosPathMapsExternalStorageToDriveDAndOthersToDriveZ() {
+        val extRoot = File("/storage/emulated/0")
+        assertEquals(
+            "D:\\Games\\白昼梦的青椒\\Game Start.exe",
+            ShioriLaunchOrchestrator.toWindowsDosPath(
+                File("/storage/emulated/0/Games/白昼梦的青椒/Game Start.exe"),
+                extRoot,
+            ),
+        )
+        assertEquals(
+            "Z:\\storage\\ABCD-1234\\VN\\game.exe",
+            ShioriLaunchOrchestrator.toWindowsDosPath(
+                File("/storage/ABCD-1234/VN/game.exe"),
+                extRoot,
+            ),
+        )
+    }
+
+    @Test
+    fun launcherLoggerPersistsAndBoundsLogEntries() {
+        val logsDir = tempFolder.newFolder("launcher_logs")
+        LauncherLogger.info(logsDir, "Test", "prefix initialized")
+        LauncherLogger.error(logsDir, "Test", "launch failed", IllegalStateException("boom"))
+        val logFile = File(logsDir, LauncherLogger.LOG_FILENAME)
+        assertTrue(logFile.isFile)
+        val text = logFile.readText()
+        assertTrue("prefix initialized" in text)
+        assertTrue("IllegalStateException: boom" in text)
     }
 }

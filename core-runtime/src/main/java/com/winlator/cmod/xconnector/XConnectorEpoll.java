@@ -6,6 +6,7 @@ import androidx.annotation.Keep;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 public class XConnectorEpoll implements Runnable {
     private final ConnectionHandler connectionHandler;
@@ -225,8 +226,8 @@ public class XConnectorEpoll implements Runnable {
 
     private void requestShutdown() {
         try {
-            ByteBuffer data = ByteBuffer.allocateDirect(8);
-            data.asLongBuffer().put(1);
+            ByteBuffer data = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder());
+            data.asLongBuffer().put(1L);
             (new ClientSocket(shutdownFd)).write(data);
         }
         catch (IOException e) {}
