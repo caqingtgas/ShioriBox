@@ -12,6 +12,9 @@ interface GameEntryDao {
     @Query("SELECT * FROM games ORDER BY lastPlayedEpochMs DESC, addedAtEpochMs DESC")
     fun observeAll(): Flow<List<GameEntryEntity>>
 
+    @Query("SELECT * FROM games ORDER BY lastPlayedEpochMs DESC, addedAtEpochMs DESC")
+    suspend fun listAll(): List<GameEntryEntity>
+
     @Query("SELECT * FROM games WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): GameEntryEntity?
 

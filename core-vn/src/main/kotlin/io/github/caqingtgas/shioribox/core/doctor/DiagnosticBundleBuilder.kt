@@ -50,10 +50,11 @@ object DiagnosticBundleBuilder {
         sessionId: String,
         metadataJson: String,
         rawLogs: Map<String, String>,
-        gameDirPath: String? = null
+        gameDirPath: String? = null,
+        sanitizePaths: Boolean = true,
     ) {
         val safeSession = sessionId.takeIf(fileName::matches) ?: "session"
-        val verifiedMeta = safeMetadata(metadataJson, gameDirPath)
+        val verifiedMeta = safeMetadata(metadataJson, gameDirPath, sanitizePaths)
         val metadata = JsonObject(linkedMapOf("sessionId" to JsonPrimitive(safeSession)) + verifiedMeta)
             .toString().toByteArray(Charsets.UTF_8)
         val output = outputZip.toPath().toAbsolutePath()
@@ -72,13 +73,21 @@ object DiagnosticBundleBuilder {
                 for ((i, log) in rawLogs.entries.sortedBy { it.key }.take(MAX_EXPORTED_LOGS).withIndex()) {
                     if (remaining == 0) break
                     // Supplied labels are not paths to files; only package the supplied text.
-                    val label = log.key.takeIf(fileName::matches)?.lowercase(Locale.ROOT)
-                        ?.takeIf { it.substringBeforeLast('.') in STANDARD_LOG_NAMES }
-                        ?.let { if (it.endsWith(".log") || it.endsWith(".txt")) it else "$it.log" }
+                    val label = if (!sanitizePaths) {
+                        log.key.takeIf(fileName::matches)?.lowercase(Locale.ROOT)
+                    } else {
+                        log.key.takeIf(fileName::matches)?.lowercase(Locale.ROOT)
+                            ?.takeIf { it.substringBeforeLast('.') in STANDARD_LOG_NAMES }
+                            ?.let { if (it.endsWith(".log") || it.endsWith(".txt")) it else "$it.log" }
+                    }
                     val name = label?.takeIf { seenNames.add(it) } ?: "log-${i + 1}.log"
                     val sliced = boundedTail(log.value)
-                    val safe = CrashDoctorEngine.scrubSensitivePaths(sliced, gameDirPath)
-                    val bytes = safe.toByteArray(Charsets.UTF_8)
+                    val payload = if (sanitizePaths) {
+                        CrashDoctorEngine.scrubSensitivePaths(sliced, gameDirPath)
+                    } else {
+                        sliced
+                    }
+                    val bytes = payload.toByteArray(Charsets.UTF_8)
                     var size = minOf(remaining, bytes.size)
                     if (size < bytes.size) {
                         // Clip at a UTF-8 code point boundary.
@@ -106,7 +115,7 @@ object DiagnosticBundleBuilder {
         return if (start < 0) "[oversize log line omitted]" else "[earlier log omitted]\n" + log.substring(start + 1)
     }
 
-    private fun safeMetadata(metadataJson: String, gameDirPath: String?): Map<String, JsonElement> {
+    private fun safeMetadata(metadataJson: String, gameDirPath: String?, sanitizePaths: Boolean): Map<String, JsonElement> {
         if (metadataJson.length > MAX_METADATA_CHARS) return emptyMap()
         val parsed = try {
             // Reject extremely deep data before handing it to the JSON parser.
@@ -115,7 +124,8 @@ object DiagnosticBundleBuilder {
         } catch (_: IllegalArgumentException) { return emptyMap() }
         fun clean(value: JsonElement, depth: Int): JsonElement? = if (depth > 4) null else when (value) {
             is JsonPrimitive -> if (value.isString) JsonPrimitive(
-                CrashDoctorEngine.scrubSensitivePaths(value.content, gameDirPath).take(400)
+                if (sanitizePaths) CrashDoctorEngine.scrubSensitivePaths(value.content, gameDirPath).take(400)
+                else value.content.take(400)
             ) else value
             is JsonArray -> JsonArray(value.take(16).mapNotNull { clean(it, depth + 1) })
             is JsonObject -> JsonObject(value.entries.filter { it.key.lowercase(Locale.ROOT) in META_KEYS }

@@ -51,6 +51,7 @@ fun SettingsScreen(
     onThemeModeChange: (ThemeMode) -> Unit,
     onGestureConfigChange: (TouchGestureConfig) -> Unit,
     onShowCapsuleChange: (Boolean) -> Unit,
+    onVerboseDiagnosticsChange: (Boolean) -> Unit,
     onExportDiagnosticBundle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -152,6 +153,12 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text("故障诊断与开源合规", style = MaterialTheme.typography.titleMedium)
+                    SettingSwitchRow(
+                        title = "完整调试诊断模式（推荐排障开启）",
+                        subtitle = "开启后记录详细 Wine/Box64/Vulkan/X11/GL 轨迹与本进程 logcat，并保留完整路径与环境变量用于精准排错",
+                        checked = settings.verboseDiagnostics,
+                        onCheckedChange = onVerboseDiagnosticsChange,
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -163,7 +170,7 @@ fun SettingsScreen(
                         ) {
                             Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("导出脱敏诊断包")
+                            Text(if (settings.verboseDiagnostics) "导出完整诊断包" else "导出脱敏诊断包")
                         }
                         OutlinedButton(
                             onClick = { showLicensesDialog = true },

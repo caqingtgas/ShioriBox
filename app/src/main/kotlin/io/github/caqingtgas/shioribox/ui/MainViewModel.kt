@@ -346,12 +346,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportDiagnosticBundle(game: GameEntryEntity? = null) {
         viewModelScope.launch {
+            val rawDebug = settings.value.verboseDiagnostics
             val res = repository.exportDiagnosticBundle(
                 sessionId = "manual-${System.currentTimeMillis()}",
                 game = game,
+                rawDebugMode = rawDebug,
             )
             res.onSuccess { zip ->
-                _messages.tryEmit("脱敏诊断包已生成")
+                _messages.tryEmit(if (rawDebug) "完整调试诊断包已生成" else "脱敏诊断包已生成")
                 _shareFileEvents.tryEmit(zip to "application/zip")
             }.onFailure { err ->
                 _messages.tryEmit("诊断包生成失败：${err.message}")
@@ -362,4 +364,5 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setThemeMode(mode: ThemeMode) = preferences.updateThemeMode(mode)
     fun setGestureConfig(config: TouchGestureConfig) = preferences.updateGestureConfig(config)
     fun setShowCapsuleOnLaunch(show: Boolean) = preferences.updateShowCapsuleOnLaunch(show)
+    fun setVerboseDiagnostics(enabled: Boolean) = preferences.updateVerboseDiagnostics(enabled)
 }

@@ -101,4 +101,29 @@ class CrashDoctorTest {
         assertTrue(newer.length() <= DiagnosticBundleBuilder.MAX_TOTAL_LOG_BYTES)
         assertEquals(7, DiagnosticBundleBuilder.MAX_RETENTION_DAYS)
     }
+
+    @Test
+    fun diagnosticZipRawDebugModePreservesExactPathsAndFilenames() {
+        val zipFile = temp.resolve("diag-raw.zip").toFile()
+        DiagnosticBundleBuilder.createSanitizedZip(
+            outputZip = zipFile,
+            sessionId = "debug-001",
+            metadataJson = """{"gpuRenderer":"Adreno (TM) 735","androidSdk":36}""",
+            rawLogs = mapOf(
+                "xserver.log" to "GL onSurfaceCreated renderer=Adreno 735",
+                "env_snapshot.txt" to "path=/storage/emulated/0/Games/chugui/Game.exe",
+                "session_c516d8c1.log" to "Failed to open /etc/machine-id, error No such file",
+            ),
+            gameDirPath = "/storage/emulated/0/Games/chugui",
+            sanitizePaths = false,
+        )
+        ZipFile(zipFile).use { zip ->
+            val entries = zip.entries().toList().associate { it.name to zip.getInputStream(it).bufferedReader().readText() }
+            assertTrue("logs/xserver.log" in entries)
+            assertTrue("logs/env_snapshot.txt" in entries)
+            assertTrue("logs/session_c516d8c1.log" in entries)
+            assertTrue("/storage/emulated/0/Games/chugui/Game.exe" in entries.getValue("logs/env_snapshot.txt"))
+            assertTrue("/etc/machine-id" in entries.getValue("logs/session_c516d8c1.log"))
+        }
+    }
 }

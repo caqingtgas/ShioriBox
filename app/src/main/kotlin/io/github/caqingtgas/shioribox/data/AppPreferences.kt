@@ -1,6 +1,7 @@
 package io.github.caqingtgas.shioribox.data
 
 import android.content.Context
+import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
 import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -11,6 +12,7 @@ data class UserSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val gestureConfig: TouchGestureConfig = TouchGestureConfig(),
     val showCapsuleOnLaunch: Boolean = true,
+    val verboseDiagnostics: Boolean = BuildConfig.DEBUG,
 )
 
 class AppPreferences(context: Context) {
@@ -36,6 +38,7 @@ class AppPreferences(context: Context) {
             themeMode = theme,
             gestureConfig = gesture,
             showCapsuleOnLaunch = prefs.getBoolean("show_capsule", true),
+            verboseDiagnostics = prefs.getBoolean("verbose_diagnostics", BuildConfig.DEBUG),
         )
     }
 
@@ -58,6 +61,11 @@ class AppPreferences(context: Context) {
 
     fun updateShowCapsuleOnLaunch(show: Boolean) {
         prefs.edit().putBoolean("show_capsule", show).apply()
+        _settings.value = readSettings()
+    }
+
+    fun updateVerboseDiagnostics(enabled: Boolean) {
+        prefs.edit().putBoolean("verbose_diagnostics", enabled).apply()
         _settings.value = readSettings()
     }
 }

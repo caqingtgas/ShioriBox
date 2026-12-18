@@ -224,6 +224,7 @@ fun ShioriAppRoot(
                             onThemeModeChange = viewModel::setThemeMode,
                             onGestureConfigChange = viewModel::setGestureConfig,
                             onShowCapsuleChange = viewModel::setShowCapsuleOnLaunch,
+                            onVerboseDiagnosticsChange = viewModel::setVerboseDiagnostics,
                             onExportDiagnosticBundle = { viewModel.exportDiagnosticBundle(selectedGame) },
                         )
                     }

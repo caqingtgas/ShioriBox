@@ -2,6 +2,7 @@ package com.winlator.cmod.xserver;
 
 import android.util.Log;
 
+import com.winlator.cmod.core.XServerTelemetry;
 import com.winlator.cmod.xconnector.Client;
 import com.winlator.cmod.xconnector.RequestHandler;
 import com.winlator.cmod.xconnector.XInputStream;
@@ -146,6 +147,7 @@ public class XClientRequestHandler implements RequestHandler {
         }
 
         client.setAuthenticated(true);
+        XServerTelemetry.log("X11", "Client authenticated resourceIDBase=0x" + Integer.toHexString(client.resourceIDBase));
         return true;
     }
 

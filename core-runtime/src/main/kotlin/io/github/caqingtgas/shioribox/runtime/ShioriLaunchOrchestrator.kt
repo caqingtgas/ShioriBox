@@ -5,6 +5,7 @@ import android.os.Environment
 import android.os.Process as AndroidProcess
 import com.winlator.cmod.alsaserver.ALSAClientConnectionHandler
 import com.winlator.cmod.alsaserver.ALSARequestHandler
+import com.winlator.cmod.core.XServerTelemetry
 import com.winlator.cmod.sysvshm.SysVSHMConnectionHandler
 import com.winlator.cmod.sysvshm.SysVSHMRequestHandler
 import com.winlator.cmod.sysvshm.SysVSharedMemory
@@ -100,16 +101,24 @@ class ShioriLaunchOrchestrator(
         }
         val workingDir = exeCanon.parentFile?.takeIf { it.isDirectory } ?: gameDirCanon
 
-        // 2. Validate Wine runtime & auto-bootstrap prefix (extract prefixPack.txz + link system32/syswow64 DLLs)
-        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX
+        // 2. Validate Wine runtime with graceful auto-fallback when optional ARM64EC isn't installed
+        val fallbackNotes = mutableListOf<String>()
+        val arm64WineBin = File(runtimeManager.getWineRoot(true), "bin/wine")
+        val useArm64Ec = if (request.wineRuntime == WineRuntimeMode.ARM64EC_FEX) {
+            if (arm64WineBin.isFile) {
+                true
+            } else {
+                fallbackNotes.add("ARM64EC_FEX -> WOW64_BOX64 (Proton ARM64EC not installed)")
+                LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: ARM64EC not installed, falling back to WOW64_BOX64")
+                false
+            }
+        } else {
+            false
+        }
         val wineRoot = runtimeManager.getWineRoot(useArm64Ec)
         val wineBin = File(wineRoot, "bin/wine")
         require(wineBin.isFile) {
-            if (useArm64Ec) {
-                "已选择 ARM64EC 引擎，但尚未安装 Proton Wine ARM64EC 组件；请先在「运行底座」安装或切回默认 Box64 + Proton"
-            } else {
-                "缺少 Proton x86_64 引擎二进制：${wineBin.absolutePath}"
-            }
+            "缺少 Proton x86_64 引擎二进制：${wineBin.absolutePath}"
         }
         val imageFsRoot = runtimeManager.getImageFsRoot()
         val box64Bin = File(imageFsRoot, "usr/bin/box64")
@@ -161,8 +170,9 @@ class ShioriLaunchOrchestrator(
         // 4. Patch user.reg & system.reg ONCE BEFORE launch:
         //    - CJK Replacements + Codepages lock + SystemLink
         //    - Audio driver = alsa (matches our embedded ALSAServer)
-        //    - Native Wine virtual desktop (HKCU\Software\Wine\Explorer\Desktops) so box64 wine <exe>
-        //      spawns the desktop automatically while preserving the game's real exit code & Crash Doctor!
+        //    - Native Wine virtual desktop: ALWAYS keep Desktop="Default" (setting Desktop="" crashes
+        //      wineserver with `get_desktop_window failed`!), and toggle Desktops\Default between
+        //      "<WxH>" (virtual desktop) and "" (rootless mode).
         val tReg = System.currentTimeMillis()
         val userReg = File(winePrefix, "user.reg")
         val systemReg = File(winePrefix, "system.reg")
@@ -171,7 +181,7 @@ class ShioriLaunchOrchestrator(
         val safeResolution = request.resolution.takeIf { Regex("^\\d{3,4}x\\d{3,4}$").matches(it) } ?: "1280x720"
         val userRegPatches = CjkProfileGenerator.buildUserRegPatches(effectiveLocale) + listOf(
             WineRegistryEntry("Software\\Wine\\Drivers", "Audio", "alsa"),
-            WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", if (request.virtualDesktop) "Default" else ""),
+            WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "Default"),
             WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", if (request.virtualDesktop) safeResolution else ""),
         )
         WineRegistryPatcher.patchFile(userReg, userRegPatches)
@@ -185,45 +195,63 @@ class ShioriLaunchOrchestrator(
             "Patched user.reg+system.reg (${effectiveLocale.unixLocale}, vd=${request.virtualDesktop}:$safeResolution) in ${System.currentTimeMillis() - tReg}ms",
         )
 
-        // 5. Validate Vulkan driver mode truthfully (no dead knobs)
+        // 5. Auto-fallback Vulkan driver & renderer if optional components aren't installed yet
         if (request.vulkanDriver == VulkanDriverMode.TURNIP) {
-            error("当前版本仅支持系统 Adreno Vulkan 驱动；Turnip 自定义驱动注入尚未接线，请切换为「自动 / 系统 Adreno」")
+            fallbackNotes.add("VulkanDriver TURNIP -> SYSTEM")
+            LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: TURNIP not wired yet, falling back to SYSTEM Adreno driver")
         }
 
-        // 6. Stage real renderer DLLs & compose WINEDLLOVERRIDES
+        // 6. Stage real renderer DLLs & compose WINEDLLOVERRIDES (graceful fallback to WINED3D when optional component absent)
         val extraOverrides = linkedMapOf<String, String>()
+        var effectiveRenderer = request.renderer
         when (request.renderer) {
-            RendererBackend.WINED3D -> {
-                runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
-                extraOverrides["ddraw"] = "b"
-                extraOverrides["d3d9"] = "b"
-                extraOverrides["d3d10core"] = "b"
-                extraOverrides["d3d11"] = "b"
-                extraOverrides["dxgi"] = "b"
-            }
+            RendererBackend.WINED3D -> Unit
 
             RendererBackend.CNC_DDRAW -> {
                 val ddrawSrc = findRegularFile(File(runtimeManager.getComponentsDir(), "cnc-ddraw"), "ddraw.dll")
-                    ?: error("已选择 cnc-ddraw 渲染，但尚未安装 cnc-ddraw 组件；请先在「运行底座」安装或切回 WineD3D")
-                ArchiveExtractor.safeCopyFileNoFollow(ddrawSrc, prefixRoot, File(syswow64Dir, "ddraw.dll"))
-                extraOverrides["ddraw"] = "n,b"
+                if (ddrawSrc != null) {
+                    ArchiveExtractor.safeCopyFileNoFollow(ddrawSrc, prefixRoot, File(syswow64Dir, "ddraw.dll"))
+                    extraOverrides["ddraw"] = "n,b"
+                } else {
+                    effectiveRenderer = RendererBackend.WINED3D
+                    fallbackNotes.add("Renderer CNC_DDRAW -> WINED3D (cnc-ddraw not installed)")
+                    LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: cnc-ddraw not installed, falling back to WINED3D")
+                }
             }
 
             RendererBackend.DXVK_SAREK -> {
-                stageDxvkComponent("dxvk-1.11.1-sarek", prefixRoot, syswow64Dir, system32Dir)
-                extraOverrides["d3d9"] = "n,b"
-                extraOverrides["d3d10core"] = "n,b"
-                extraOverrides["d3d11"] = "n,b"
-                extraOverrides["dxgi"] = "n,b"
+                if (tryStageDxvkComponent("dxvk-1.11.1-sarek", prefixRoot, syswow64Dir, system32Dir)) {
+                    extraOverrides["d3d9"] = "n,b"
+                    extraOverrides["d3d10core"] = "n,b"
+                    extraOverrides["d3d11"] = "n,b"
+                    extraOverrides["dxgi"] = "n,b"
+                } else {
+                    effectiveRenderer = RendererBackend.WINED3D
+                    fallbackNotes.add("Renderer DXVK_SAREK -> WINED3D (dxvk-1.11.1-sarek not installed)")
+                    LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: dxvk-1.11.1-sarek not installed, falling back to WINED3D")
+                }
             }
 
             RendererBackend.DXVK_MODERN -> {
-                stageDxvkComponent("dxvk-2.4.1", prefixRoot, syswow64Dir, system32Dir)
-                extraOverrides["d3d9"] = "n,b"
-                extraOverrides["d3d10core"] = "n,b"
-                extraOverrides["d3d11"] = "n,b"
-                extraOverrides["dxgi"] = "n,b"
+                if (tryStageDxvkComponent("dxvk-2.4.1", prefixRoot, syswow64Dir, system32Dir)) {
+                    extraOverrides["d3d9"] = "n,b"
+                    extraOverrides["d3d10core"] = "n,b"
+                    extraOverrides["d3d11"] = "n,b"
+                    extraOverrides["dxgi"] = "n,b"
+                } else {
+                    effectiveRenderer = RendererBackend.WINED3D
+                    fallbackNotes.add("Renderer DXVK_MODERN -> WINED3D (dxvk-2.4.1 not installed)")
+                    LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: dxvk-2.4.1 not installed, falling back to WINED3D")
+                }
             }
+        }
+        if (effectiveRenderer == RendererBackend.WINED3D) {
+            runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
+            extraOverrides["ddraw"] = "b"
+            extraOverrides["d3d9"] = "b"
+            extraOverrides["d3d10core"] = "b"
+            extraOverrides["d3d11"] = "b"
+            extraOverrides["dxgi"] = "b"
         }
         if (request.videoSafeMode) {
             // Non-destructive media backend bypass: disables winegstreamer/mfplat without altering game files
@@ -276,7 +304,7 @@ class ShioriLaunchOrchestrator(
         env["WRAPPER_DISABLE_PLACED"] = "1"
         env["WRAPPER_DISABLE_PRESENT_WAIT"] = "1"
         env["MESA_VK_WSI_PRESENT_MODE"] = "fifo"
-        if (request.renderer == RendererBackend.DXVK_SAREK) {
+        if (effectiveRenderer == RendererBackend.DXVK_SAREK) {
             env["WRAPPER_NO_PATCH_OPCONSTCOMP"] = "1"
         }
 
@@ -302,7 +330,24 @@ class ShioriLaunchOrchestrator(
         env["ALSA_CONFIG_PATH"] = "${File(imageFsRoot, "usr/share/alsa/alsa.conf").absolutePath}:" +
             File(imageFsRoot, "usr/etc/alsa/conf.d/android_aserver.conf").absolutePath
         env["ALSA_PLUGIN_DIR"] = File(imageFsRoot, "usr/lib/alsa-lib").absolutePath
-        env["WINEDEBUG"] = "err+module,err+dshow,err+seh,fixme-all"
+
+        if (request.verboseDiagnostics) {
+            // Full X-Ray diagnostics: capture X11/GLX/Vulkan/D3D/module/loaddll/media/font warnings + Vulkan wrapper & Mesa logs
+            env["WINEDEBUG"] = "err+all,warn+x11drv,warn+wgl,warn+d3d,warn+vulkan,warn+module,warn+loaddll,warn+dshow,warn+quartz,warn+font,fixme-all"
+            val wrapperLogFile = File(logsDir, "vulkan_wrapper.log")
+            runCatching { wrapperLogFile.delete() }
+            env["WRAPPER_LOG_LEVEL"] = "info"
+            env["WRAPPER_LOG_FILE"] = wrapperLogFile.absolutePath
+            env["MESA_DEBUG"] = "1"
+            env["LIBGL_DEBUG"] = "verbose"
+            env["BOX64_LOG"] = "1"
+            env["BOX64_DYNAREC_MISSING"] = "1"
+        } else {
+            env["WINEDEBUG"] = "err+module,err+dshow,err+seh,fixme-all"
+        }
+        if (fallbackNotes.isNotEmpty()) {
+            env["SHIORIBOX_FALLBACKS"] = fallbackNotes.joinToString("; ")
+        }
 
         // Locale variables for libvnlocale.so + Wine ntdll
         env.putAll(CjkProfileGenerator.buildLocaleEnvVars(effectiveLocale))
@@ -381,7 +426,7 @@ class ShioriLaunchOrchestrator(
         LauncherLogger.info(
             logsDir,
             "PrepareEnv",
-            "Prepared launch in ${System.currentTimeMillis() - t0}ms (renderer=${request.renderer}, mode=${request.wineRuntime}, preset=${request.translatorPreset})",
+            "Prepared launch in ${System.currentTimeMillis() - t0}ms (renderer=$effectiveRenderer, useArm64Ec=$useArm64Ec, preset=${request.translatorPreset}, verbose=${request.verboseDiagnostics})",
         )
 
         return PreparedLaunchPlan(
@@ -413,7 +458,8 @@ class ShioriLaunchOrchestrator(
         var sysVSharedMemory: SysVSharedMemory? = null
         var surfaceAttached = false
         var startedProcess: Process? = null
-        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX
+        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX &&
+            File(runtimeManager.getWineRoot(true), "bin/wine").isFile
         val wineRoot = runtimeManager.getWineRoot(useArm64Ec)
         val imageFsRootFile = runtimeManager.getImageFsRoot()
         val winePrefixDir = File(runtimeManager.getPrefixDir(), ".wine")
@@ -464,8 +510,14 @@ class ShioriLaunchOrchestrator(
             val imageFsRoot = imageFsRootFile.absolutePath
 
             onStage("启动 X11 显示与音频服务…")
+            XServerTelemetry.startSession(
+                File(logsDir, XServerTelemetry.LOG_FILENAME),
+                sessionId.take(8),
+                request.gameTitle,
+            )
             val screenInfo = runCatching { ScreenInfo(request.resolution) }.getOrDefault(ScreenInfo(1280, 720))
             xServer = XServer(screenInfo)
+            XServerTelemetry.log("Init", "ScreenInfo=${screenInfo.width}x${screenInfo.height} vd=${request.virtualDesktop}")
 
             xConnector = XConnectorEpoll(
                 UnixSocketConfig.createSocket(imageFsRoot, UnixSocketConfig.XSERVER_PATH),
@@ -541,9 +593,27 @@ class ShioriLaunchOrchestrator(
             try {
                 logFile.bufferedWriter().use { writer ->
                     writer.write("# ShioriBox Session $sessionId | ${request.gameTitle}\n")
+                    writer.write("# Command=${plan.command.joinToString(" ")}\n")
                     writer.write("# WorkDir=${plan.workingDir.absolutePath}\n")
                     writer.write("# Locale=${plan.effectiveLocale.unixLocale} Overrides=${plan.wineDllOverrides}\n")
                     writer.write("$healthLine\n")
+                    if (request.verboseDiagnostics) {
+                        writer.write("# --- Environment (${plan.environment.size} vars) ---\n")
+                        plan.environment.toSortedMap().forEach { (k, v) ->
+                            writer.write("# ENV $k=$v\n")
+                        }
+                        val dirListing = runCatching {
+                            plan.workingDir.listFiles()
+                                ?.sortedBy { it.name.lowercase() }
+                                ?.take(60)
+                                ?.joinToString(", ") { f ->
+                                    if (f.isDirectory) "${f.name}/" else "${f.name}(${f.length()}B)"
+                                }
+                                .orEmpty()
+                        }.getOrDefault("")
+                        writer.write("# --- WorkDir Files ---\n# $dirListing\n")
+                        writer.write("# --- Process Output ---\n")
+                    }
                     // Flush header immediately so diagnostic bundles NEVER miss a launched session
                     writer.flush()
 
@@ -553,7 +623,7 @@ class ShioriLaunchOrchestrator(
                             writer.write(line)
                             writer.newLine()
                             writer.flush()
-                            if (logSnippet.length < 32_768) {
+                            if (logSnippet.length < 65_536) {
                                 logSnippet.append(line).append('\n')
                             }
                             onLogLine(line)
@@ -561,8 +631,12 @@ class ShioriLaunchOrchestrator(
                     }
                 }
             } catch (t: Throwable) {
-                logSnippet.append("ShioriBox launcher error: ").append(t.message).append('\n')
-                LauncherLogger.error(logsDir, "Monitor", "Session ${sessionId.take(8)} stream error: ${t.message}", t)
+                if (!stopped.get()) {
+                    logSnippet.append("ShioriBox launcher error: ").append(t.message).append('\n')
+                    LauncherLogger.error(logsDir, "Monitor", "Session ${sessionId.take(8)} stream error: ${t.message}", t)
+                } else {
+                    LauncherLogger.info(logsDir, "Monitor", "Session ${sessionId.take(8)} stream closed after user stop")
+                }
             } finally {
                 exitCode = runCatching {
                     if (!process.waitFor(2, TimeUnit.SECONDS)) {
@@ -773,16 +847,14 @@ class ShioriLaunchOrchestrator(
         }
     }
 
-    private fun stageDxvkComponent(
+    private fun tryStageDxvkComponent(
         dxvkId: String,
         prefixRoot: File,
         syswow64Dir: File,
         system32Dir: File,
-    ) {
+    ): Boolean {
         val baseDir = File(runtimeManager.getComponentsDir(), "dxvk/$dxvkId")
-        require(baseDir.isDirectory) {
-            "已选择 $dxvkId，但尚未在「运行底座」安装该 DXVK 组件；请先安装或切回默认 WineD3D"
-        }
+        if (!baseDir.isDirectory) return false
         val dllNames = listOf("d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
         val x32Dir = baseDir.walkTopDown().firstOrNull { it.isDirectory && it.name.equals("x32", ignoreCase = true) }
         val x64Dir = baseDir.walkTopDown().firstOrNull { it.isDirectory && it.name.equals("x64", ignoreCase = true) }
@@ -814,9 +886,7 @@ class ShioriLaunchOrchestrator(
                 }
             }
         }
-        require(stagedCount > 0) {
-            "已安装的 $dxvkId 目录中未找到可用 DXVK DLL（d3d9/d3d11/dxgi），请尝试重新安装"
-        }
+        return stagedCount > 0
     }
 
     private fun findRegularFile(dir: File, exactName: String): File? {

@@ -2,6 +2,8 @@ package io.github.caqingtgas.shioribox.data
 
 import android.content.Context
 import android.os.Build
+import android.os.Process as AndroidProcess
+import com.winlator.cmod.core.XServerTelemetry
 import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
@@ -25,7 +27,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 class GameLibraryRepository(
     private val context: Context,
@@ -194,7 +198,7 @@ class GameLibraryRepository(
             gameDao.getById(gameId)
         }
 
-    fun buildLaunchRequest(entity: GameEntryEntity): VnLaunchRequest {
+    fun buildLaunchRequest(entity: GameEntryEntity, verboseDiagnostics: Boolean = BuildConfig.DEBUG): VnLaunchRequest {
         val requested = entity.parsedLocale()
         val effectiveLocale = if (requested == GameLocale.AUTO) {
             entity.parsedRecommendedLocale()
@@ -221,6 +225,7 @@ class GameLibraryRepository(
             videoSafeMode = entity.videoSafeMode,
             resolution = entity.resolution,
             virtualDesktop = entity.virtualDesktop,
+            verboseDiagnostics = verboseDiagnostics,
         )
     }
 
@@ -286,6 +291,7 @@ class GameLibraryRepository(
         sessionId: String,
         game: GameEntryEntity?,
         extraLogs: Map<String, String> = emptyMap(),
+        rawDebugMode: Boolean = BuildConfig.DEBUG,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val logsDir = runtimeManager.getLogsDir()
@@ -294,17 +300,32 @@ class GameLibraryRepository(
             val outZip = File(exportsDir, "shioribox-diag-${sessionId.take(12)}.zip")
             val collected = linkedMapOf<String, String>()
             collected.putAll(extraLogs)
-            val launcherLogFile = File(logsDir, LauncherLogger.LOG_FILENAME)
-            if (launcherLogFile.isFile) {
-                collected[LauncherLogger.LOG_FILENAME] = runCatching { launcherLogFile.readText() }.getOrDefault("")
+
+            val pinnedLogNames = listOf(
+                LauncherLogger.LOG_FILENAME,
+                XServerTelemetry.LOG_FILENAME,
+                "vulkan_wrapper.log",
+            )
+            for (name in pinnedLogNames) {
+                val f = File(logsDir, name)
+                if (f.isFile && f.length() > 0L) {
+                    collected[name] = runCatching { f.readText() }.getOrDefault("")
+                }
             }
-            logsDir.listFiles { f -> f.isFile && f.extension == "log" && f.name != LauncherLogger.LOG_FILENAME }
+
+            logsDir.listFiles { f -> f.isFile && f.extension == "log" && f.name !in pinnedLogNames }
                 ?.sortedByDescending { it.lastModified() }
-                ?.take(5)
+                ?.take(8)
                 ?.forEach { f ->
                     collected[f.name] = runCatching { f.readText() }.getOrDefault("")
                 }
 
+            if (rawDebugMode) {
+                collected["logcat.log"] = captureProcessLogcat()
+                collected["env_snapshot.txt"] = buildEnvironmentSnapshot()
+            }
+
+            val status = runtimeManager.getStatus()
             val meta = buildString {
                 appendLine("{")
                 appendLine("""  "app": "ShioriBox",""")
@@ -316,7 +337,7 @@ class GameLibraryRepository(
                 appendLine("""  "engine": "${game?.engineId ?: "none"}",""")
                 appendLine("""  "locale": "${game?.selectedLocale ?: "none"}",""")
                 appendLine("""  "renderer": "${game?.rendererBackend ?: "none"}",""")
-                appendLine("""  "runtimeReady": ${runtimeManager.getStatus().isReadyToLaunch}""")
+                appendLine("""  "runtimeReady": ${status.isReadyToLaunch}""")
                 appendLine("}")
             }
             DiagnosticBundleBuilder.createSanitizedZip(
@@ -325,8 +346,110 @@ class GameLibraryRepository(
                 metadataJson = meta,
                 rawLogs = collected,
                 gameDirPath = game?.gameDirPath,
+                sanitizePaths = !rawDebugMode,
             )
             outZip
+        }
+    }
+
+    private fun captureProcessLogcat(): String = runCatching {
+        val pid = AndroidProcess.myPid().toString()
+        val pb = ProcessBuilder("logcat", "-d", "-v", "threadtime", "--pid=$pid", "-t", "1500")
+            .redirectErrorStream(true)
+        val proc = pb.start()
+        val output = proc.inputStream.bufferedReader().use { it.readText() }
+        if (!proc.waitFor(3, TimeUnit.SECONDS)) proc.destroyForcibly()
+        output.ifBlank { "(logcat empty for pid=$pid)" }
+    }.getOrElse { err ->
+        "logcat capture failed: ${err.message}"
+    }
+
+    private suspend fun buildEnvironmentSnapshot(): String = buildString {
+        val status = runtimeManager.getStatus()
+        val imageFs = runtimeManager.getImageFsRoot()
+        val prefixRoot = runtimeManager.getPrefixDir()
+        val winePrefix = File(prefixRoot, ".wine")
+        appendLine("=== Runtime Status ===")
+        appendLine("ready=${status.isReadyToLaunch} prefixInit=${status.prefixInitialized} installed=${status.installedIds.sorted()}")
+        appendLine("missing=${status.missingRequiredIds} wine=${status.wineBinaryPath} box64=${status.box64BinaryPath}")
+        appendLine("nativeLibraryDir=${context.applicationInfo.nativeLibraryDir}")
+        appendLine("filesDir=${context.filesDir.absolutePath}")
+
+        appendLine("\n=== Games DB ===")
+        runCatching { gameDao.listAll() }.getOrDefault(emptyList()).forEach { g ->
+            appendLine(
+                "- title=${g.title} | engine=${g.engineId}(${g.peArchitecture}) | locale=${g.selectedLocale}/${g.recommendedLocale} " +
+                    "| runtime=${g.wineRuntimeMode} | renderer=${g.rendererBackend} | vk=${g.vulkanDriverMode} " +
+                    "| vd=${g.virtualDesktop}:${g.resolution} | lastExit=${g.lastExitCode} | path=${g.gameDirPath}/${g.executableName}",
+            )
+        }
+
+        appendLine("\n=== Dosdevices ===")
+        File(winePrefix, "dosdevices").listFiles()?.sortedBy { it.name }?.forEach { f ->
+            val target = runCatching { Files.readSymbolicLink(f.toPath()).toString() }.getOrElse { "(not symlink)" }
+            appendLine("  ${f.name} -> $target")
+        }
+
+        appendLine("\n=== Key Prefix Files ===")
+        listOf(
+            File(winePrefix, "drive_c/windows/system32/kernel32.dll"),
+            File(winePrefix, "drive_c/windows/system32/wow64.dll"),
+            File(winePrefix, "drive_c/windows/syswow64/kernel32.dll"),
+            File(winePrefix, "drive_c/windows/system32/locale.nls"),
+            File(winePrefix, ".update-timestamp"),
+            File(winePrefix, ".shiori_dll_links"),
+            File(winePrefix, "system.reg"),
+            File(winePrefix, "user.reg"),
+        ).forEach { f ->
+            val sym = runCatching {
+                if (Files.isSymbolicLink(f.toPath())) " -> ${Files.readSymbolicLink(f.toPath())}" else ""
+            }.getOrDefault("")
+            appendLine("  ${f.relativeTo(winePrefix).path}: exists=${f.exists()} len=${f.length()}$sym")
+        }
+
+        appendLine("\n=== Key ImageFS Graphics/Audio Libs ===")
+        listOf(
+            "usr/lib/libvulkan_wrapper.so",
+            "usr/lib/libvulkan.so.1",
+            "usr/lib/libGL.so.1",
+            "usr/lib/libGL.so.1.5.0",
+            "usr/lib/libglapi.so.0",
+            "usr/lib/libandroid-sysvshm.so",
+            "usr/lib/libasound.so.2",
+            "usr/lib/alsa-lib/libasound_module_pcm_android_aserver.so",
+            "usr/bin/box64",
+        ).forEach { rel ->
+            val f = File(imageFs, rel)
+            val sym = runCatching {
+                if (Files.isSymbolicLink(f.toPath())) " -> ${Files.readSymbolicLink(f.toPath())}" else ""
+            }.getOrDefault("")
+            appendLine("  $rel: exists=${f.exists()} len=${f.length()} exec=${f.canExecute()}$sym")
+        }
+
+        appendLine("\n=== wrapper_icd.aarch64.json ===")
+        val icd = File(imageFs, "usr/share/vulkan/icd.d/wrapper_icd.aarch64.json")
+        appendLine(if (icd.isFile) runCatching { icd.readText() }.getOrDefault("(read err)") else "(missing)")
+
+        appendLine("=== fonts.conf ===")
+        val fc = File(imageFs, "usr/etc/fonts/fonts.conf")
+        appendLine(if (fc.isFile) runCatching { fc.readText() }.getOrDefault("(read err)") else "(missing)")
+
+        appendLine("=== user.reg [Software\\\\Wine\\\\Explorer|Drivers|Fonts] ===")
+        val userReg = File(winePrefix, "user.reg")
+        if (userReg.isFile) {
+            runCatching {
+                var capture = false
+                userReg.useLines { seq ->
+                    for (line in seq) {
+                        if (line.startsWith("[")) {
+                            capture = line.contains("Software\\\\Wine\\\\Explorer", ignoreCase = true) ||
+                                line.contains("Software\\\\Wine\\\\Drivers", ignoreCase = true) ||
+                                line.contains("Software\\\\Wine\\\\Fonts]", ignoreCase = true)
+                        }
+                        if (capture) appendLine("  $line")
+                    }
+                }
+            }
         }
     }
 }

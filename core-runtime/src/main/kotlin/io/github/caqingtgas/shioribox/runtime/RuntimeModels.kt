@@ -48,6 +48,7 @@ data class VnLaunchRequest(
     val videoSafeMode: Boolean,
     val resolution: String = "1280x720",
     val virtualDesktop: Boolean = false,
+    val verboseDiagnostics: Boolean = true,
 )
 
 data class PreparedLaunchPlan(

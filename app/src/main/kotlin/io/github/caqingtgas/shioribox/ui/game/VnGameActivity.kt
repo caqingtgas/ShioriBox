@@ -175,7 +175,8 @@ class VnGameActivity : ComponentActivity() {
                 val session = withContext(Dispatchers.IO) {
                     runCatching {
                         if (activityClosed.get()) return@runCatching null
-                        val request = app.repository.buildLaunchRequest(game)
+                        val verbose = app.preferences.settings.value.verboseDiagnostics
+                        val request = app.repository.buildLaunchRequest(game, verboseDiagnostics = verbose)
                         val started = app.launchOrchestrator.startSession(
                             request = request,
                             surfaceHost = view,
@@ -267,7 +268,8 @@ class VnGameActivity : ComponentActivity() {
         lifecycleScope.launch {
             val extra = crashOutcomeState.value?.rawLogSnippet?.let { mapOf("last-session.log" to it) }
                 ?: emptyMap()
-            app.repository.exportDiagnosticBundle(sessionId, currentGame, extra)
+            val rawDebug = app.preferences.settings.value.verboseDiagnostics
+            app.repository.exportDiagnosticBundle(sessionId, currentGame, extra, rawDebugMode = rawDebug)
                 .onSuccess { zip ->
                     val uri = FileProvider.getUriForFile(
                         this@VnGameActivity,

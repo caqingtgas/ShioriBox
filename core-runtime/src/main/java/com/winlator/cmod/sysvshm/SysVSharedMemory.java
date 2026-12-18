@@ -5,6 +5,7 @@ import android.os.SharedMemory;
 import android.system.ErrnoException;
 import android.util.SparseArray;
 
+import com.winlator.cmod.core.XServerTelemetry;
 import com.winlator.cmod.xconnector.XConnectorEpoll;
 
 import java.lang.reflect.InvocationTargetException;
@@ -39,11 +40,14 @@ public class SysVSharedMemory {
         synchronized (shmemories) {
             int index = shmemories.size();
             SharedMemory owner = null;
+            String backend = "ashmem";
             int fd = ashmemCreateRegion(index, size);
             if (fd < 0 && size > 0 && size <= Integer.MAX_VALUE) {
+                backend = "memfd";
                 fd = createMemoryFd("sysvshm-" + index, (int) size);
             }
             if (fd < 0 && size > 0 && size <= Integer.MAX_VALUE) {
+                backend = "SharedMemory";
                 owner = createSharedMemoryOwner("sysvshm-" + index, (int) size);
                 if (owner != null) {
                     fd = getSharedMemoryFd(owner);
@@ -53,7 +57,10 @@ public class SysVSharedMemory {
                     }
                 }
             }
-            if (fd < 0) return -1;
+            if (fd < 0) {
+                XServerTelemetry.log("SysVSHM-ERR", "All SHM allocators failed for size=" + size);
+                return -1;
+            }
 
             SHMemory shmemory = new SHMemory();
             int id = ++maxSHMemoryId;
@@ -61,6 +68,9 @@ public class SysVSharedMemory {
             shmemory.size = size;
             shmemory.sharedMemoryOwner = owner;
             shmemories.put(id, shmemory);
+            if (id <= 10) {
+                XServerTelemetry.log("SysVSHM", "Allocated shmid=" + id + " size=" + size + " backend=" + backend + " fd=" + fd);
+            }
             return id;
         }
     }
