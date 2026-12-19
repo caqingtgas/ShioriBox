@@ -184,7 +184,9 @@ internal class WineProcessScope(
         val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtMost(1_200L)
         if (remaining <= 0) return null
         return try {
-            val process = ProcessBuilder(candidate.serverCommand("-k"))
+            // -k9 signals lingering headless Wine clients immediately so wineserver flushes and exits cleanly
+            // instead of blocking for 2s+ waiting on services.exe/winedevice.exe.
+            val process = ProcessBuilder(candidate.serverCommand("-k9"))
                 .redirectErrorStream(true)
                 .apply {
                     environment()["HOME"] = candidate.prefixRoot.absolutePath
@@ -227,12 +229,12 @@ internal class WineProcessScope(
                 synchronized(output) { output.toString() }.replace(Regex("[\\r\\n]+"), " ").trim()
                     .takeIf { it.isNotEmpty() }?.let { ": $it" }.orEmpty()
             } else ""
-            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k $status (ARM64EC=${candidate.useArm64Ec})$detail")
+            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k9 $status (ARM64EC=${candidate.useArm64Ec})$detail")
             exit
         } catch (interrupted: InterruptedException) {
             throw interrupted
         } catch (failure: Exception) {
-            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k failed: ${failure.message}")
+            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k9 failed: ${failure.message}")
             null
         }
     }

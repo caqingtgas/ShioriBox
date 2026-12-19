@@ -128,7 +128,7 @@ class WineProcessScopeTest {
                 assertEquals(WineStopState.STOPPED, WineProcessScope.checkWineLock(serverDir))
             }
         }
-        val prefix = "wineserver -k $status (ARM64EC=true): "
+        val prefix = "wineserver -k9 $status (ARM64EC=true): "
         val line = logs.walkTopDown().filter { it.isFile }.flatMap { it.readLines().asSequence() }
             .first { prefix in it }
         val detail = line.substringAfter(prefix)

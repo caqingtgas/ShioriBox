@@ -990,10 +990,28 @@ class RuntimeConfigTest {
             engineId = "Unity",
         )
         assertFalse(request.mountVirtualCdRom)
-        assertEquals(listOf("-popupwindow", "-screen-fullscreen", "0"),
-            ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request))
-        assertTrue(ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request.copy(virtualDesktop = true)).isEmpty())
+        assertEquals(
+            listOf("-force-gfx-direct", "-force-d3d11-singlethread", "-popupwindow", "-screen-fullscreen", "0"),
+            ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request),
+        )
+        assertEquals(
+            listOf("-force-gfx-direct", "-force-d3d11-singlethread"),
+            ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request.copy(virtualDesktop = true)),
+        )
         assertTrue(ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request.copy(engineId = "kirikiri")).isEmpty())
+
+        val unityBoxEnv = mutableMapOf("BOX64_DYNAREC_BIGBLOCK" to "1", "BOX64_DYNAREC_CALLRET" to "1")
+        assertTrue(ShioriLaunchOrchestrator.applyUnityBox64Overrides(unityBoxEnv, request))
+        assertEquals("0", unityBoxEnv["BOX64_DYNAREC_BIGBLOCK"])
+        assertEquals("0", unityBoxEnv["BOX64_DYNAREC_CALLRET"])
+        assertEquals("1", unityBoxEnv["BOX64_DYNAREC_STRONGMEM"])
+        assertEquals("1", unityBoxEnv["BOX64_DYNAREC_WEAKBARRIER"])
+        assertEquals("0", unityBoxEnv["BOX64_DYNAREC_WAIT"])
+
+        val perfBoxEnv = mutableMapOf("BOX64_DYNAREC_BIGBLOCK" to "2")
+        assertFalse(ShioriLaunchOrchestrator.applyUnityBox64Overrides(perfBoxEnv, request.copy(translatorPreset = TranslatorPreset.PERFORMANCE)))
+        assertEquals("2", perfBoxEnv["BOX64_DYNAREC_BIGBLOCK"])
+        assertFalse(ShioriLaunchOrchestrator.applyUnityBox64Overrides(perfBoxEnv, request.copy(engineId = "kirikiri")))
 
         val overrides = "version=n,b;d3d11=n"
         assertEquals("$overrides;winemenubuilder.exe=d", ShioriLaunchOrchestrator.withMenuBuilderDisabled(overrides))

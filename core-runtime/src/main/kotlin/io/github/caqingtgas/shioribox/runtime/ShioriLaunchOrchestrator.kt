@@ -333,12 +333,37 @@ class ShioriLaunchOrchestrator(
             return RendererDllOverrides(overrides, patches)
         }
 
-        internal fun unityWindowSafeLaunchArgs(request: VnLaunchRequest): List<String> =
-            if (request.engineId.equals("unity", ignoreCase = true) && !request.virtualDesktop) {
-                listOf("-popupwindow", "-screen-fullscreen", "0")
-            } else {
-                emptyList()
+        internal fun unityWindowSafeLaunchArgs(request: VnLaunchRequest): List<String> {
+            if (!request.engineId.equals("unity", ignoreCase = true)) return emptyList()
+            // Single-threaded direct D3D11 avoids Unity's GfxDeviceWorker ring-buffer deadlock
+            // right after "<RI> Initialized touch support." under Box64/Wine.
+            return buildList {
+                add("-force-gfx-direct")
+                add("-force-d3d11-singlethread")
+                if (!request.virtualDesktop) {
+                    add("-popupwindow")
+                    add("-screen-fullscreen")
+                    add("0")
+                }
             }
+        }
+
+        internal fun applyUnityBox64Overrides(
+            env: MutableMap<String, String>,
+            request: VnLaunchRequest,
+        ): Boolean {
+            if (!request.engineId.equals("unity", ignoreCase = true) ||
+                request.translatorPreset == TranslatorPreset.PERFORMANCE
+            ) return false
+            // Unity MonoBleedingEdge JIT self-modifies code and uses signal-based safepoints;
+            // BIGBLOCK=0 + CALLRET=0 + STRONGMEM=1 + WEAKBARRIER=1 avoids startup hangs under Box64.
+            env["BOX64_DYNAREC_BIGBLOCK"] = "0"
+            env["BOX64_DYNAREC_CALLRET"] = "0"
+            env["BOX64_DYNAREC_STRONGMEM"] = "1"
+            env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
+            env["BOX64_DYNAREC_WAIT"] = "0"
+            return true
+        }
 
         internal fun applyGraphicsDiagnosticsEnv(
             env: MutableMap<String, String>,
@@ -856,6 +881,9 @@ class ShioriLaunchOrchestrator(
                 env["BOX64_DYNAREC_CALLRET"] = "1"
                 env["BOX64_DYNAREC_WAIT"] = "1"
             }
+        }
+        if (!useArm64Ec && applyUnityBox64Overrides(env, request)) {
+            LauncherLogger.info(logsDir, "Box64", "Applied Unity/Mono-safe DynaRec flags (BIGBLOCK=0, CALLRET=0, WEAKBARRIER=1)")
         }
 
         // Assemble command: invoke `box64 wine <WindowsDOSPath>` directly.
