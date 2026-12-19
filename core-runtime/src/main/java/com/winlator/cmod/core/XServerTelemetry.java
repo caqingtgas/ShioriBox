@@ -7,6 +7,8 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Lightweight, bounded event recorder for embedded XServer, GLRenderer, SysVSHM, and ALSA servers.
@@ -20,6 +22,7 @@ public final class XServerTelemetry {
     private static volatile File logFile = null;
     private static volatile String activeSessionId = null;
     private static long writtenBytes = 0L;
+    private static final Map<String, Integer> firstEventCounts = new HashMap<>();
 
     private XServerTelemetry() {}
 
@@ -36,6 +39,7 @@ public final class XServerTelemetry {
             logFile = targetFile;
             activeSessionId = sessionId;
             writtenBytes = 0L;
+            firstEventCounts.clear();
             if (targetFile == null) return;
             try {
                 File parent = targetFile.getParentFile();
@@ -63,6 +67,16 @@ public final class XServerTelemetry {
         File f = logFile;
         if (f == null) return;
         synchronized (LOCK) {
+            writeLineLocked(tag, message);
+        }
+    }
+
+    public static void logFirst(String tag, String message, int limit) {
+        if (logFile == null) return;
+        synchronized (LOCK) {
+            int count = firstEventCounts.getOrDefault(tag, 0);
+            if (count >= limit) return;
+            firstEventCounts.put(tag, count + 1);
             writeLineLocked(tag, message);
         }
     }

@@ -40,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -51,6 +52,7 @@ fun LibraryScreen(
     workGroups: List<GameWorkGroup>,
     selectedGroupDirPath: String?,
     runtimeReady: Boolean,
+    isMaintenanceBusy: Boolean = false,
     isExpandedWidth: Boolean,
     onSelectGroup: (GameWorkGroup) -> Unit,
     onLaunchGame: (GameEntryEntity) -> Unit,
@@ -67,7 +69,7 @@ fun LibraryScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                 Text(
                     text = "栞匣",
                     style = MaterialTheme.typography.headlineMedium,
@@ -84,21 +86,29 @@ fun LibraryScreen(
                         text = subtitle,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
             Button(
                 onClick = onImportDirectory,
                 shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("添加游戏目录")
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "添加目录",
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
 
-        // 未装底座时的真实引导条
-        if (!runtimeReady) {
+        // 底座维护中或未装底座时的真实引导条
+        if (isMaintenanceBusy || !runtimeReady) {
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
                 shape = RoundedCornerShape(16.dp),
@@ -113,14 +123,18 @@ fun LibraryScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "尚未安装 AVG 黄金运行底座，点此在线拉取或导入本地离线包",
+                        text = if (isMaintenanceBusy) {
+                            "正在安装或更新运行底座，完成后即可启动游戏"
+                        } else {
+                            "尚未安装 AVG 黄金运行底座，点此在线拉取或导入本地离线包"
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.weight(1f),
                     )
                     Spacer(Modifier.width(12.dp))
                     Text(
-                        text = "前往配置",
+                        text = if (isMaintenanceBusy) "查看进度" else "前往配置",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -182,7 +196,11 @@ private fun EmptyBookshelf(
                     )
                 }
             }
-            Text("书架还是空的", style = MaterialTheme.typography.titleLarge)
+            Text(
+                text = "书架还是空的",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
             Text(
                 text = "将本地 PC 视觉小说文件夹放入手机或平板存储，添加后自动识别引擎、字体区域、图标与外挂补丁。",
                 style = MaterialTheme.typography.bodyMedium,
@@ -192,10 +210,11 @@ private fun EmptyBookshelf(
             Button(
                 onClick = onImportDirectory,
                 shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 11.dp),
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
-                Text("选择本地游戏目录")
+                Text("选择本地游戏目录", maxLines = 1, softWrap = false)
             }
         }
     }
@@ -255,6 +274,19 @@ private fun WorkShelfCard(
                             contentDescription = group.title,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.matchParentSize(),
+                        )
+                        Box(
+                            modifier = Modifier
+                                .matchParentSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        listOf(
+                                            Color.Transparent,
+                                            Color.Transparent,
+                                            Color.Black.copy(alpha = 0.36f),
+                                        ),
+                                    ),
+                                ),
                         )
                     }
 
@@ -342,10 +374,14 @@ private fun WorkShelfCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    InfoBadge(active.engineDisplayName)
+                    InfoBadge(
+                        text = active.engineDisplayName,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                     InfoBadge(localeLabel)
                 }
                 val metaText = buildString {

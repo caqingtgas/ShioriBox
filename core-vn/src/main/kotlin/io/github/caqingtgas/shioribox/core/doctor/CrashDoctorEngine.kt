@@ -21,6 +21,14 @@ object CrashDoctorEngine {
     private val prefixCoreMissing = Regex("""(?i)(?:could not load kernel32\.dll|init_wow64 could not load)""")
     private val enigmaVirtualBox = Regex("""(?i)\b(?:ZwExtendSection|ZwQueryDirectoryFileEx|Enigma Virtual Box)\b""")
 
+    private val noFrame = Regex("""(?i)\b(?:black[- ]screen|no X11 window was mapped|no (?:visible |rendered |presented )?frames?|(?:frames|presentedFrames|renderedFrames)\s*[=:]\s*0\b|0 frames (?:rendered|presented))\b|黑屏|无帧|未出画""")
+    private val dxvkToWineD3d = Regex("""(?i)\bDXVK\b[^\r\n]{0,120}(?:->|→|fallback to|falling back to)\s*WineD3D\b""")
+    private val graphicsRecovered = Regex("""(?i)\b(?:first frame (?:presented|rendered)|(?:(?:presented|rendered)\s+[1-9]\d*\s+frames?)|(?:[1-9]\d*\s+frames?\s+(?:presented|rendered))|(?:frames|presentedFrames|renderedFrames)\s*[=:]\s*[1-9]\d*|(?:device|swap ?chain) (?:creation succeeded|created successfully|successfully (?:created|initialized))|successfully (?:created|initialized) (?:a |the )?(?:Vulkan )?(?:device|swap ?chain))\b""")
+    private val gpuVendor = Regex("""(?i)\b(?:Adreno|Qualcomm)\b""")
+    private val extensionRejected = Regex("""(?i)(?:pNext|extension(?:s| chain)?|VK_[A-Za-z0-9_]+)""")
+    private val rejection = Regex("""(?i)(?:reject|not supported|unsupported|not present|fail|VK_ERROR_(?:EXTENSION_NOT_PRESENT|FEATURE_NOT_PRESENT))""")
+    private val missingCdRom = Regex("""(?i)(?:\bno (?:usable |available )?cd[- ]?rom(?: drives?)?\b|\bcd[- ]?rom(?: drive)? (?:not found|not detected|missing)\b|\b(?:cannot|could not|unable to) (?:find|detect) (?:a |the )?cd[- ]?rom(?: drive)?\b|(?:没有|未检测到|找不到|找不着|没有找到)(?:可用的)?(?:光驱|光碟机)|CD[- ]?ROMドライブが見つかりません)""")
+
     fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
         if (context.terminatedByUser) return emptyList()
         val earlyAbort = context.exitCode != 0 && context.runDurationMs in 0..15_000
@@ -114,7 +122,61 @@ object CrashDoctorEngine {
                     "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
             }
         }
-        if (context.exitCode != 0) firstEvidence {
+        val usingDxvk = context.renderer == RendererBackend.DXVK_MODERN ||
+            context.renderer == RendererBackend.DXVK_SAREK
+        var frameFailure: String? = null
+        var pendingPNext: String? = null
+        var pendingPNextFailed = false
+        var pendingExtensionRejection: String? = null
+        for (line in logText.lineSequence()) {
+            val bounded = abbreviateMiddle(line, LINE_SCAN_LIMIT)
+            if (graphicsRecovered.containsMatchIn(bounded) || dxvkToWineD3d.containsMatchIn(bounded)) {
+                frameFailure = null
+                pendingPNext = null
+                pendingPNextFailed = false
+                pendingExtensionRejection = null
+                continue
+            }
+            if (bounded.contains("Forcing device creation with a NULL pNext chain", ignoreCase = true)) {
+                // This line announces a retry, not the outcome of the retry.
+                pendingPNext = line
+                pendingPNextFailed = false
+                continue
+            }
+            val noOutput = noFrame.containsMatchIn(bounded)
+            if (noOutput) frameFailure = line
+            if (pendingPNext != null && (noOutput ||
+                (graphics.containsMatchIn(bounded) && failure.containsMatchIn(bounded) && !isRecoverableWglFallback(bounded)))) {
+                pendingPNextFailed = true
+            }
+            if (extensionRejected.containsMatchIn(bounded) && rejection.containsMatchIn(bounded)) {
+                pendingExtensionRejection = line
+            }
+        }
+        val nullPNext = if (usingDxvk && (context.exitCode != 0 || frameFailure != null)) {
+            pendingPNext?.takeIf { pendingPNextFailed }
+                ?: pendingExtensionRejection?.takeIf {
+                    frameFailure != null && firstEvidence(gpuVendor::containsMatchIn) != null
+                }
+        } else null
+        if (nullPNext != null) {
+            find("vulkan-null-pnext", DiagnosisSeverity.HIGH, "Vulkan 扩展链协商失败，游戏未能出画",
+                "驱动拒绝了 DXVK 请求的 Vulkan 扩展链。请在游戏详情页改用 DXVK 1.11.1 Sarek 或 WineD3D；可先在「底座」页下载 DXVK 1.11.1 Sarek。",
+                "切换到 WineD3D", RepairActionType.SWITCH_RENDERER_WINED3D, nullPNext)
+        } else if (usingDxvk && frameFailure != null &&
+            firstEvidence { it.contains("Unity", ignoreCase = true) } != null
+        ) {
+            find("unity-dxvk-blackscreen", DiagnosisSeverity.HIGH, "Unity 游戏在 DXVK 下未能出画",
+                "Unity 的窗口或交换链未正常出画。请在游戏详情页改用 DXVK 1.11.1 Sarek 或 WineD3D；Sarek 可在「底座」页下载。",
+                "切换到 WineD3D", RepairActionType.SWITCH_RENDERER_WINED3D, frameFailure)
+        }
+        firstEvidence(missingCdRom::containsMatchIn)?.let { line ->
+            val severity = if (context.exitCode == 0) DiagnosisSeverity.INFO else DiagnosisSeverity.HIGH
+            find("cdrom-missing", severity, "游戏没有检测到光驱",
+                "在游戏详情页开启「映射为虚拟光驱（E:）」后重新启动，Wine 会以标准虚拟光驱挂载所选游戏目录。",
+                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+        }
+        if (context.exitCode != 0 && findings.none { it.ruleId == "vulkan-null-pnext" || it.ruleId == "unity-dxvk-blackscreen" }) firstEvidence {
             graphics.containsMatchIn(it) && failure.containsMatchIn(it) && !isRecoverableWglFallback(it)
         }?.let { line ->
             val system = driverError.containsMatchIn(abbreviateMiddle(line, LINE_SCAN_LIMIT)) ||

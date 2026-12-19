@@ -17,6 +17,33 @@ class CrashDoctorTest {
         videoSafeMode = false, detectedDisabledHookDlls = listOf("version.dll"))
 
     @Test
+    fun startupWarningsAndRecoveredVulkanAreNotNullPNextFailures() {
+        val retry = "Forcing device creation with a NULL pNext chain"
+        val failed = "vkCreateDevice failed: VK_ERROR_INITIALIZATION_FAILED"
+        val recovered = "Vulkan device created successfully\nfirst frame presented"
+        assertTrue(CrashDoctorEngine.diagnose("$retry\nUnrelated fatal error", context)
+            .none { it.ruleId == "vulkan-null-pnext" })
+        assertTrue(CrashDoctorEngine.diagnose("$retry\n$failed\nno frames presented\n$recovered\nUnrelated fatal error", context)
+            .none { it.ruleId == "vulkan-null-pnext" })
+        assertTrue(CrashDoctorEngine.diagnose("$retry\n$failed\n$recovered", context.copy(exitCode = 0))
+            .none { it.ruleId == "vulkan-null-pnext" })
+    }
+
+    @Test
+    fun effectiveWineD3dWinsOverDxvkFallbackTextAndCdRomIsInformationalOnSuccess() {
+        val ctx = context.copy(renderer = RendererBackend.WINED3D)
+        val findings = CrashDoctorEngine.diagnose("DXVK -> WineD3D\nUnityPlayer: black screen\n" +
+            "Forcing device creation with a NULL pNext chain\nvkCreateDevice failed", ctx)
+        assertTrue(findings.none { it.ruleId == "vulkan-null-pnext" || it.ruleId == "unity-dxvk-blackscreen" })
+        val warning = "Game reports: no CD-ROM drives"
+        val id = "cdrom-missing"
+        assertEquals(io.github.caqingtgas.shioribox.core.doctor.DiagnosisSeverity.INFO,
+            CrashDoctorEngine.diagnose(warning, ctx.copy(exitCode = 0)).single { it.ruleId == id }.severity)
+        assertEquals(io.github.caqingtgas.shioribox.core.doctor.DiagnosisSeverity.HIGH,
+            CrashDoctorEngine.diagnose(warning, ctx).single { it.ruleId == id }.severity)
+    }
+
+    @Test
     fun recognizesSpecificCausesAndOnlyUsesFallbackIfNeeded() {
         val log = """
             err:module:import_dll Library MSVCP140.dll needed by "C:\My Folder\Game.exe" not found
@@ -47,6 +74,31 @@ class CrashDoctorTest {
         )
         assertEquals("wine-prefix-incomplete", prefixCrash.first().ruleId)
         assertTrue("<WIN_SYS>/wow64.dll" in prefixCrash.first().matchedEvidence)
+    }
+
+    @Test
+    fun nullPNextIdentifiesAdrenoDxvkAndPrefersTheWineD3dRepair() {
+        val launch = context.copy(detectedDisabledHookDlls = emptyList())
+        val exact = "Forcing device creation with a NULL pNext chain\nvkCreateDevice failed: VK_ERROR_INITIALIZATION_FAILED"
+        val alternatively = "DXVK - Adreno 735\nVulkan extension chain rejected\nno frames presented"
+        for (log in listOf(exact, alternatively)) {
+            val finding = CrashDoctorEngine.diagnose(log, launch).single()
+            assertEquals("vulkan-null-pnext", finding.ruleId)
+            assertEquals(RepairActionType.SWITCH_RENDERER_WINED3D, finding.actionType)
+            assertTrue("DXVK 1.11.1 Sarek" in finding.explanationZh)
+            assertTrue("底座" in finding.explanationZh)
+        }
+        assertTrue(CrashDoctorEngine.diagnose(exact, launch.copy(exitCode = 0, runDurationMs = 30_000)).isEmpty())
+        assertTrue(CrashDoctorEngine.diagnose(exact, launch.copy(terminatedByUser = true)).isEmpty())
+    }
+
+    @Test
+    fun blackScreenAndMissingCdRomProvideSpecificGuidance() {
+        val launch = context.copy(detectedDisabledHookDlls = emptyList())
+        assertTrue(CrashDoctorEngine.diagnose("UnityPlayer DXVK: black screen", launch)
+            .any { it.ruleId == "unity-dxvk-blackscreen" })
+        assertTrue(CrashDoctorEngine.diagnose("没有光驱请退出", launch)
+            .any { it.ruleId == "cdrom-missing" && "虚拟光驱（E:）" in it.explanationZh })
     }
 
     @Test

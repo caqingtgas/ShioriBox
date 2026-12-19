@@ -66,6 +66,16 @@ object CjkProfileGenerator {
         }
     }
 
+    fun buildVirtualCdRomPatches(mountCdRom: Boolean): List<WineRegistryEntry> = listOf(
+        if (mountCdRom) WineRegistryEntry("Software\\Wine\\Drives", "e:", "cdrom")
+        else WineRegistryEntry("Software\\Wine\\Drives", "e:", "", RegValueType.DELETE),
+    )
+
+    fun buildOfflineServiceTrimPatches(): List<WineRegistryEntry> =
+        listOf("Spooler", "W32Time", "FontCache", "LanmanServer", "LanmanWorkstation", "TermService").map { service ->
+            WineRegistryEntry("System\\ControlSet001\\Services\\$service", "Start", "dword:00000003", RegValueType.DWORD)
+        }
+
     fun buildLocaleEnvVars(locale: GameLocale): Map<String, String> {
         val unixLocale = resolveEffectiveLocale(locale).unixLocale
         return linkedMapOf("VN_WINE_LOCALE" to unixLocale, "LC_ALL" to unixLocale, "LANG" to unixLocale)

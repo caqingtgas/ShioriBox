@@ -100,6 +100,51 @@ class PeIconExtractorTest {
     }
 
     @Test
+    fun diagnosticDistinguishesUnreadablePeResourceAndPayloadFailures() {
+        fun diagnose(name: String, bytes: ByteArray) =
+            PeIconExtractor.extractBestIconWithDiagnostic(temp.resolve(name).toFile().apply { writeBytes(bytes) })
+        val complete = pe(listOf(Icon(5, 16, 16, 32, solidPng(16, 16))))
+        val noResources = complete.clone().also {
+            ByteBuffer.wrap(it).order(LITTLE_ENDIAN).putInt(PE_OFFSET + 24 + 96 + 16, 0)
+        }
+        val noGroup = complete.clone().also {
+            ByteBuffer.wrap(it).order(LITTLE_ENDIAN).putInt(RAW_OFFSET + 16 + 8, 15)
+        }
+        val noPayload = pe(listOf(Icon(5, 16, 16, 32, byteArrayOf(1, 2, 3))))
+        val diagnoses = listOf(
+            "file-unreadable" to PeIconExtractor.extractBestIconWithDiagnostic(temp.resolve("missing.exe").toFile()),
+            "not-pe-or-truncated" to diagnose("truncated.exe", complete.copyOf(32)),
+            "no-rsrc-directory" to diagnose("no-resource.exe", noResources),
+            "no-rt-group-icon" to diagnose("no-group.exe", noGroup),
+            "no-valid-icon-payload" to diagnose("no-payload.exe", noPayload),
+        )
+        for ((reason, diagnostic) in diagnoses) {
+            assertEquals(reason, diagnostic.reason)
+            assertNull(diagnostic.pngBytes)
+        }
+    }
+
+    @Test
+    fun diagnosticKeepsTheExactEmbeddedPngAndIdentifiesDibConversion() {
+        val png = solidPng(48, 48)
+        val pngFile = temp.resolve("embedded.exe").toFile().apply {
+            writeBytes(pe(listOf(Icon(5, 48, 48, 32, png))))
+        }
+        val embedded = PeIconExtractor.extractBestIconWithDiagnostic(pngFile)
+        assertEquals("ok-embedded-png", embedded.reason)
+        assertArrayEquals(png, embedded.pngBytes)
+        assertArrayEquals(PeIconExtractor.extractBestIconPng(pngFile), embedded.pngBytes)
+
+        val dibFile = temp.resolve("dib.exe").toFile().apply {
+            writeBytes(pe(listOf(Icon(7, 1, 1, 32, dib(32, listOf(intArrayOf(0xff112233.toInt())))))))
+        }
+        val converted = PeIconExtractor.extractBestIconWithDiagnostic(dibFile)
+        assertEquals("ok-dib-to-png", converted.reason)
+        assertArrayEquals(intArrayOf(0xff112233.toInt()), decodePng(converted.pngBytes).argb)
+        assertArrayEquals(PeIconExtractor.extractBestIconPng(dibFile), converted.pngBytes)
+    }
+
+    @Test
     fun rejectsOversizedPayloadAndDimensions() {
         val tooWide = Icon(5, 64, 64, 32, solidPng(1025, 1))
         val tooLarge = Icon(6, 64, 64, 32, solidPng(64, 64).copyOf(4 * 1024 * 1024 + 1),

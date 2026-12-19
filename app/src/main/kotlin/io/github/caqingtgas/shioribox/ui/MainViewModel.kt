@@ -19,6 +19,7 @@ import io.github.caqingtgas.shioribox.data.UserSettings
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
+import io.github.caqingtgas.shioribox.runtime.WarmServerResetResult
 import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -90,6 +91,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _runtimeProgress = MutableStateFlow<RuntimeProgress?>(null)
     val runtimeProgress: StateFlow<RuntimeProgress?> = _runtimeProgress.asStateFlow()
 
+    private val _isMaintenanceBusy = MutableStateFlow(false)
+    val isMaintenanceBusy: StateFlow<Boolean> = _isMaintenanceBusy.asStateFlow()
+
+    private val _isResettingWarm = MutableStateFlow(false)
+    val isResettingWarm: StateFlow<Boolean> = _isResettingWarm.asStateFlow()
+
+    private val _logStats = MutableStateFlow(0 to 0L)
+    val logStats: StateFlow<Pair<Int, Long>> = _logStats.asStateFlow()
+
     private val _pendingImport = MutableStateFlow<PendingImportChoice?>(null)
     val pendingImport: StateFlow<PendingImportChoice?> = _pendingImport.asStateFlow()
 
@@ -107,6 +117,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch(Dispatchers.IO) {
             repository.refreshLegacyEntriesOnStartup()
+            _logStats.value = repository.getDiagnosticLogStats()
         }
         viewModelScope.launch {
             games.collect { entries ->
@@ -126,6 +137,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshRuntimeStatus() {
         viewModelScope.launch(Dispatchers.IO) {
             _runtimeStatus.value = runtimeManager.getStatus()
+            _logStats.value = repository.getDiagnosticLogStats()
+        }
+    }
+
+    fun refreshLogStats() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _logStats.value = repository.getDiagnosticLogStats()
+        }
+    }
+
+    fun clearDiagnosticLogs() {
+        viewModelScope.launch {
+            val removed = repository.clearDiagnosticLogs()
+            _logStats.value = repository.getDiagnosticLogStats()
+            _messages.tryEmit(if (removed > 0) "已清空 $removed 个历史诊断日志文件" else "当前没有可清理的历史诊断日志")
+        }
+    }
+
+    fun resetWarmContainer() {
+        if (_isResettingWarm.value) return
+        _isResettingWarm.value = true
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    app.launchOrchestrator.shutdownWarmWineServer("SETTINGS_MANUAL_RESET")
+                }
+                when (result) {
+                    WarmServerResetResult.ResetOk ->
+                        _messages.tryEmit("已释放温热 Wine 后台进程，下次启动将全新冷启容器")
+                    WarmServerResetResult.DeferredSessionActive ->
+                        _messages.tryEmit("当前有游戏会话正在收尾，已标记在退出后自动释放温热容器")
+                    is WarmServerResetResult.CleanupFailed ->
+                        _messages.tryEmit("温热容器释放未完全确认：${result.detail}")
+                }
+            } finally {
+                _isResettingWarm.value = false
+            }
         }
     }
 
@@ -262,6 +310,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repository.updateVirtualDesktop(gameId, enabled) }
     }
 
+    fun updateGameMountVirtualCdRom(gameId: String, enabled: Boolean) {
+        viewModelScope.launch { repository.updateMountVirtualCdRom(gameId, enabled) }
+    }
+
     fun rescanGame(entity: GameEntryEntity) {
         viewModelScope.launch {
             val updated = repository.rescanGame(entity)
@@ -300,33 +352,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun installRequiredComponentsOnline() {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
+        _isMaintenanceBusy.value = true
         viewModelScope.launch {
             try {
-                val currentStatus = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
-                val missing = catalog.filter { it.requiredForMvp && it.id !in currentStatus.installedIds }
-                for (spec in missing) {
-                    val res = runtimeManager.installComponentOnline(spec) { p ->
-                        _runtimeProgress.value = p
+                runCatching {
+                    app.launchOrchestrator.withMaintenanceLock("COMPONENT_INSTALL") {
+                        val currentStatus = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
+                        val missing = catalog.filter { it.requiredForMvp && it.id !in currentStatus.installedIds }
+                        for (spec in missing) {
+                            val res = runtimeManager.installComponentOnline(spec) { p ->
+                                _runtimeProgress.value = p
+                            }
+                            if (res.isFailure) {
+                                _messages.tryEmit(
+                                    "${spec.displayNameZh} 安装失败：${res.exceptionOrNull()?.message ?: "网络或校验错误"}",
+                                )
+                                return@withMaintenanceLock
+                            }
+                        }
+                        val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
+                        val updated = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
+                        _runtimeStatus.value = updated
+                        if (prefixRes.isFailure) {
+                            _messages.tryEmit("容器初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}")
+                        } else if (updated.isReadyToLaunch) {
+                            _messages.tryEmit("AVG 黄金底座已全部就绪")
+                        } else {
+                            _messages.tryEmit("安装已完成，但仍缺少：${updated.missingRequiredIds.joinToString(", ")}")
+                        }
                     }
-                    if (res.isFailure) {
-                        _messages.tryEmit(
-                            "${spec.displayNameZh} 安装失败：${res.exceptionOrNull()?.message ?: "网络或校验错误"}",
-                        )
-                        return@launch
-                    }
-                }
-                val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
-                val updated = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
-                _runtimeStatus.value = updated
-                if (prefixRes.isFailure) {
-                    _messages.tryEmit("容器初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}")
-                } else if (updated.isReadyToLaunch) {
-                    _messages.tryEmit("AVG 黄金底座已全部就绪")
-                } else {
-                    _messages.tryEmit("安装已完成，但仍缺少：${updated.missingRequiredIds.joinToString(", ")}")
+                }.onFailure { err ->
+                    _messages.tryEmit("无法开始底座维护：${err.message ?: "请先退出运行中的游戏"}")
                 }
             } finally {
                 _runtimeProgress.value = null
+                _isMaintenanceBusy.value = false
                 refreshRuntimeStatus()
                 runtimeTaskBusy.set(false)
             }
@@ -335,28 +395,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun installSingleComponentOnline(spec: RuntimeComponentSpec) {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
+        _isMaintenanceBusy.value = true
         viewModelScope.launch {
             try {
-                val res = runtimeManager.installComponentOnline(spec) { p ->
-                    _runtimeProgress.value = p
-                }
-                if (res.isFailure) {
-                    _messages.tryEmit("安装失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
-                    return@launch
-                }
-                val afterInstall = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
-                if (afterInstall.missingRequiredIds.isEmpty() && !afterInstall.prefixInitialized) {
-                    val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
-                    if (prefixRes.isFailure) {
-                        _messages.tryEmit(
-                            "已安装 ${spec.displayNameZh}，但容器初始化失败：${prefixRes.exceptionOrNull()?.message}",
-                        )
-                        return@launch
+                runCatching {
+                    app.launchOrchestrator.withMaintenanceLock("COMPONENT_INSTALL") {
+                        val res = runtimeManager.installComponentOnline(spec) { p ->
+                            _runtimeProgress.value = p
+                        }
+                        if (res.isFailure) {
+                            _messages.tryEmit("安装失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                            return@withMaintenanceLock
+                        }
+                        val afterInstall = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
+                        if (afterInstall.missingRequiredIds.isEmpty() && !afterInstall.prefixInitialized) {
+                            val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
+                            if (prefixRes.isFailure) {
+                                _messages.tryEmit(
+                                    "已安装 ${spec.displayNameZh}，但容器初始化失败：${prefixRes.exceptionOrNull()?.message}",
+                                )
+                                return@withMaintenanceLock
+                            }
+                        }
+                        _messages.tryEmit("已完成安装/修复：${spec.displayNameZh}")
                     }
+                }.onFailure { err ->
+                    _messages.tryEmit("无法开始组件安装：${err.message ?: "请先退出运行中的游戏"}")
                 }
-                _messages.tryEmit("已完成安装/修复：${spec.displayNameZh}")
             } finally {
                 _runtimeProgress.value = null
+                _isMaintenanceBusy.value = false
                 refreshRuntimeStatus()
                 runtimeTaskBusy.set(false)
             }
@@ -365,25 +433,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importLocalRuntimePackage(uri: Uri) {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
+        _isMaintenanceBusy.value = true
         viewModelScope.launch {
             try {
-                val res = runtimeManager.importLocalPackage(uri) { p ->
-                    _runtimeProgress.value = p
-                }
-                if (res.isFailure) {
-                    _messages.tryEmit("离线包导入失败：${res.exceptionOrNull()?.message ?: "格式或校验异常"}")
-                    return@launch
-                }
-                val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
-                if (prefixRes.isFailure) {
-                    _messages.tryEmit(
-                        "离线包已解包，但容器初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}",
-                    )
-                } else {
-                    _messages.tryEmit("离线包导入成功：${res.getOrNull()}")
+                runCatching {
+                    app.launchOrchestrator.withMaintenanceLock("COMPONENT_IMPORT") {
+                        val res = runtimeManager.importLocalPackage(uri) { p ->
+                            _runtimeProgress.value = p
+                        }
+                        if (res.isFailure) {
+                            _messages.tryEmit("离线包导入失败：${res.exceptionOrNull()?.message ?: "格式或校验异常"}")
+                            return@withMaintenanceLock
+                        }
+                        val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
+                        if (prefixRes.isFailure) {
+                            _messages.tryEmit(
+                                "离线包已解包，但容器初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}",
+                            )
+                        } else {
+                            _messages.tryEmit("离线包导入成功：${res.getOrNull()}")
+                        }
+                    }
+                }.onFailure { err ->
+                    _messages.tryEmit("无法开始离线包导入：${err.message ?: "请先退出运行中的游戏"}")
                 }
             } finally {
                 _runtimeProgress.value = null
+                _isMaintenanceBusy.value = false
                 refreshRuntimeStatus()
                 runtimeTaskBusy.set(false)
             }
@@ -392,16 +468,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun reinitializePrefix() {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
+        _isMaintenanceBusy.value = true
         viewModelScope.launch {
             try {
-                val res = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
-                if (res.isSuccess) {
-                    _messages.tryEmit("Wine 容器与 CJK 字体映射已初始化")
-                } else {
-                    _messages.tryEmit("容器初始化失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                runCatching {
+                    app.launchOrchestrator.withMaintenanceLock("PREFIX_REINIT") {
+                        val res = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
+                        if (res.isSuccess) {
+                            _messages.tryEmit("Wine 容器与 CJK 字体映射已初始化")
+                        } else {
+                            _messages.tryEmit("容器初始化失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                        }
+                    }
+                }.onFailure { err ->
+                    _messages.tryEmit("无法开始容器初始化：${err.message ?: "请先退出运行中的游戏"}")
                 }
             } finally {
                 _runtimeProgress.value = null
+                _isMaintenanceBusy.value = false
                 refreshRuntimeStatus()
                 runtimeTaskBusy.set(false)
             }

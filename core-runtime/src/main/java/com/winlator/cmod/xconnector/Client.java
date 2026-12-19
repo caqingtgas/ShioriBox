@@ -1,7 +1,5 @@
 package com.winlator.cmod.xconnector;
 
-import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 public class Client {
@@ -11,8 +9,8 @@ public class Client {
     private XOutputStream outputStream;
     private Object tag;
     protected Thread pollThread;
-    protected int shutdownFd;
-    protected boolean connected;
+    protected int shutdownFd = -1;
+    protected volatile boolean connected;
 
     public Client(XConnectorEpoll connector, ClientSocket clientSocket) {
         this.connector = connector;
@@ -25,6 +23,10 @@ public class Client {
         outputStream = new XOutputStream(clientSocket, connector.getInitialOutputBufferCapacity());
         inputStream.setByteOrder(ByteOrder.LITTLE_ENDIAN);
         outputStream.setByteOrder(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    public XConnectorEpoll getEpollConnector() {
+        return connector;
     }
 
     public XInputStream getInputStream() {
@@ -44,11 +46,6 @@ public class Client {
     }
 
     protected void requestShutdown() {
-        try {
-            ByteBuffer data = ByteBuffer.allocateDirect(8);
-            data.asLongBuffer().put(1);
-            (new ClientSocket(shutdownFd)).write(data);
-        }
-        catch (IOException e) {}
+        if (shutdownFd >= 0) XConnectorEpoll.signalEventFd(shutdownFd);
     }
 }

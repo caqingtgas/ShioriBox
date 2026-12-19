@@ -2,6 +2,7 @@ package io.github.caqingtgas.shioribox.core.pe
 
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -9,14 +10,18 @@ import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.DeflaterOutputStream
 
+data class IconExtractionDiagnostic(val pngBytes: ByteArray?, val reason: String)
+
 /** Reads icon resources from the file on disk; neither loads nor executes the PE. */
 object PeIconExtractor {
-    fun extractBestIconPng(exeFile: File): ByteArray? = guarded {
-        if (!exeFile.isFile) null
-        else RandomAccessFile(exeFile, "r").use { file ->
-            extract(Source(file.length()) { offset, length ->
-                file.seek(offset)
-                ByteArray(length).also { file.readFully(it) }
+    fun extractBestIconPng(exeFile: File): ByteArray? = extractBestIconWithDiagnostic(exeFile).pngBytes
+
+    fun extractBestIconWithDiagnostic(file: File): IconExtractionDiagnostic = guarded {
+        if (!file.isFile) return@guarded failure("file-unreadable")
+        RandomAccessFile(file, "r").use { input ->
+            extract(Source(input.length()) { offset, length ->
+                input.seek(offset)
+                ByteArray(length).also { input.readFully(it) }
             })
         }
     }
@@ -25,38 +30,44 @@ object PeIconExtractor {
         extract(Source(bytes.size.toLong()) { offset, length ->
             bytes.copyOfRange(offset.toInt(), offset.toInt() + length)
         })
-    }
+    }.pngBytes
 
-    private inline fun guarded(block: () -> ByteArray?): ByteArray? = try {
+    private fun failure(reason: String) = IconExtractionDiagnostic(null, reason)
+
+    private inline fun guarded(block: () -> IconExtractionDiagnostic): IconExtractionDiagnostic = try {
         block()
     } catch (_: InvalidPe) {
-        null
+        failure("not-pe-or-truncated")
+    } catch (_: EOFException) {
+        failure("not-pe-or-truncated")
     } catch (_: IOException) {
-        null
+        failure("file-unreadable")
     } catch (_: SecurityException) {
-        null
+        failure("file-unreadable")
     }
 
-    private fun extract(source: Source): ByteArray? {
+    private fun extract(source: Source): IconExtractionDiagnostic {
         val dos = source.read(0, 64)
-        if (dos.u16(0) != 0x5a4d) return null
+        if (dos.u16(0) != 0x5a4d) throw InvalidPe()
         val peOffset = dos.u32(0x3c)
-        if (peOffset < 64) return null
+        if (peOffset < 64) throw InvalidPe()
         val coff = source.read(peOffset, 24)
-        if (coff.u32(0) != 0x4550L) return null
+        if (coff.u32(0) != 0x4550L) throw InvalidPe()
         val sectionCount = coff.u16(6)
         val optionalSize = coff.u16(20)
-        if (sectionCount !in 1..96 || optionalSize < 2) return null
+        if (sectionCount !in 1..96 || optionalSize < 2) throw InvalidPe()
         val optional = source.read(peOffset + 24, optionalSize)
         val directories = when (optional.u16(0)) {
             0x010b -> 96
             0x020b -> 112
-            else -> return null
+            else -> throw InvalidPe()
         }
-        if (optionalSize < directories + 24 || optional.u32(directories - 4) <= 2) return null
+        if (optionalSize < directories) throw InvalidPe()
+        if (optional.u32(directories - 4) <= 2) return failure("no-rsrc-directory")
+        if (optionalSize < directories + 24) throw InvalidPe()
         val resourceRva = optional.u32(directories + 16)
         val resourceSize = optional.u32(directories + 20)
-        if (resourceRva == 0L || resourceSize < 16) return null
+        if (resourceRva == 0L || resourceSize < 16) return failure("no-rsrc-directory")
 
         val tableOffset = peOffset + 24 + optionalSize
         val table = source.read(tableOffset, sectionCount * 40)
@@ -74,8 +85,9 @@ object PeIconExtractor {
                 }
             }
         // Resolve only file-backed resource addresses; unrelated virtual sections may overlap.
-        val resourceSection = sections.firstOrNull { it.offset(resourceRva, resourceSize) != null } ?: return null
-        val resourceOffset = resourceSection.offset(resourceRva, resourceSize) ?: return null
+        val resourceSection = sections.firstOrNull { it.offset(resourceRva, resourceSize) != null }
+            ?: return failure("no-rsrc-directory")
+        val resourceOffset = resourceSection.offset(resourceRva, resourceSize) ?: return failure("no-rsrc-directory")
         val resources = ResourceTree(source, resourceOffset, resourceSize) { rva, size ->
             resourceSection.offset(rva, size) ?: sections.firstNotNullOfOrNull { it.offset(rva, size) }
         }
@@ -98,10 +110,12 @@ object PeIconExtractor {
         private var entriesLeft = MAX_RESOURCE_ENTRIES
         private var groupEntriesLeft = MAX_RESOURCE_ENTRIES
 
-        fun bestIcon(): ByteArray? {
+        fun bestIcon(): IconExtractionDiagnostic {
             val groups = mutableListOf<Leaf>()
             val icons = mutableMapOf<Int, MutableList<Leaf>>()
-            for (type in entries(0)) {
+            val types = entries(0)
+            if (types.none { it.id == RT_GROUP_ICON }) return failure("no-rt-group-icon")
+            for (type in types) {
                 if (!type.directory || type.target == 0L || (type.id != RT_GROUP_ICON && type.id != RT_ICON)) continue
                 for (item in entries(type.target)) {
                     if (!item.directory || item.target == 0L || item.target == type.target) continue
@@ -138,11 +152,14 @@ object PeIconExtractor {
                     if (leaf.length > remainingBytes || !triedPayloads.add(leaf.offset to leaf.length)) continue
                     remainingBytes -= leaf.length
                     val payload = source.read(leaf.offset, leaf.length)
-                    val png = if (payload.hasPngSignature()) payload.takeIf(::validEmbeddedPng) else dibToPng(payload)
-                    if (png != null) return png
+                    if (payload.hasPngSignature()) {
+                        if (validEmbeddedPng(payload)) return IconExtractionDiagnostic(payload, "ok-embedded-png")
+                    } else {
+                        dibToPng(payload)?.let { return IconExtractionDiagnostic(it, "ok-dib-to-png") }
+                    }
                 }
             }
-            return null
+            return failure("no-valid-icon-payload")
         }
 
         private fun entries(offset: Long): List<Entry> {

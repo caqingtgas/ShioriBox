@@ -1,9 +1,11 @@
+#define _GNU_SOURCE
 #include <jni.h>
 #include <sys/epoll.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/eventfd.h>
+#include <errno.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <string.h>
@@ -18,7 +20,7 @@
 JNIEXPORT jint JNICALL
 Java_com_winlator_cmod_xconnector_XConnectorEpoll_createAFUnixSocket(JNIEnv *env, jobject obj,
                                                                 jstring path) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
 
     struct sockaddr_un serverAddr;
@@ -44,7 +46,7 @@ Java_com_winlator_cmod_xconnector_XConnectorEpoll_createAFUnixSocket(JNIEnv *env
 
 JNIEXPORT jint JNICALL
 Java_com_winlator_cmod_xconnector_XConnectorEpoll_createEpollFd(JNIEnv *env, jobject obj) {
-    return epoll_create(MAX_EVENTS);
+    return epoll_create1(EPOLL_CLOEXEC);
 }
 
 JNIEXPORT void JNICALL
@@ -62,9 +64,10 @@ Java_com_winlator_cmod_xconnector_XConnectorEpoll_doEpollIndefinitely(JNIEnv *en
 
     struct epoll_event events[MAX_EVENTS];
     int numFds = epoll_wait(epollFd, events, MAX_EVENTS, -1);
+    if (numFds < 0 && errno == EINTR) return JNI_TRUE;
     for (int i = 0; i < numFds; i++) {
         if (events[i].data.fd == serverFd) {
-            int clientFd = accept(serverFd, NULL, NULL);
+            int clientFd = accept4(serverFd, NULL, NULL, SOCK_CLOEXEC);
             if (clientFd >= 0) {
                 if (addClientToEpoll) {
                     struct epoll_event event;
@@ -82,6 +85,7 @@ Java_com_winlator_cmod_xconnector_XConnectorEpoll_doEpollIndefinitely(JNIEnv *en
         else if (events[i].events & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
             (*env)->CallVoidMethod(env, obj, handleExistingConnection, events[i].data.fd);
         }
+        if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
     }
 
     return numFds >= 0;
@@ -120,7 +124,18 @@ Java_com_winlator_cmod_xconnector_ClientSocket_write(JNIEnv *env, jobject obj, j
 
 JNIEXPORT jint JNICALL
 Java_com_winlator_cmod_xconnector_XConnectorEpoll_createEventFd(JNIEnv *env, jobject obj) {
-    return eventfd(0, EFD_NONBLOCK);
+    return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+}
+
+JNIEXPORT void JNICALL
+Java_com_winlator_cmod_xconnector_XConnectorEpoll_signalEventFd(JNIEnv *env, jclass cls, jint fd) {
+    while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+}
+
+JNIEXPORT void JNICALL
+Java_com_winlator_cmod_xconnector_XConnectorEpoll_drainEventFd(JNIEnv *env, jclass cls, jint fd) {
+    eventfd_t value;
+    while (eventfd_read(fd, &value) < 0 && errno == EINTR) {}
 }
 
 JNIEXPORT jint JNICALL
@@ -143,7 +158,7 @@ Java_com_winlator_cmod_xconnector_ClientSocket_recvAncillaryMsg(JNIEnv *env, job
         .msg_controllen = sizeof(struct cmsghdr) + MAX_FDS * sizeof(int)
     };
 
-    int size = recvmsg(clientFd, &msg, 0);
+    int size = recvmsg(clientFd, &msg, MSG_CMSG_CLOEXEC);
 
     if (size >= 0) {
         struct cmsghdr *cmsg;

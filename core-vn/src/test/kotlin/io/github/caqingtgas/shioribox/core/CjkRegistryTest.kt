@@ -16,6 +16,34 @@ class CjkRegistryTest {
     @TempDir lateinit var temp: Path
 
     @Test
+    fun virtualCdRomPatchAddsAndRemovesOnlyTheEEntry() {
+        val enabled = CjkProfileGenerator.buildVirtualCdRomPatches(true)
+        val disabled = CjkProfileGenerator.buildVirtualCdRomPatches(false)
+        assertEquals(listOf(WineRegistryEntry("Software\\Wine\\Drives", "e:", "cdrom")), enabled)
+        assertEquals(listOf(WineRegistryEntry("Software\\Wine\\Drives", "e:", "", RegValueType.DELETE)), disabled)
+        val existing = WineRegistryPatcher.patchContent("", listOf(WineRegistryEntry("Software\\Wine\\Drives", "d:", "hd")))
+        val mounted = WineRegistryPatcher.patchContent(existing, enabled)
+        assertTrue(mounted.contains("\"e:\"=\"cdrom\""))
+        val removed = WineRegistryPatcher.patchContent(mounted, disabled)
+        assertFalse(removed.contains("\"e:\""))
+        assertTrue(removed.contains("\"d:\"=\"hd\""))
+    }
+
+    @Test
+    fun offlineServiceTrimDisablesOnlyTheNamedNonessentialServices() {
+        val patches = CjkProfileGenerator.buildOfflineServiceTrimPatches()
+        assertEquals(
+            setOf("Spooler", "W32Time", "FontCache", "LanmanServer", "LanmanWorkstation", "TermService")
+                .map { "System\\ControlSet001\\Services\\$it" }.toSet(),
+            patches.map { it.section }.toSet(),
+        )
+        assertEquals(6, patches.size)
+        assertTrue(patches.all { it.name == "Start" && it.type == RegValueType.DWORD })
+        val reg = WineRegistryPatcher.patchContent("", patches)
+        assertEquals(6, reg.lineSequence().count { it == "\"Start\"=dword:00000003" })
+    }
+
+    @Test
     fun switchesCodePageAndCjkFallbackInPlaceWithoutTouchingOtherKeys() {
         val keep = """
             [Software\\Unrelated] 123456789

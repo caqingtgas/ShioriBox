@@ -2,6 +2,7 @@ package io.github.caqingtgas.shioribox.ui.game
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -26,6 +27,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosisSeverity
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticFinding
@@ -87,6 +89,7 @@ fun CrashDoctorDialog(
                                 Button(
                                     onClick = { onApplyRepairAndRetry(finding.actionType) },
                                     shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                                 ) {
                                     Icon(
                                         Icons.Rounded.Build,
@@ -94,7 +97,12 @@ fun CrashDoctorDialog(
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Spacer(Modifier.width(6.dp))
-                                    Text(finding.actionLabelZh)
+                                    Text(
+                                        text = finding.actionLabelZh,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                         }
@@ -105,10 +113,11 @@ fun CrashDoctorDialog(
                     onClick = onExportDiagnostic,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("导出脱敏诊断包（用于进一步排查）")
+                    Text("导出诊断包", maxLines = 1, softWrap = false)
                 }
             }
         },

@@ -2,6 +2,7 @@ package com.winlator.cmod.xserver;
 
 import androidx.collection.ArrayMap;
 
+import com.winlator.cmod.xconnector.Client;
 import com.winlator.cmod.xconnector.XInputStream;
 import com.winlator.cmod.xconnector.XOutputStream;
 import com.winlator.cmod.xserver.events.Event;
@@ -19,13 +20,19 @@ public class XClient implements XResourceManager.OnResourceLifecycleListener {
     private int initialLength;
     private final XInputStream inputStream;
     private final XOutputStream outputStream;
+    private final Client connectionClient;
     private final ArrayMap<Window, EventListener> eventListeners = new ArrayMap<>();
     private final ArrayList<XResource> resources = new ArrayList<>();
 
     public XClient(XServer xServer, XInputStream inputStream, XOutputStream outputStream) {
+        this(xServer, inputStream, outputStream, null);
+    }
+
+    XClient(XServer xServer, XInputStream inputStream, XOutputStream outputStream, Client connectionClient) {
         this.xServer = xServer;
         this.inputStream = inputStream;
         this.outputStream = outputStream;
+        this.connectionClient = connectionClient;
 
         try (XLock lock = xServer.lockAll()) {
             resourceIDBase = xServer.resourceIDs.get();
@@ -34,6 +41,10 @@ public class XClient implements XResourceManager.OnResourceLifecycleListener {
             xServer.graphicsContextManager.addOnResourceLifecycleListener(this);
             xServer.cursorManager.addOnResourceLifecycleListener(this);
         }
+    }
+
+    public Client getConnectionClient() {
+        return connectionClient;
     }
 
     public void registerAsOwnerOfResource(XResource resource) {

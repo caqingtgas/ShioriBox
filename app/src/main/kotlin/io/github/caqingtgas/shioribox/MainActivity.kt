@@ -10,13 +10,17 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.widget.Toast
+import android.graphics.Color as AndroidColor
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
@@ -25,6 +29,7 @@ import io.github.caqingtgas.shioribox.ui.MainViewModel
 import io.github.caqingtgas.shioribox.ui.ShioriAppRoot
 import io.github.caqingtgas.shioribox.ui.game.VnGameActivity
 import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
+import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -81,6 +86,27 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by viewModel.settings.collectAsState()
             val windowSizeClass = calculateWindowSizeClass(this)
+            val systemDark = isSystemInDarkTheme()
+            val useDark = when (settings.themeMode) {
+                ThemeMode.DARK -> true
+                ThemeMode.LIGHT -> false
+                ThemeMode.SYSTEM -> systemDark
+            }
+            DisposableEffect(useDark) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (useDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (useDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                )
+                onDispose {}
+            }
 
             ShioriBoxTheme(themeMode = settings.themeMode) {
                 ShioriAppRoot(

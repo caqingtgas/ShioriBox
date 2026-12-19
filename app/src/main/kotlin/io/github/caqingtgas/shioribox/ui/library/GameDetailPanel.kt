@@ -11,11 +11,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -142,6 +144,7 @@ fun formatPlayTime(seconds: Long): String {
 fun GameDetailPanel(
     group: GameWorkGroup,
     runtimeStatus: RuntimeInstallStatus,
+    isMaintenanceBusy: Boolean = false,
     onSelectVariant: (GameEntryEntity) -> Unit,
     onScanMoreVariants: (File) -> Unit,
     onLaunch: (GameEntryEntity) -> Unit,
@@ -155,6 +158,7 @@ fun GameDetailPanel(
     onTranslatorPresetChange: (TranslatorPreset) -> Unit,
     onResolutionChange: (String) -> Unit,
     onVirtualDesktopChange: (Boolean) -> Unit,
+    onMountVirtualCdRomChange: (Boolean) -> Unit,
     onOpenSaves: (GameEntryEntity) -> Unit,
     onRescan: (GameEntryEntity) -> Unit,
     onDeleteVariant: (GameEntryEntity) -> Unit,
@@ -280,30 +284,48 @@ fun GameDetailPanel(
         // 主操作按钮组
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(
-                onClick = { if (runtimeStatus.isReadyToLaunch) onLaunch(game) else onGoToRuntime() },
+                onClick = {
+                    if (isMaintenanceBusy || !runtimeStatus.isReadyToLaunch) onGoToRuntime()
+                    else onLaunch(game)
+                },
+                enabled = !isMaintenanceBusy,
                 modifier = Modifier
                     .weight(1f)
-                    .height(48.dp),
+                    .heightIn(min = 46.dp),
                 shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             ) {
-                Icon(Icons.Rounded.PlayArrow, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text(if (runtimeStatus.isReadyToLaunch) "开始阅读" else "先安装底座")
+                Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = when {
+                        isMaintenanceBusy -> "底座维护中"
+                        runtimeStatus.isReadyToLaunch -> "开始阅读"
+                        else -> "安装底座"
+                    },
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             OutlinedButton(
                 onClick = { onOpenSaves(game) },
-                modifier = Modifier.height(48.dp),
+                modifier = Modifier.heightIn(min = 46.dp),
                 shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 Icon(Icons.Rounded.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("存档")
+                Spacer(Modifier.width(5.dp))
+                Text("存档", maxLines = 1, softWrap = false)
             }
-            IconButton(onClick = { onRescan(game) }) {
+            IconButton(
+                onClick = { onRescan(game) },
+                modifier = Modifier.size(40.dp),
+            ) {
                 Icon(Icons.Rounded.Refresh, contentDescription = "重新体检")
             }
             IconButton(
@@ -314,6 +336,7 @@ fun GameDetailPanel(
                         onDeleteGroup(group)
                     }
                 },
+                modifier = Modifier.size(40.dp),
             ) {
                 Icon(
                     Icons.Rounded.DeleteOutline,
@@ -335,15 +358,19 @@ fun GameDetailPanel(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (group.variants.size > 1) "启动版本（各自独立记忆设置）" else "启动程序",
+                        text = if (group.variants.size > 1) "启动版本（独立设置）" else "启动程序",
                         style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp),
                     )
                     TextButton(
                         onClick = { onScanMoreVariants(File(group.gameDirPath)) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     ) {
                         Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("添加同目录程序")
+                        Text("添加程序", maxLines = 1, softWrap = false)
                     }
                 }
                 FlowRow(
@@ -465,6 +492,30 @@ fun GameDetailPanel(
                 Switch(
                     checked = game.videoSafeMode,
                     onCheckedChange = onVideoSafeModeChange,
+                )
+            }
+        }
+
+        // 标准 Wine 虚拟光驱映射（兼容检测光驱盘符的早期本地光盘版视觉小说）
+        ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("映射为虚拟光驱（E:）", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "按标准 Wine 光驱盘符挂载当前游戏目录；遇到老游戏弹窗提示“没有光驱”时开启，不涉及任何破解逻辑。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = game.mountVirtualCdRom,
+                    onCheckedChange = onMountVirtualCdRomChange,
                 )
             }
         }
@@ -629,7 +680,14 @@ fun GameDetailPanel(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text("模拟虚拟桌面（老游戏窗口异常时开启）", style = MaterialTheme.typography.bodyMedium)
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("模拟虚拟桌面", style = MaterialTheme.typography.bodyLarge)
+                                Text(
+                                    text = "老游戏窗口错位或弹不出独立窗口时开启",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             Switch(
                                 checked = game.virtualDesktop,
                                 onCheckedChange = onVirtualDesktopChange,
@@ -646,31 +704,43 @@ fun GameDetailPanel(
             onDismissRequest = { showDeleteDialog = false },
             title = { Text("从书架移除《${group.title}》") },
             text = {
-                Text("当前作品包含 ${group.variants.size} 个启动项。移除仅清除书架记录，不会删除手机上的本地游戏文件。")
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteDialog = false
-                        onDeleteVariant(game)
-                    },
-                ) {
-                    Text("仅移除当前启动项")
-                }
-            },
-            dismissButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TextButton(
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "当前作品包含 ${group.variants.size} 个启动项。移除仅清除书架记录，不会删除手机上的本地游戏文件。",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Button(
+                        onClick = {
+                            showDeleteDialog = false
+                            onDeleteVariant(game)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("仅移除当前启动项（${game.displayVariantTitle()}）", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
                         onClick = {
                             showDeleteDialog = false
                             onDeleteGroup(group)
                         },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("移除整部作品", color = MaterialTheme.colorScheme.error)
+                        Text(
+                            text = "移除整部作品（共 ${group.variants.size} 项）",
+                            color = MaterialTheme.colorScheme.error,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    TextButton(onClick = { showDeleteDialog = false }) {
-                        Text("取消")
-                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDeleteDialog = false }) {
+                    Text("取消", maxLines = 1, softWrap = false)
                 }
             },
         )

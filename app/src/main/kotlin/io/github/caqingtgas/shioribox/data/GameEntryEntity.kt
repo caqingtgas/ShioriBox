@@ -1,5 +1,6 @@
 package io.github.caqingtgas.shioribox.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import io.github.caqingtgas.shioribox.core.model.GameLocale
@@ -43,6 +44,8 @@ data class GameEntryEntity(
     val extractedIconPath: String? = null,
     val variantLabel: String = "",
     val isPrimaryLaunch: Boolean = false,
+    @ColumnInfo(defaultValue = "0")
+    val mountVirtualCdRom: Boolean = false,
 ) {
     fun parsedLocale(): GameLocale =
         runCatching { GameLocale.valueOf(selectedLocale) }.getOrDefault(GameLocale.AUTO)

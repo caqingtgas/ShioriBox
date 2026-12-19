@@ -9,7 +9,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [GameEntryEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class ShioriDatabase : RoomDatabase() {
@@ -25,6 +25,12 @@ abstract class ShioriDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE games ADD COLUMN mountVirtualCdRom INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var instance: ShioriDatabase? = null
 
@@ -35,7 +41,7 @@ abstract class ShioriDatabase : RoomDatabase() {
                     ShioriDatabase::class.java,
                     "shioribox.db",
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }

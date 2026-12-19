@@ -567,7 +567,7 @@ class ShioriRuntimeManager(private val context: Context) {
                 onProgress(RuntimeProgress("prefix", "写入 CJK 字体映射与区域注册表…", 96))
                 val etcFonts = File(imageFs, "usr/etc/fonts").apply { mkdirs() }
                 val fontsConf = File(etcFonts, "fonts.conf")
-                ArchiveExtractor.safeWriteTextNoFollow(
+                ArchiveExtractor.writeTextIfChangedNoFollow(
                     rootDir = imageFs,
                     target = fontsConf,
                     content = FontConfigGenerator.generateFontsConf(
@@ -653,7 +653,7 @@ class ShioriRuntimeManager(private val context: Context) {
                 "file_format_version": "1.0.0"
             }
         """.trimIndent() + "\n"
-        ArchiveExtractor.safeWriteTextNoFollow(imageFs, icdFile, icdJson)
+        ArchiveExtractor.writeTextIfChangedNoFollow(imageFs, icdFile, icdJson)
         return icdFile
     }
 

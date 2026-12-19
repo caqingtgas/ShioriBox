@@ -9,10 +9,12 @@ import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.FileVisitResult
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.zip.GZIPInputStream
@@ -200,7 +202,49 @@ object ArchiveExtractor {
     }
 
     fun safeWriteTextNoFollow(rootDir: File, target: File, content: String) {
-        safeWriteBytesNoFollow(rootDir, target, content.toByteArray(Charsets.UTF_8))
+        val targetPath = checkedTextTarget(rootDir, target)
+        Files.createDirectories(rootDir.toPath().toAbsolutePath().normalize())
+        createDirectoriesNoFollow(rootDir, targetPath.parent.toFile())
+        if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(targetPath)
+        ) throw SecurityException("目标不是普通文件：$target")
+        val temp = Files.createTempFile(targetPath.parent, ".shiori-text-", ".tmp")
+        try {
+            Files.newOutputStream(temp, LinkOption.NOFOLLOW_LINKS).use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+            }
+            try {
+                Files.move(temp, targetPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temp, targetPath, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+
+    fun writeTextIfChangedNoFollow(rootDir: File, target: File, content: String): Boolean {
+        val targetPath = checkedTextTarget(rootDir, target)
+        val expected = content.toByteArray(Charsets.UTF_8)
+        if (Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+            val matches = runCatching {
+                Files.newInputStream(targetPath, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+                    .buffered().use { input ->
+                        expected.all { input.read() == (it.toInt() and 0xff) } && input.read() == -1
+                    }
+            }.getOrDefault(false)
+            if (matches) return false
+        }
+        safeWriteTextNoFollow(rootDir, target, content)
+        return true
+    }
+
+    private fun checkedTextTarget(rootDir: File, target: File): Path {
+        val rootPath = rootDir.toPath().toAbsolutePath().normalize()
+        val targetPath = target.toPath().toAbsolutePath().normalize()
+        if (targetPath == rootPath || !targetPath.startsWith(rootPath)) throw SecurityException("目标文件越界：$target")
+        assertNoSymlinkAncestors(rootDir, targetPath.toFile())
+        return targetPath
     }
 
     fun safeWriteBytesNoFollow(rootDir: File, target: File, bytes: ByteArray) {

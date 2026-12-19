@@ -119,6 +119,7 @@ class GameLibraryRepository(
             extractedIconPath = extractedIconRel,
             variantLabel = variantLabel,
             isPrimaryLaunch = isPrimaryLaunch,
+            mountVirtualCdRom = existing?.mountVirtualCdRom ?: false,
         )
     }
 
@@ -334,6 +335,10 @@ class GameLibraryRepository(
         gameDao.updateVirtualDesktop(gameId, virtualDesktop)
     }
 
+    suspend fun updateMountVirtualCdRom(gameId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        gameDao.updateMountVirtualCdRom(gameId, enabled)
+    }
+
     suspend fun deleteGame(id: String) = withContext(Dispatchers.IO) {
         gameDao.deleteAndPromotePrimary(id)
     }
@@ -404,11 +409,21 @@ class GameLibraryRepository(
             verboseDiagnostics = verboseDiagnostics,
             engineId = entity.engineId,
             chromiumSoftwareMode = true,
+            mountVirtualCdRom = entity.mountVirtualCdRom,
         )
     }
 
     private fun extractAndCacheIcon(canonExe: File): String? = runCatching {
-        val pngBytes = PeIconExtractor.extractBestIconPng(canonExe) ?: return@runCatching null
+        val diag = PeIconExtractor.extractBestIconWithDiagnostic(canonExe)
+        val pngBytes = diag.pngBytes
+        if (pngBytes == null) {
+            LauncherLogger.info(
+                runtimeManager.getLogsDir(),
+                "IconExtract",
+                "${canonExe.name} (${canonExe.length()}B): ${diag.reason}",
+            )
+            return@runCatching null
+        }
         val iconsDir = File(context.filesDir, "icons").apply { mkdirs() }
         val key = sha256Hex("${canonExe.absolutePath}|${canonExe.length()}|${canonExe.lastModified()}").take(24)
         val outFile = File(iconsDir, "$key.png")
@@ -420,6 +435,37 @@ class GameLibraryRepository(
         }
         "icons/$key.png"
     }.getOrNull()
+
+    suspend fun getDiagnosticLogStats(): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        val logsDir = runtimeManager.getLogsDir()
+        if (!Files.isDirectory(logsDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return@withContext 0 to 0L
+        var count = 0
+        var bytes = 0L
+        logsDir.listFiles().orEmpty().forEach { f ->
+            if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                count++
+                bytes += f.length()
+            }
+        }
+        count to bytes
+    }
+
+    suspend fun clearDiagnosticLogs(): Int = withContext(Dispatchers.IO) {
+        val logsDir = runtimeManager.getLogsDir()
+        if (!Files.isDirectory(logsDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return@withContext 0
+        var removed = 0
+        logsDir.listFiles().orEmpty().forEach { f ->
+            val p = f.toPath()
+            if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) &&
+                (f.extension.equals("log", true) || f.extension.equals("txt", true))
+            ) {
+                if (runCatching { Files.deleteIfExists(p) }.getOrDefault(false)) {
+                    removed++
+                }
+            }
+        }
+        removed
+    }
 
     private fun sha256Hex(text: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
@@ -616,7 +662,7 @@ class GameLibraryRepository(
                 "- title=${g.title} [${g.variantLabel}] primary=${g.isPrimaryLaunch} autoFit=${g.autoFitWindow} " +
                     "| engine=${g.engineId}(${g.peArchitecture}) | locale=${g.selectedLocale}/${g.recommendedLocale} " +
                     "| runtime=${g.wineRuntimeMode} | renderer=${g.rendererBackend} | vk=${g.vulkanDriverMode} " +
-                    "| vd=${g.virtualDesktop}:${g.resolution} | icon=${g.extractedIconPath != null} | lastExit=${g.lastExitCode} " +
+                    "| vd=${g.virtualDesktop}:${g.resolution} | cdrom=${g.mountVirtualCdRom} | icon=${g.extractedIconPath != null} | lastExit=${g.lastExitCode} " +
                     "| path=${g.gameDirPath}/${g.executableName}",
             )
         }

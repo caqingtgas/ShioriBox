@@ -61,6 +61,9 @@ interface GameEntryDao {
     @Query("UPDATE games SET autoFitWindow = :autoFitWindow WHERE id = :id")
     suspend fun updateAutoFitWindow(id: String, autoFitWindow: Boolean)
 
+    @Query("UPDATE games SET mountVirtualCdRom = :enabled WHERE id = :id")
+    suspend fun updateMountVirtualCdRom(id: String, enabled: Boolean)
+
     @Query("UPDATE games SET isPrimaryLaunch = 0 WHERE gameDirPath = :gameDirPath")
     suspend fun clearPrimaryInDir(gameDirPath: String)
 

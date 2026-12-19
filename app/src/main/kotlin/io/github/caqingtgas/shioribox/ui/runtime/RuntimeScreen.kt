@@ -32,6 +32,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
@@ -58,10 +59,18 @@ fun RuntimeScreen(
         modifier = modifier.fillMaxSize(),
     ) {
         item {
-            Text(
-                text = "AVG 黄金底座",
-                style = MaterialTheme.typography.headlineMedium,
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "AVG 黄金底座",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = "管理 Wine、Box64、CJK 字体与图形渲染组件",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         // 总览卡片
@@ -133,15 +142,19 @@ fun RuntimeScreen(
                             enabled = progress == null && !status.isReadyToLaunch,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                when {
-                                    status.isReadyToLaunch -> "核心已就绪"
+                                text = when {
+                                    status.isReadyToLaunch -> "底座已就绪"
                                     needsPrefixOnly -> "初始化容器"
-                                    else -> "一键在线拉取"
+                                    else -> "在线拉取"
                                 },
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         OutlinedButton(
@@ -149,10 +162,16 @@ fun RuntimeScreen(
                             enabled = progress == null,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(14.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("导入离线包")
+                            Text(
+                                text = "导入离线包",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
 
@@ -185,10 +204,13 @@ fun RuntimeScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    TextButton(onClick = onOpenOfficialVcRedist) {
-                        Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                    TextButton(
+                        onClick = onOpenOfficialVcRedist,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("官方直链")
+                        Text("官方直链", maxLines = 1, softWrap = false)
                     }
                 }
             }
@@ -246,15 +268,21 @@ fun RuntimeScreen(
                             onClick = { onInstallSingleOnline(spec) },
                             enabled = progress == null,
                             shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         ) {
-                            Text("下载")
+                            Text("下载", maxLines = 1, softWrap = false)
                         }
                     } else {
                         TextButton(
                             onClick = { onInstallSingleOnline(spec) },
                             enabled = progress == null,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         ) {
-                            Text(if (isCustomLocal) "换官方版" else "重装")
+                            Text(
+                                text = if (isCustomLocal) "换官方版" else "重装",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }

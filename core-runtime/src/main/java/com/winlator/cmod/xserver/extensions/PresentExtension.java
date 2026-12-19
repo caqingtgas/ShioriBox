@@ -40,6 +40,7 @@ public class PresentExtension implements Extension {
         private static final byte QUERY_VERSION = 0;
         private static final byte PRESENT_PIXMAP = 1;
         private static final byte SELECT_INPUT = 3;
+        private static final byte QUERY_CAPABILITIES = 4;
     }
 
     private static class Event {
@@ -105,6 +106,30 @@ public class PresentExtension implements Extension {
             outputStream.writeInt(1);
             outputStream.writeInt(0);
             outputStream.writePad(16);
+        }
+    }
+
+    private static void queryCapabilities(XClient client, XInputStream inputStream, XOutputStream outputStream)
+            throws IOException, XRequestError {
+        int windowId = inputStream.readInt();
+        inputStream.skip(client.getRemainingRequestLength());
+        // The embedded server exposes window targets, not RandR CRTCs.
+        try (XLock lock = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER)) {
+            if (client.xServer.windowManager.getWindow(windowId) == null) throw new BadWindow(windowId);
+        }
+        writeCapabilitiesReply(client.getSequenceNumber(), outputStream);
+        XServerTelemetry.log("Present", "queryCapabilities winId=" + windowId +
+            " seq=" + (client.getSequenceNumber() & 0xFFFF) + " capabilities=0");
+    }
+
+    static void writeCapabilitiesReply(short sequenceNumber, XOutputStream outputStream) throws IOException {
+        try (XStreamLock lock = outputStream.lock()) {
+            outputStream.writeByte(RESPONSE_CODE_SUCCESS);
+            outputStream.writeByte((byte)0);
+            outputStream.writeShort(sequenceNumber);
+            outputStream.writeInt(0);
+            outputStream.writeInt(0);
+            outputStream.writePad(20);
         }
     }
 
@@ -248,6 +273,9 @@ public class PresentExtension implements Extension {
                 try (XLock lock = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER)) {
                     selectInput(client, inputStream, outputStream);
                 }
+                break;
+            case ClientOpcodes.QUERY_CAPABILITIES:
+                queryCapabilities(client, inputStream, outputStream);
                 break;
             default:
                 throw new BadImplementation();

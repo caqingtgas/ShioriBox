@@ -11,6 +11,7 @@ import java.util.ArrayDeque;
 public class ClientSocket {
     public final int fd;
     private final ArrayDeque<Integer> ancillaryFds = new ArrayDeque<>();
+    private boolean ancillaryClosed;
 
     static {
         System.loadLibrary("winlator");
@@ -20,17 +21,23 @@ public class ClientSocket {
         this.fd = fd;
     }
 
-    public boolean hasAncillaryFds() {
+    public synchronized boolean hasAncillaryFds() {
         return !ancillaryFds.isEmpty();
     }
 
-    public int getAncillaryFd() {
+    public synchronized int getAncillaryFd() {
         return hasAncillaryFds() ? ancillaryFds.poll() : -1;
     }
 
     @Keep
-    public void addAncillaryFd(int ancillaryFd) {
-        ancillaryFds.add(ancillaryFd);
+    public synchronized void addAncillaryFd(int ancillaryFd) {
+        if (ancillaryClosed) XConnectorEpoll.closeFd(ancillaryFd);
+        else ancillaryFds.add(ancillaryFd);
+    }
+
+    synchronized void closeAncillaryFds() {
+        ancillaryClosed = true;
+        while (!ancillaryFds.isEmpty()) XConnectorEpoll.closeFd(ancillaryFds.remove());
     }
 
     public int read(ByteBuffer data) throws IOException {

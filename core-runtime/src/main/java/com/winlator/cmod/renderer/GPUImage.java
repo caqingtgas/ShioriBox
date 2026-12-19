@@ -64,6 +64,9 @@ public class GPUImage extends Texture {
                 System.err.println("Error: Failed to create EGL image");
                 XServerTelemetry.log("GPUImage", "createImageKHR failed size=" + width + "x" + height + " textureId=" + textureId);
                 // Keep hardwareBufferPtr alive until destroy() so Drawable.data (virtualData) never dangles.
+            } else {
+                XServerTelemetry.logFirst("GPUImage", "createImageKHR ok size=" + width + "x" + height +
+                    " stride=" + (stride & 0xFFFF) + " textureId=" + textureId, 10);
             }
         } else {
             XServerTelemetry.log("GPUImage", "allocateTexture skipped createImageKHR: hardwareBufferPtr==0 size=" + width + "x" + height);

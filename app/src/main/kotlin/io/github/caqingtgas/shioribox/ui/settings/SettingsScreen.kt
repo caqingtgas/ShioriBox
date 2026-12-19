@@ -20,8 +20,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Gavel
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -38,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.data.UserSettings
@@ -48,11 +52,16 @@ import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
 @Composable
 fun SettingsScreen(
     settings: UserSettings,
+    logFileCount: Int,
+    logTotalBytes: Long,
     onThemeModeChange: (ThemeMode) -> Unit,
     onGestureConfigChange: (TouchGestureConfig) -> Unit,
     onShowCapsuleChange: (Boolean) -> Unit,
     onVerboseDiagnosticsChange: (Boolean) -> Unit,
     onExportDiagnosticBundle: () -> Unit,
+    onClearDiagnosticLogs: () -> Unit,
+    onResetWarmContainer: () -> Unit,
+    isResettingWarm: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -72,7 +81,18 @@ fun SettingsScreen(
         modifier = modifier.fillMaxSize(),
     ) {
         item {
-            Text("设置", style = MaterialTheme.typography.headlineMedium)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "设置",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                )
+                Text(
+                    text = "外观主题、触控习惯与全链路诊断",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
 
         // 外观主题
@@ -165,27 +185,90 @@ fun SettingsScreen(
                         checked = settings.verboseDiagnostics,
                         onCheckedChange = onVerboseDiagnosticsChange,
                     )
+                    Text(
+                        text = if (logFileCount > 0) {
+                            val sizeLabel = if (logTotalBytes >= 1024L * 1024L) {
+                                "%.1f MB".format(logTotalBytes / 1048576.0)
+                            } else {
+                                "%.1f KB".format(logTotalBytes / 1024.0)
+                            }
+                            "当前历史日志区：$logFileCount 个文件 · $sizeLabel（滚动保留近 7 天 / 32 MB 上限）"
+                        } else {
+                            "当前历史日志区为空（新启动游戏后自动记录完整轨迹）"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = onExportDiagnosticBundle,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "导出诊断包",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onClearDiagnosticLogs,
+                            enabled = logFileCount > 0,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "清空日志",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         OutlinedButton(
-                            onClick = onExportDiagnosticBundle,
+                            onClick = onResetWarmContainer,
+                            enabled = !isResettingWarm,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
-                            Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (settings.verboseDiagnostics) "导出完整诊断包" else "导出脱敏诊断包")
+                            Text(
+                                text = if (isResettingWarm) "正在释放…" else "重置温热容器",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         OutlinedButton(
                             onClick = { showLicensesDialog = true },
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Icon(Icons.Rounded.Gavel, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("开源归属声明")
+                            Text(
+                                text = "开源声明",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                     Text(

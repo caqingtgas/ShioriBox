@@ -51,6 +51,7 @@ data class VnLaunchRequest(
     val verboseDiagnostics: Boolean = true,
     val engineId: String = "",
     val chromiumSoftwareMode: Boolean = true,
+    val mountVirtualCdRom: Boolean = false,
 )
 
 data class PreparedLaunchPlan(
@@ -60,6 +61,7 @@ data class PreparedLaunchPlan(
     val effectiveLocale: GameLocale,
     val wineDllOverrides: String,
     val fontsConfPath: File,
+    val warmServerReused: Boolean = false,
 )
 
 data class VnSessionOutcome(

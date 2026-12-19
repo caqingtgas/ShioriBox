@@ -2,7 +2,6 @@ package io.github.caqingtgas.shioribox.runtime
 
 import android.content.Context
 import android.os.Environment
-import android.os.Process as AndroidProcess
 import com.winlator.cmod.alsaserver.ALSAClientConnectionHandler
 import com.winlator.cmod.alsaserver.ALSARequestHandler
 import com.winlator.cmod.core.XServerTelemetry
@@ -16,6 +15,8 @@ import com.winlator.cmod.xserver.ScreenInfo
 import com.winlator.cmod.xserver.SHMSegmentManager
 import com.winlator.cmod.xserver.XClientConnectionHandler
 import com.winlator.cmod.xserver.XClientRequestHandler
+import com.winlator.cmod.xserver.Window
+import com.winlator.cmod.xserver.WindowManager
 import com.winlator.cmod.xserver.XKeycode
 import com.winlator.cmod.xserver.XServer
 import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
@@ -34,19 +35,22 @@ import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.pe.PeInspector
-import java.io.BufferedReader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InputStreamReader
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 private val DXVK_REQUIRED_DLLS = setOf("d3d11.dll", "dxgi.dll")
@@ -67,6 +71,46 @@ internal data class RendererDllOverrides(
     val registryPatches: List<WineRegistryEntry>,
 )
 
+private data class DxvkFiles(val x64: Map<String, File> = emptyMap(), val x32: Map<String, File> = emptyMap()) {
+    val summary get() = DxvkStageSummary(x64.keys, x32.keys)
+}
+
+private data class WarmWineServer(
+    val signature: WarmServerSignature,
+    val container: WineContainer,
+    val identity: WineProcessIdentity,
+    val expiresAtNanos: Long,
+)
+
+sealed class WarmServerResetResult {
+    data object ResetOk : WarmServerResetResult()
+    data object DeferredSessionActive : WarmServerResetResult()
+    data class CleanupFailed(val detail: String) : WarmServerResetResult()
+}
+
+private data class ActiveWineContainer(val container: WineContainer, val scope: WineProcessScope)
+
+internal class LauncherHandoff(private val quietNanos: Long = TimeUnit.MILLISECONDS.toNanos(650)) {
+    private var quietSince: Long? = null
+
+    fun shouldWait(nowNanos: Long, launcherExitCode: Int, stopRequested: Boolean, hasGame: Boolean): Boolean {
+        if (launcherExitCode != 0 || stopRequested) return false
+        if (hasGame) {
+            quietSince = null
+            return true
+        }
+        val quietStart = quietSince ?: nowNanos.also { quietSince = it }
+        return nowNanos - quietStart < quietNanos
+    }
+}
+
+private data class PreparedRuntimeLaunch(
+    val plan: PreparedLaunchPlan,
+    val signature: WarmServerSignature,
+    val reusedIdentity: WineProcessIdentity?,
+    val windowsExePath: String,
+)
+
 class ShioriLaunchOrchestrator(
     private val context: Context,
     private val runtimeManager: ShioriRuntimeManager,
@@ -78,6 +122,20 @@ class ShioriLaunchOrchestrator(
         // coordinated via monitor lock so a newly launched game cleanly waits for any winding-down session.
         private val sessionStateLock = Object()
         private var sessionActive = false
+        private var maintenanceActive = false
+        private var lastActiveContainer: ActiveWineContainer? = null
+        private const val MAINTENANCE_IN_PROGRESS = "底座正在维护，请稍候完成后再启动"
+        private const val MAINTENANCE_SESSION_ACTIVE = "当前有游戏正在运行，请先退出后再维护底座"
+        private const val CLEANUP_NOT_CONFIRMED = "无法确认旧 Wine 进程和服务端锁已释放，未清理套接字或离线修改注册表"
+        private const val CDROM_MARKER = ".shiori_virtual_cdrom_e"
+        private var resetWarmOnExit = false
+        private var warmServer: WarmWineServer? = null
+        private var warmExpiry: ScheduledFuture<*>? = null
+        private const val WARM_IDLE_SECONDS = 180L
+        private const val WARM_READY_TIMEOUT_MS = 600L
+        private val warmExpiryExecutor = ScheduledThreadPoolExecutor(1) { work ->
+            Thread(work, "shioribox-wine-expiry").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
         private val activeSessionHolder = AtomicReference<ActiveVnSession?>(null)
         private val RENDERER_OVERRIDE_DLLS = listOf(
             "ddraw.dll", "d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll",
@@ -97,33 +155,109 @@ class ShioriLaunchOrchestrator(
             syswow64Dir: File,
             system32Dir: File,
         ): DxvkStageSummary {
-            if (!Files.isDirectory(baseDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return DxvkStageSummary()
+            val files = findDxvkFiles(baseDir)
+            copyDxvkFiles(files, prefixRoot, syswow64Dir, system32Dir)
+            return files.summary
+        }
+
+        private fun findDxvkFiles(baseDir: File): DxvkFiles {
+            if (!Files.isDirectory(baseDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return DxvkFiles()
             val dirsByName = baseDir.walkTopDown()
                 .onEnter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
                 .filter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
                 .groupBy { it.name.lowercase(Locale.ROOT) }
 
-            fun stage(primary: String, alternate: String, destination: File): Set<String> {
+            fun locate(primary: String, alternate: String): Map<String, File> {
                 val layouts = (dirsByName[primary].orEmpty() + dirsByName[alternate].orEmpty()).map { dir ->
                     dir.listFiles().orEmpty()
                         .filter { Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
                         .associateBy { it.name.lowercase(Locale.ROOT) }
                 }
-                // If both layout names appear, don't combine DLLs across versions.
-                val files = layouts.firstOrNull { "d3d11.dll" in it && "dxgi.dll" in it }
+                // Don't mix DLLs from alternate layouts or different DXVK packages.
+                return (layouts.firstOrNull { it.keys.containsAll(DXVK_REQUIRED_DLLS) }
                     ?: layouts.firstOrNull { it.keys.any(DXVK_DLLS::contains) }
-                    ?: return emptySet()
-                return DXVK_DLLS.mapNotNullTo(linkedSetOf()) { name ->
-                    val source = files[name] ?: return@mapNotNullTo null
-                    ArchiveExtractor.safeCopyFileNoFollow(source, prefixRoot, File(destination, name))
-                    name
+                    ?: emptyMap()).filterKeys(DXVK_DLLS::contains)
+            }
+            return DxvkFiles(locate("x64", "system32"), locate("x32", "syswow64"))
+        }
+
+        private fun copyDxvkFiles(files: DxvkFiles, prefixRoot: File, syswow64: File, system32: File) {
+            files.x64.forEach { (name, source) -> ArchiveExtractor.safeCopyFileNoFollow(source, prefixRoot, File(system32, name)) }
+            files.x32.forEach { (name, source) -> ArchiveExtractor.safeCopyFileNoFollow(source, prefixRoot, File(syswow64, name)) }
+        }
+
+        private data class CdRomMapping(val link: File, val marker: File, val markerTarget: String?, val target: String?) {
+            val linkExists get() = Files.exists(link.toPath(), LinkOption.NOFOLLOW_LINKS)
+            val owned get() = markerTarget != null && (!linkExists || target == markerTarget)
+        }
+
+        private fun readCdRomMapping(winePrefix: File): CdRomMapping {
+            val link = File(winePrefix, "dosdevices/e:")
+            val marker = File(winePrefix, CDROM_MARKER)
+            val markerTarget = if (Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                marker.readText().takeIf { it.isNotEmpty() && File(it).isAbsolute }
+            } else null
+            val linkTarget = if (Files.isSymbolicLink(link.toPath())) Files.readSymbolicLink(link.toPath()).toString() else null
+            return CdRomMapping(link, marker, markerTarget, linkTarget)
+        }
+
+        internal fun setVirtualCdRom(
+            prefixRoot: File,
+            winePrefix: File,
+            canonicalGameDir: File?,
+            onExternalMapping: () -> Unit = {},
+            patchDrive: (Boolean?) -> Unit = {},
+        ) {
+            if (canonicalGameDir != null) {
+                require(canonicalGameDir == canonicalGameDir.canonicalFile && canonicalGameDir.isDirectory) {
+                    "虚拟光驱必须指向已校验的游戏目录"
                 }
             }
+            val dosdevices = File(winePrefix, "dosdevices")
+            ArchiveExtractor.createDirectoriesNoFollow(prefixRoot, dosdevices)
+            val mapping = readCdRomMapping(winePrefix)
+            val link = mapping.link.toPath()
+            if (mapping.linkExists && !mapping.owned) {
+                if (canonicalGameDir != null) onExternalMapping()
+                patchDrive(null)
+                return
+            }
+            if (canonicalGameDir == null) {
+                if (!mapping.owned) {
+                    patchDrive(null)
+                    return
+                }
+                Files.deleteIfExists(link)
+                // Leave the marker on a failed registry write so the next launch retries it.
+                patchDrive(false)
+                Files.deleteIfExists(mapping.marker.toPath())
+                return
+            }
 
-            return DxvkStageSummary(
-                stagedX64Dlls = stage("x64", "system32", system32Dir),
-                stagedX32Dlls = stage("x32", "syswow64", syswow64Dir),
-            )
+            if (!mapping.linkExists || mapping.target != canonicalGameDir.path) {
+                Files.deleteIfExists(link)
+                Files.createSymbolicLink(link, canonicalGameDir.toPath())
+                try {
+                    ArchiveExtractor.writeTextIfChangedNoFollow(prefixRoot, mapping.marker, canonicalGameDir.path)
+                } catch (err: Throwable) {
+                    runCatching {
+                        Files.deleteIfExists(link)
+                        mapping.target?.let { Files.createSymbolicLink(link, File(it).toPath()) }
+                    }
+                    throw err
+                }
+            }
+            patchDrive(true)
+        }
+
+        internal fun withMenuBuilderDisabled(overrides: String): String {
+            val configured = overrides.split(';').any { entry ->
+                '=' in entry && entry.substringBefore('=').split(',').any {
+                    it.trim().trimStart('*').equals("winemenubuilder.exe", ignoreCase = true)
+                }
+            }
+            return if (configured) overrides else listOf(overrides, "winemenubuilder.exe=d")
+                .filter(String::isNotBlank).joinToString(";")
         }
 
         private fun normalizedDllBase(value: String): String =
@@ -187,6 +321,25 @@ class ShioriLaunchOrchestrator(
             return RendererDllOverrides(overrides, patches)
         }
 
+        internal fun unityWindowSafeLaunchArgs(request: VnLaunchRequest): List<String> =
+            if (request.engineId.equals("unity", ignoreCase = true) && !request.virtualDesktop) {
+                listOf("-popupwindow", "-screen-fullscreen", "0")
+            } else {
+                emptyList()
+            }
+
+        internal fun applyGraphicsDiagnosticsEnv(
+            env: MutableMap<String, String>,
+            renderer: RendererBackend,
+            verboseDiagnostics: Boolean,
+        ) {
+            if (isDxvk(renderer)) {
+                env["DXVK_ASYNC"] = "1"
+                env["DXVK_GPLASYNCCACHE"] = "1"
+            }
+            if (verboseDiagnostics) env["WRAPPER_LOG_LEVEL"] = "debug"
+        }
+
         internal fun chromiumSoftwareLaunchArgs(
             request: VnLaunchRequest,
             workingDir: File,
@@ -237,9 +390,32 @@ class ShioriLaunchOrchestrator(
                 }
         }
 
+        // Warm-state transitions and expiry use the same lock as session-slot transitions.
+        private fun forgetWarmServerLocked() {
+            warmExpiry?.cancel(false)
+            warmExpiry = null
+            warmServer = null
+        }
+
+        internal fun isVisibleGameWindow(className: String, title: String, width: Int, height: Int): Boolean {
+            if (width < 48 || height < 32) return false
+            val windowClasses = className.lowercase(Locale.ROOT).split('\u0000', ' ', '\t', '\r', '\n')
+            val shellClasses = setOf("explorer.exe", "desktop", "progman", "workerw", "shell_traywnd", "shell_secondarytraywnd")
+            return windowClasses.none { it in shellClasses } &&
+                !title.trim().endsWith("Wine desktop", ignoreCase = true)
+        }
+
+        private fun releaseMaintenanceSlot() {
+            synchronized(sessionStateLock) {
+                maintenanceActive = false
+                sessionStateLock.notifyAll()
+            }
+        }
+
         private fun releaseSessionSlot() {
             synchronized(sessionStateLock) {
                 sessionActive = false
+                resetWarmOnExit = false
                 activeSessionHolder.set(null)
                 sessionStateLock.notifyAll()
             }
@@ -251,6 +427,48 @@ class ShioriLaunchOrchestrator(
         onStage: (String) -> Unit = {},
         sessionId: String = UUID.randomUUID().toString(),
     ): PreparedLaunchPlan {
+        val container = resolveWineContainer(request)
+        val logsDir = runtimeManager.getLogsDir()
+        synchronized(sessionStateLock) {
+            check(!maintenanceActive) { MAINTENANCE_IN_PROGRESS }
+            check(!sessionActive) { "当前游戏会话仍在运行或清理" }
+            sessionActive = true
+        }
+        var prepared = false
+        try {
+            return prepareLaunch(request, onStage, sessionId, container).plan.also { prepared = true }
+        } finally {
+            // Reserve the slot until any deferred reset has finished, but don't block a caller
+            // from checking the slot while a wineserver command or process scan runs.
+            val cleanup = synchronized(sessionStateLock) {
+                (!prepared || resetWarmOnExit).also { if (!it) releaseSessionSlot() }
+            }
+            if (cleanup) {
+                try {
+                    discardWarmServer(container, logsDir)
+                } finally {
+                    releaseSessionSlot()
+                }
+            }
+        }
+    }
+
+    private fun resolveWineContainer(request: VnLaunchRequest): WineContainer {
+        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX &&
+            File(runtimeManager.getWineRoot(true), "bin/wine").isFile
+        return wineContainer(useArm64Ec)
+    }
+
+    private fun wineContainer(useArm64Ec: Boolean) = WineContainer(
+        useArm64Ec, runtimeManager.getWineRoot(useArm64Ec), runtimeManager.getImageFsRoot(), runtimeManager.getPrefixDir(),
+    )
+
+    private fun prepareLaunch(
+        request: VnLaunchRequest,
+        onStage: (String) -> Unit,
+        sessionId: String,
+        container: WineContainer,
+    ): PreparedRuntimeLaunch {
         val logsDir = runtimeManager.getLogsDir()
         val t0 = System.currentTimeMillis()
 
@@ -268,80 +486,34 @@ class ShioriLaunchOrchestrator(
 
         // 2. Validate Wine runtime with graceful auto-fallback when optional ARM64EC isn't installed
         val fallbackNotes = mutableListOf<String>()
-        val arm64WineBin = File(runtimeManager.getWineRoot(true), "bin/wine")
-        val useArm64Ec = if (request.wineRuntime == WineRuntimeMode.ARM64EC_FEX) {
-            if (arm64WineBin.isFile) {
-                true
-            } else {
-                fallbackNotes.add("ARM64EC_FEX -> WOW64_BOX64 (Proton ARM64EC not installed)")
-                LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: ARM64EC not installed, falling back to WOW64_BOX64")
-                false
-            }
-        } else {
-            false
+        val useArm64Ec = container.useArm64Ec
+        val wineRoot = container.wineRoot
+        val wineBin = container.wineBin
+        val imageFsRoot = container.imageFsRoot
+        val box64Bin = container.box64Bin
+        if (request.wineRuntime == WineRuntimeMode.ARM64EC_FEX && !useArm64Ec) {
+            fallbackNotes.add("ARM64EC_FEX -> WOW64_BOX64 (Proton ARM64EC not installed)")
+            LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: ARM64EC not installed, falling back to WOW64_BOX64")
         }
-        val wineRoot = runtimeManager.getWineRoot(useArm64Ec)
-        val wineBin = File(wineRoot, "bin/wine")
-        require(wineBin.isFile) {
-            "缺少 Proton x86_64 引擎二进制：${wineBin.absolutePath}"
-        }
-        val imageFsRoot = runtimeManager.getImageFsRoot()
-        val box64Bin = File(imageFsRoot, "usr/bin/box64")
-        if (!useArm64Ec) {
-            require(box64Bin.isFile) { "缺少 Box64 转译器二进制：${box64Bin.absolutePath}" }
-        }
+        require(wineBin.isFile) { "缺少 Proton 引擎二进制：${wineBin.absolutePath}" }
+        if (!useArm64Ec) require(box64Bin.isFile) { "缺少 Box64 转译器二进制：${box64Bin.absolutePath}" }
 
-        onStage("校验容器与 Wine 系统运行库…")
-        // Self-healing bootstrap without redundant ZH_CN reg patch (we patch effectiveLocale once right below)
-        runtimeManager.ensurePrefixBootstrappedBlocking(
-            preferArm64Ec = useArm64Ec,
-            patchDefaultLocale = false,
-        )
-
-        val prefixRoot = runtimeManager.getPrefixDir()
-        val winePrefix = File(prefixRoot, ".wine").apply { mkdirs() }
-        val driveC = File(winePrefix, "drive_c").apply { mkdirs() }
-        val wineFontsDir = File(driveC, "windows/Fonts").apply { mkdirs() }
-        val syswow64Dir = File(driveC, "windows/syswow64").apply { mkdirs() }
-        val system32Dir = File(driveC, "windows/system32").apply { mkdirs() }
-        val etcFontsDir = File(imageFsRoot, "usr/etc/fonts").apply { mkdirs() }
-        val fontCacheDir = File(imageFsRoot, "usr/var/cache/fontconfig").apply { mkdirs() }
-        val wrapperCacheDir = File(imageFsRoot, "usr/var/cache").apply { mkdirs() }
-
-        // Ensure no leftover wineserver / explorer.exe from a previous crash holds old X11 sockets
-        cleanupStaleWineProcesses(useArm64Ec, wineRoot, imageFsRoot, winePrefix, logsDir)
-        clearStaleWineTmpSockets(File(imageFsRoot, "usr/tmp"))
-
-        val effectiveLocale = CjkProfileGenerator.resolveEffectiveLocale(request.locale)
-
-        // 3. Dynamic, package-independent fonts.conf & wrapper_icd.aarch64.json written via NOFOLLOW guard
-        onStage("写入 CJK 字体映射与区域注册表…")
-        val fontsConfFile = File(etcFontsDir, "fonts.conf")
-        ArchiveExtractor.safeWriteTextNoFollow(
-            rootDir = imageFsRoot,
-            target = fontsConfFile,
-            content = FontConfigGenerator.generateFontsConf(
-                wineFontsDir = wineFontsDir.absolutePath,
-                extraFontDirs = listOf(
-                    File(imageFsRoot, "usr/share/fonts").absolutePath,
-                ),
-                cacheDir = fontCacheDir.absolutePath,
-                locale = effectiveLocale,
-            ),
-        )
-        val wrapperIcdFile = runtimeManager.writeDynamicVulkanWrapperIcd(imageFsRoot)
-
-        // 4. Prepare registry patches; write once after resolving the renderer.
-        //    - CJK Replacements + Codepages lock + SystemLink
-        //    - Audio driver = alsa (matches our embedded ALSAServer)
-        //    - Native Wine virtual desktop: write Desktop="Default" + Desktops\Default="<WxH>" when
-        //      virtualDesktop=true, and cleanly DELETE both values when virtualDesktop=false (writing
-        //      Desktop="" crashes wineserver with `get_desktop_window failed`).
+        val prefixRoot = container.prefixRoot
+        val winePrefix = container.winePrefix
         val userReg = File(winePrefix, "user.reg")
         val systemReg = File(winePrefix, "system.reg")
-        ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
-        ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
+        val driveC = File(winePrefix, "drive_c")
+        val wineFontsDir = File(driveC, "windows/Fonts")
+        val syswow64Dir = File(driveC, "windows/syswow64")
+        val system32Dir = File(driveC, "windows/system32")
+        val etcFontsDir = File(imageFsRoot, "usr/etc/fonts")
+        val fontCacheDir = File(imageFsRoot, "usr/var/cache/fontconfig")
+        val wrapperCacheDir = File(imageFsRoot, "usr/var/cache")
+        val effectiveLocale = CjkProfileGenerator.resolveEffectiveLocale(request.locale)
         val safeResolution = request.resolution.takeIf { Regex("^\\d{3,4}x\\d{3,4}$").matches(it) } ?: "1280x720"
+        val cdRomDir = gameDirCanon.takeIf { request.mountVirtualCdRom }
+
+        onStage("校验容器与 Wine 系统运行库…")
         val desktopPatches = if (request.virtualDesktop) {
             listOf(
                 WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "Default"),
@@ -365,8 +537,10 @@ class ShioriLaunchOrchestrator(
 
         // 6. Resolve/stage the renderer before writing the registry and environment overrides.
         var effectiveRenderer = request.renderer
-        var stagedDxvk = DxvkStageSummary()
-        var cncConfigStaged = false
+        var dxvkFiles = DxvkFiles()
+        var dxvkId: String? = null
+        var cncDll: File? = null
+        var cncConfig: File? = null
 
         fun fallbackToWineD3d(reason: String) {
             effectiveRenderer = RendererBackend.WINED3D
@@ -378,52 +552,103 @@ class ShioriLaunchOrchestrator(
             RendererBackend.WINED3D -> Unit
             RendererBackend.CNC_DDRAW -> {
                 val cncDir = File(runtimeManager.getComponentsDir(), "cnc-ddraw")
-                val ddrawSrc = findRegularFile(cncDir, "ddraw.dll")
-                if (ddrawSrc == null) {
-                    fallbackToWineD3d("cnc-ddraw not installed")
-                } else {
-                    runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
-                    ArchiveExtractor.safeCopyFileNoFollow(ddrawSrc, prefixRoot, File(syswow64Dir, "ddraw.dll"))
-                    findRegularFile(cncDir, "ddraw.ini")?.let { source ->
-                        ArchiveExtractor.safeCopyFileNoFollow(source, prefixRoot, File(syswow64Dir, "ddraw.ini"))
-                        cncConfigStaged = true
-                    }
-                }
+                cncDll = findRegularFile(cncDir, "ddraw.dll")
+                if (cncDll == null) fallbackToWineD3d("cnc-ddraw not installed")
+                else cncConfig = findRegularFile(cncDir, "ddraw.ini")
             }
 
             RendererBackend.DXVK_SAREK, RendererBackend.DXVK_MODERN -> {
-                val dxvkId = if (request.renderer == RendererBackend.DXVK_SAREK) "dxvk-1.11.1-sarek" else "dxvk-2.4.1"
+                val id = if (request.renderer == RendererBackend.DXVK_SAREK) "dxvk-1.11.1-sarek" else "dxvk-2.4.1"
                 val disabled = request.disabledHookDlls.mapTo(hashSetOf(), ::normalizedDllBase)
                 if ("d3d11" in disabled || "dxgi" in disabled) {
                     fallbackToWineD3d("DXVK d3d11/dxgi pair disabled")
                 } else {
-                    // Files absent from this package must not leak from the previous renderer.
-                    runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
-                    stagedDxvk = tryStageDxvkComponent(dxvkId, prefixRoot, syswow64Dir, system32Dir)
-                    LauncherLogger.info(
-                        logsDir, "Renderer",
-                        "$dxvkId staged system32=${stagedDxvk.stagedX64Dlls} syswow64=${stagedDxvk.stagedX32Dlls}",
-                    )
-                    if (!stagedDxvk.hasCompleteDxgiPair) fallbackToWineD3d("$dxvkId lacks a complete d3d11/dxgi pair")
+                    dxvkId = id
+                    dxvkFiles = findDxvkFiles(File(runtimeManager.getComponentsDir(), "dxvk/$id"))
+                    if (!dxvkFiles.summary.hasCompleteDxgiPair) {
+                        fallbackToWineD3d("$id lacks a complete d3d11/dxgi pair")
+                    }
                 }
             }
         }
-        if (effectiveRenderer == RendererBackend.WINED3D) {
-            runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
-        }
-
         val rendererOverrides = buildRendererDllOverrides(
-            effectiveRenderer, stagedDxvk, request.hookDllCandidates,
+            effectiveRenderer, dxvkFiles.summary, request.hookDllCandidates,
             request.disabledHookDlls, request.videoSafeMode,
         )
-        val tReg = System.currentTimeMillis()
-        WineRegistryPatcher.patchFile(userReg, userRegPatches + rendererOverrides.registryPatches)
-        WineRegistryPatcher.patchFile(systemReg, CjkProfileGenerator.buildSystemRegPatches(effectiveLocale))
-        LauncherLogger.info(
-            logsDir, "PrepareEnv",
-            "Patched user.reg+system.reg (${effectiveLocale.unixLocale}, vd=${request.virtualDesktop}:$safeResolution, renderer=$effectiveRenderer) in ${System.currentTimeMillis() - tReg}ms",
+        val signature = WarmServerSignature(
+            useArm64Ec, effectiveLocale, effectiveRenderer, request.virtualDesktop, safeResolution,
+            request.mountVirtualCdRom, cdRomDir?.path, request.videoSafeMode,
+            translatorPreset = request.translatorPreset,
+            rendererRegistryPatches = rendererOverrides.registryPatches,
+            runtimeRevision = buildList {
+                add(warmRevision(wineBin))
+                add(warmRevision(container.wineServerBin))
+                if (!useArm64Ec) add(warmRevision(box64Bin))
+                if (isDxvk(effectiveRenderer)) {
+                    addAll(dxvkFiles.x64.toSortedMap().values.map(::warmRevision))
+                    addAll(dxvkFiles.x32.toSortedMap().values.map(::warmRevision))
+                }
+                cncDll?.let { add(warmRevision(it)) }
+                cncConfig?.let { add(warmRevision(it)) }
+            },
         )
-        val dllOverrides = rendererOverrides.wineDllOverrides
+        val saved = synchronized(sessionStateLock) { warmServer.takeUnless { resetWarmOnExit } }
+        val live = if (saved != null && saved.container == container && saved.expiresAtNanos > System.nanoTime() &&
+            signature == saved.signature
+        ) currentWineScope(container).findServer() else null
+        val warmHit = signature.canReuse(saved?.signature, live != null && live == saved?.identity) &&
+            Files.isRegularFile(userReg.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            Files.isRegularFile(systemReg.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            cdRomMappingMatches(winePrefix, cdRomDir)
+        if (!warmHit) {
+            check(discardWarmServer(container, logsDir)) { CLEANUP_NOT_CONFIRMED }
+            runtimeManager.ensurePrefixBootstrappedBlocking(preferArm64Ec = useArm64Ec, patchDefaultLocale = false)
+            onStage("写入 CJK 字体映射与区域注册表…")
+            runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
+            if (isDxvk(effectiveRenderer)) {
+                copyDxvkFiles(dxvkFiles, prefixRoot, syswow64Dir, system32Dir)
+                LauncherLogger.info(logsDir, "Renderer",
+                    "$dxvkId staged system32=${dxvkFiles.summary.stagedX64Dlls} syswow64=${dxvkFiles.summary.stagedX32Dlls}")
+            }
+            cncDll?.let { ArchiveExtractor.safeCopyFileNoFollow(it, prefixRoot, File(syswow64Dir, "ddraw.dll")) }
+            cncConfig?.let { ArchiveExtractor.safeCopyFileNoFollow(it, prefixRoot, File(syswow64Dir, "ddraw.ini")) }
+
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
+            val tReg = System.currentTimeMillis()
+            WineRegistryPatcher.patchFile(userReg, userRegPatches + rendererOverrides.registryPatches)
+            val systemPatches = CjkProfileGenerator.buildSystemRegPatches(effectiveLocale) +
+                CjkProfileGenerator.buildOfflineServiceTrimPatches()
+            setVirtualCdRom(prefixRoot, winePrefix, cdRomDir, onExternalMapping = {
+                LauncherLogger.info(logsDir, "PrepareEnv", "保留外部 E: 映射，未覆盖 dosdevices/e: 或光驱注册表")
+            }) { mount ->
+                val drivePatches = mount?.let(CjkProfileGenerator::buildVirtualCdRomPatches).orEmpty()
+                WineRegistryPatcher.patchFile(systemReg, systemPatches + drivePatches)
+            }
+            LauncherLogger.info(
+                logsDir, "PrepareEnv",
+                "Patched user.reg+system.reg (${effectiveLocale.unixLocale}, vd=${request.virtualDesktop}:$safeResolution, renderer=$effectiveRenderer) in ${System.currentTimeMillis() - tReg}ms",
+            )
+        } else {
+            if (cdRomDir != null && hasExternalCdRomMapping(winePrefix)) {
+                LauncherLogger.info(logsDir, "PrepareEnv", "保留外部 E: 映射，未覆盖 dosdevices/e: 或光驱注册表")
+            }
+            LauncherLogger.info(logsDir, "WarmServer",
+                "Warm wineserver hit pid=${live?.pid} renderer=$effectiveRenderer locale=$effectiveLocale warmServerHit=true")
+        }
+
+        val fontsConfFile = File(etcFontsDir, "fonts.conf")
+        ArchiveExtractor.writeTextIfChangedNoFollow(
+            imageFsRoot, fontsConfFile,
+            FontConfigGenerator.generateFontsConf(
+                wineFontsDir = wineFontsDir.absolutePath,
+                extraFontDirs = listOf(File(imageFsRoot, "usr/share/fonts").absolutePath),
+                cacheDir = fontCacheDir.absolutePath,
+                locale = effectiveLocale,
+            ),
+        )
+        val wrapperIcdFile = runtimeManager.writeDynamicVulkanWrapperIcd(imageFsRoot)
+        val dllOverrides = withMenuBuilderDisabled(rendererOverrides.wineDllOverrides)
 
         val extStorage = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
         val env = linkedMapOf<String, String>()
@@ -466,6 +691,7 @@ class ShioriLaunchOrchestrator(
         env["WRAPPER_DISABLE_PLACED"] = "1"
         env["WRAPPER_DISABLE_PRESENT_WAIT"] = "1"
         env["MESA_VK_WSI_PRESENT_MODE"] = "fifo"
+        applyGraphicsDiagnosticsEnv(env, effectiveRenderer, request.verboseDiagnostics)
         if (effectiveRenderer == RendererBackend.DXVK_SAREK) {
             env["WRAPPER_NO_PATCH_OPCONSTCOMP"] = "1"
         }
@@ -482,7 +708,7 @@ class ShioriLaunchOrchestrator(
             prepareDxvkStateCachePath(imageFsRoot, extStorage, logsDir)?.let { env["DXVK_STATE_CACHE_PATH"] = it }
             env["DXVK_LOG_LEVEL"] = if (request.verboseDiagnostics) "info" else "warn"
         }
-        if (cncConfigStaged) {
+        if (cncConfig != null) {
             env["CNC_DDRAW_CONFIG_FILE"] = "C:\\windows\\syswow64\\ddraw.ini"
         }
 
@@ -516,7 +742,6 @@ class ShioriLaunchOrchestrator(
             env["WINEDEBUG"] = "err+all,warn+x11drv,warn+wgl,warn+d3d,warn+vulkan,trace+loaddll,warn+dshow,warn+quartz,warn+font,fixme-all"
             val shortId = sessionId.take(8).replace(Regex("[^a-zA-Z0-9_-]"), "_")
             val wrapperLogFile = File(logsDir, "vulkan_wrapper_$shortId.log")
-            env["WRAPPER_LOG_LEVEL"] = "info"
             env["WRAPPER_LOG_FILE"] = wrapperLogFile.absolutePath
             env["MESA_DEBUG"] = "1"
             env["LIBGL_DEBUG"] = "verbose"
@@ -570,11 +795,11 @@ class ShioriLaunchOrchestrator(
             TranslatorPreset.COMPATIBILITY -> {
                 env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
                 env["BOX64_DYNAREC_STRONGMEM"] = "1"
-                env["BOX64_DYNAREC_BIGBLOCK"] = "0"
-                env["BOX64_DYNAREC_FASTNAN"] = "0"
+                env["BOX64_DYNAREC_BIGBLOCK"] = "1"
+                env["BOX64_DYNAREC_FASTNAN"] = "1"
                 env["BOX64_DYNAREC_FASTROUND"] = "0"
                 env["BOX64_DYNAREC_X87DOUBLE"] = "1"
-                env["BOX64_DYNAREC_CALLRET"] = "0"
+                env["BOX64_DYNAREC_CALLRET"] = "1"
                 env["BOX64_DYNAREC_WAIT"] = "1"
             }
 
@@ -601,6 +826,7 @@ class ShioriLaunchOrchestrator(
         }
         cmd.add(wineBin.absolutePath)
         cmd.add(windowsExePath)
+        cmd.addAll(unityWindowSafeLaunchArgs(request))
         val chromiumFlags = chromiumSoftwareLaunchArgs(request, workingDir)
         if (chromiumFlags.isNotEmpty()) {
             cmd.addAll(chromiumFlags)
@@ -614,13 +840,19 @@ class ShioriLaunchOrchestrator(
             "Prepared launch in ${System.currentTimeMillis() - t0}ms (renderer=$effectiveRenderer, useArm64Ec=$useArm64Ec, preset=${request.translatorPreset}, verbose=${request.verboseDiagnostics})",
         )
 
-        return PreparedLaunchPlan(
-            command = cmd,
-            workingDir = workingDir,
-            environment = env,
-            effectiveLocale = effectiveLocale,
-            wineDllOverrides = dllOverrides,
-            fontsConfPath = fontsConfFile,
+        return PreparedRuntimeLaunch(
+            plan = PreparedLaunchPlan(
+                command = cmd,
+                workingDir = workingDir,
+                environment = env,
+                effectiveLocale = effectiveLocale,
+                wineDllOverrides = dllOverrides,
+                fontsConfPath = fontsConfFile,
+                warmServerReused = warmHit,
+            ),
+            signature = signature,
+            reusedIdentity = live.takeIf { warmHit },
+            windowsExePath = windowsExePath,
         )
     }
 
@@ -632,72 +864,94 @@ class ShioriLaunchOrchestrator(
         onStage: (String) -> Unit = {},
     ): ActiveVnSession {
         val logsDir = runtimeManager.getLogsDir()
+        val container = resolveWineContainer(request)
+        val imageFsRootFile = container.imageFsRoot
+        val winePrefixDir = container.winePrefix
 
-        // Acquire single-session slot: if a previous session is still active or winding down,
-        // proactively stop it and await clean teardown up to 4s instead of immediately rejecting!
         acquireSessionSlotOrThrow(logsDir, onStage)
-
         var xConnector: XConnectorEpoll? = null
         var shmConnector: XConnectorEpoll? = null
         var alsaConnector: XConnectorEpoll? = null
         var sysVSharedMemory: SysVSharedMemory? = null
         var surfaceAttached = false
         var startedProcess: Process? = null
-        val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX &&
-            File(runtimeManager.getWineRoot(true), "bin/wine").isFile
-        val wineRoot = runtimeManager.getWineRoot(useArm64Ec)
-        val imageFsRootFile = runtimeManager.getImageFsRoot()
-        val winePrefixDir = File(runtimeManager.getPrefixDir(), ".wine")
+        var launchedWineScope: WineProcessScope? = null
 
-        fun rollbackAllResources() {
-            startedProcess?.let { proc ->
-                terminateProcessBounded(proc)
-            }
-            cleanupStaleWineProcesses(useArm64Ec, wineRoot, imageFsRootFile, winePrefixDir, logsDir)
+        fun releaseResources(keepSignature: WarmServerSignature?) {
+            startedProcess?.let { terminateProcessBounded(it) }
+            val mayKeep = keepSignature != null && synchronized(sessionStateLock) { !resetWarmOnExit } &&
+                startedProcess?.isAlive == false &&
+                runCatching { launchedWineScope?.stopClients(request.executableFile, logsDir) == true }.getOrDefault(false)
+            if (!mayKeep) discardWarmServer(container, logsDir)
+
             if (surfaceAttached) {
                 runCatching { surfaceHost.attachXServer(null) }
                 surfaceAttached = false
             }
-            // Stop X11 consumer BEFORE deleting SysVSHM segments so XServer never reads unmapped SHM
-            runCatching { alsaConnector?.stop() }
+            // Stop both X11 and SHM before unmapping memory shared by the two connectors.
+            val alsaStopped = runCatching { alsaConnector?.stop() ?: true }.getOrDefault(false)
             val xStopped = runCatching { xConnector?.stop() ?: true }.getOrDefault(false)
             val shmStopped = runCatching { shmConnector?.stop() ?: true }.getOrDefault(false)
-            if (xStopped && shmStopped) {
-                runCatching { sysVSharedMemory?.deleteAllAfterConsumersStopped() }
-                releaseSessionSlot()
-            } else {
-                val xc = xConnector
-                val sc = shmConnector
-                val shm = sysVSharedMemory
-                Thread({
-                    val xDone = runCatching { xc?.awaitStop(3_000L) ?: true }.getOrDefault(false)
-                    val shmDone = runCatching { sc?.awaitStop(3_000L) ?: true }.getOrDefault(false)
-                    if (xDone && shmDone) {
-                        runCatching { shm?.deleteAllAfterConsumersStopped() }
-                        releaseSessionSlot()
-                    } else {
-                        LauncherLogger.error(
-                            logsDir,
-                            "Cleanup",
-                            "Deferred reap timed out (xDone=$xDone, shmDone=$shmDone); keeping SHM mapped until connectors stop",
-                        )
-                        // Retry briefly before releasing slot; avoid unmapping live SHM under active consumer threads
-                        val xRetry = xDone || runCatching { xc?.awaitStop(4_000L) ?: true }.getOrDefault(false)
-                        val shmRetry = shmDone || runCatching { sc?.awaitStop(4_000L) ?: true }.getOrDefault(false)
-                        if (xRetry && shmRetry) {
-                            runCatching { shm?.deleteAllAfterConsumersStopped() }
+            if (alsaStopped && xStopped && shmStopped) {
+                val shmClean = runCatching { sysVSharedMemory?.deleteAllAfterConsumersStopped() }.isSuccess
+                val identity = if (mayKeep && shmClean) {
+                    runCatching { launchedWineScope?.findServer() }.getOrNull()
+                } else null
+                val kept = synchronized(sessionStateLock) {
+                    if (identity != null && keepSignature != null && !resetWarmOnExit) {
+                        try {
+                            rememberWarmServer(container, keepSignature, identity, logsDir)
+                            true
+                        } finally {
+                            releaseSessionSlot()
                         }
+                    } else false
+                }
+                if (!kept) {
+                    try {
+                        if (mayKeep) discardWarmServer(container, logsDir)
+                    } finally {
                         releaseSessionSlot()
                     }
-                }, "shioribox-deferred-reap").apply { isDaemon = true }.start()
+                }
+                return
             }
+
+            if (mayKeep) discardWarmServer(container, logsDir)
+            LauncherLogger.error(logsDir, "Cleanup",
+                "Connector stop timed out (X11=$xStopped SHM=$shmStopped ALSA=$alsaStopped); warm state invalidated")
+            val xc = xConnector
+            val sc = shmConnector
+            val ac = alsaConnector
+            val shm = sysVSharedMemory
+            Thread({
+                var xDone = xStopped
+                var shmDone = shmStopped
+                var alsaDone = alsaStopped
+                // Don't let a later launch reuse sockets or unmap the old SHM while a connector is alive.
+                while (!(xDone && shmDone && alsaDone)) {
+                    xDone = xDone || runCatching { xc?.awaitStop(1_500L) ?: true }.getOrDefault(false)
+                    shmDone = shmDone || runCatching { sc?.awaitStop(1_500L) ?: true }.getOrDefault(false)
+                    alsaDone = alsaDone || runCatching { ac?.awaitStop(1_500L) ?: true }.getOrDefault(false)
+                    if (!(xDone && shmDone && alsaDone)) Thread.sleep(250L)
+                }
+                runCatching { shm?.deleteAllAfterConsumersStopped() }
+                releaseSessionSlot()
+            }, "shioribox-deferred-reap").apply { isDaemon = true }.start()
         }
 
         val sessionId = UUID.randomUUID().toString()
-        val plan: PreparedLaunchPlan
+        val shortId = sessionId.take(8)
         val xServer: XServer
         val logFile: File
-        val startedAtMs: Long
+        val prepared: PreparedRuntimeLaunch
+        val plan: PreparedLaunchPlan
+        val prepareMs: Long
+        val firstStdoutMs = AtomicLong(-1)
+        val firstWindowMapMs = AtomicLong(-1)
+        val launchStartNanos = AtomicLong(0)
+
+        fun msSince(nanos: Long) = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - nanos).coerceAtLeast(0L)
 
         try {
             onStage("校验黄金运行底座…")
@@ -706,7 +960,21 @@ class ShioriLaunchOrchestrator(
                 "黄金运行底座尚未就绪（缺少：${status.missingRequiredIds.joinToString(", ")}）"
             }
 
-            plan = prepareEnvironment(request, onStage, sessionId)
+            val prepareStarted = System.nanoTime()
+            val initial = prepareLaunch(request, onStage, sessionId, container)
+            prepared = if (initial.reusedIdentity != null &&
+                currentWineScope(container).findServer() != initial.reusedIdentity
+            ) {
+                LauncherLogger.info(logsDir, "WarmServer", "Warm server exited before launch; rebuilding the cold plan")
+                prepareLaunch(request, onStage, sessionId, container)
+            } else initial
+            plan = prepared.plan
+            prepareMs = msSince(prepareStarted)
+            synchronized(sessionStateLock) {
+                check(!resetWarmOnExit) { "Wine 容器在准备期间请求重置，请重新启动游戏" }
+                // The session takes ownership of the recorded PID; idle expiry cannot act during play.
+                if (plan.warmServerReused) forgetWarmServerLocked()
+            }
             val imageFsRoot = imageFsRootFile.absolutePath
 
             onStage("启动 X11 显示与音频服务…")
@@ -716,8 +984,14 @@ class ShioriLaunchOrchestrator(
                 shortSessionId,
                 request.gameTitle,
             )
-            val screenInfo = runCatching { ScreenInfo(request.resolution) }.getOrDefault(ScreenInfo(1280, 720))
+            val screenInfo = runCatching { ScreenInfo(prepared.signature.resolution) }.getOrDefault(ScreenInfo(1280, 720))
             xServer = XServer(screenInfo)
+            xServer.windowManager.addOnWindowModificationListener(object : WindowManager.OnWindowModificationListener {
+                override fun onMapWindow(window: Window) {
+                    val started = launchStartNanos.get()
+                    if (started != 0L && window.isInputOutput) firstWindowMapMs.compareAndSet(-1L, msSince(started))
+                }
+            })
             XServerTelemetry.log("Init", "ScreenInfo=${screenInfo.width}x${screenInfo.height} vd=${request.virtualDesktop}")
 
             xConnector = XConnectorEpoll(
@@ -727,17 +1001,16 @@ class ShioriLaunchOrchestrator(
             ).apply {
                 initialInputBufferCapacity = 262_144
                 isCanReceiveAncillaryMessages = true
-                start()
             }
+            checkNotNull(xConnector).start()
 
             sysVSharedMemory = SysVSharedMemory()
             shmConnector = XConnectorEpoll(
                 UnixSocketConfig.createSocket(imageFsRoot, UnixSocketConfig.SYSVSHM_SERVER_PATH),
                 SysVSHMConnectionHandler(sysVSharedMemory),
                 SysVSHMRequestHandler(),
-            ).apply {
-                start()
-            }
+            )
+            checkNotNull(shmConnector).start()
             xServer.setSHMSegmentManager(SHMSegmentManager(sysVSharedMemory))
 
             alsaConnector = XConnectorEpoll(
@@ -746,15 +1019,14 @@ class ShioriLaunchOrchestrator(
                 ALSARequestHandler(),
             ).apply {
                 isMultithreadedClients = true
-                start()
             }
+            checkNotNull(alsaConnector).start()
 
             surfaceHost.attachXServer(xServer)
             surfaceAttached = true
 
             DiagnosticBundleBuilder.enforceLogQuota(logsDir)
-            logFile = File(logsDir, "session_${sessionId.take(8)}.log")
-            startedAtMs = System.currentTimeMillis()
+            logFile = File(logsDir, "session_$shortId.log")
 
             val isEvb = PeInspector.isEnigmaVirtualBox(request.executableFile.canonicalFile)
             if (isEvb) {
@@ -767,38 +1039,99 @@ class ShioriLaunchOrchestrator(
             } else {
                 onStage("正在拉起 Wine 与《${request.gameTitle}》…")
             }
+            val scope = if (plan.warmServerReused) currentWineScope(container)
+                else WineProcessScope(container, sessionStartTicks = WineProcessScope.sessionStartTicks())
+            launchedWineScope = scope
+            synchronized(sessionStateLock) { lastActiveContainer = ActiveWineContainer(container, scope) }
+            if (!plan.warmServerReused) prestartWineServer(container, plan, logsDir, shortId)
             val pb = ProcessBuilder(plan.command)
                 .directory(plan.workingDir)
                 .redirectErrorStream(true)
             pb.environment().putAll(plan.environment)
 
+            launchStartNanos.set(System.nanoTime())
             startedProcess = pb.start()
             LauncherLogger.info(
                 logsDir,
                 "Launch",
-                "Started session ${sessionId.take(8)} (${request.gameTitle}) cmd=${plan.command.firstOrNull()} -> ${plan.command.lastOrNull { !it.startsWith("--") }}",
+                "Started session ${sessionId.take(8)} (${request.gameTitle}) cmd=${plan.command.firstOrNull()} -> ${prepared.windowsExePath}",
             )
         } catch (t: Throwable) {
             LauncherLogger.error(logsDir, "Launch", "startSession failed for ${request.gameTitle}: ${t.message}", t)
-            rollbackAllResources()
+            releaseResources(null)
             throw t
         }
 
-        val process = startedProcess!!
-        val shortId = sessionId.take(8)
-        val stopped = AtomicBoolean(false)
-        // Single atomic terminal state eliminates race between natural crash exit and late onDestroy() stopGracefully().
+        val process = checkNotNull(startedProcess)
+        val wineScope = checkNotNull(launchedWineScope)
         val terminalReason = AtomicReference<String?>(null)
+        val stopRequested = AtomicBoolean(false)
         val logSnippet = StringBuilder()
         val mouseTap = SessionTap()
         val keyTap = SessionTap()
 
-        fun cleanupServicesOnce() {
-            if (!stopped.compareAndSet(false, true)) return
-            runCatching { mouseTap.close() }
-            runCatching { keyTap.close() }
-            rollbackAllResources()
-        }
+        data class CapturedLine(val atMillis: Long, val text: String)
+        // Drain the OS pipe independently of disk flushes and UI log updates. Bound the backlog
+        // to avoid growing memory without limit if the device cannot keep up with Wine logging.
+        val lines = LinkedBlockingQueue<CapturedLine>(4_096)
+        val inputDone = AtomicBoolean(false)
+        val captureClosed = AtomicBoolean(false)
+        val drainRequested = AtomicBoolean(false)
+        val captureError = AtomicReference<Throwable?>(null)
+        val readerThread = Thread({
+            try {
+                // A retained Windows service may keep the game's stdout write end open. Read only
+                // available bytes so the reader can leave without waiting for that service's EOF.
+                process.inputStream.use { input ->
+                    val buffer = ByteArray(16 * 1024)
+                    val partial = ByteArrayOutputStream()
+                    var previousCr = false
+                    var idleAfterExit = 0L
+                    fun emitLine() {
+                        val record = CapturedLine(System.currentTimeMillis(), partial.toString("UTF-8"))
+                        partial.reset()
+                        while (!captureClosed.get() && !lines.offer(record, 100, TimeUnit.MILLISECONDS)) Unit
+                    }
+                    while (!captureClosed.get()) {
+                        val available = input.available()
+                        if (available <= 0) {
+                            if (drainRequested.get()) {
+                                if (idleAfterExit == 0L) idleAfterExit = System.nanoTime()
+                                if (msSince(idleAfterExit) >= 200L) break
+                            }
+                            Thread.sleep(10)
+                            continue
+                        }
+                        val n = input.read(buffer, 0, minOf(buffer.size, available))
+                        if (n < 0) break
+                        if (n == 0) continue
+                        idleAfterExit = 0L
+                        firstStdoutMs.compareAndSet(-1L, msSince(launchStartNanos.get()))
+                        for (i in 0 until n) {
+                            when (val byte = buffer[i].toInt()) {
+                                '\r'.code -> {
+                                    emitLine()
+                                    previousCr = true
+                                }
+                                '\n'.code -> {
+                                    if (!previousCr) emitLine()
+                                    previousCr = false
+                                }
+                                else -> {
+                                    partial.write(byte)
+                                    previousCr = false
+                                }
+                            }
+                        }
+                    }
+                    if (partial.size() > 0) emitLine()
+                }
+            } catch (t: Throwable) {
+                if (!captureClosed.get()) captureError.set(t)
+            } finally {
+                inputDone.set(true)
+            }
+        }, "shioribox-output-${sessionId.take(6)}").apply { isDaemon = true }
 
         val healthLine = "# Health: kernel32=${File(winePrefixDir, "drive_c/windows/system32/kernel32.dll").exists()} " +
             "wow64=${File(winePrefixDir, "drive_c/windows/system32/wow64.dll").exists()} " +
@@ -812,9 +1145,49 @@ class ShioriLaunchOrchestrator(
             "vkWrapper=${File(imageFsRootFile, "usr/lib/libvulkan_wrapper.so").isFile}"
 
         val monitorThread = Thread({
-            var exitCode = -1
+            var exitCode: Int? = null
+            var durationMs = 0L
+            var logDrainDeadline = Long.MAX_VALUE
+            var resourcesReleased = false
+            var logFailure = false
+            val handoff = LauncherHandoff()
+            var nextGameProbe = Long.MIN_VALUE
+            var gameStillActive = false
+
+            fun probeGame(nowNanos: Long): Boolean {
+                if (nowNanos >= nextGameProbe) {
+                    gameStillActive = hasVisibleGameWindow(xServer) ||
+                        wineScope.gameClientState(request.executableFile) == WineStopState.RUNNING
+                    nextGameProbe = nowNanos + TimeUnit.MILLISECONDS.toNanos(150)
+                }
+                return gameStillActive
+            }
+
+            fun finishProcess(forceCold: Boolean) {
+                if (resourcesReleased) return
+                resourcesReleased = true
+                terminalReason.compareAndSet(null, "PROCESS_EXITED")
+                val userStopped = terminalReason.get() != "PROCESS_EXITED"
+                exitCode = runCatching { process.exitValue() }.getOrDefault(-1)
+                durationMs = msSince(launchStartNanos.get())
+                runCatching { mouseTap.close() }
+                runCatching { keyTap.close() }
+                XServerTelemetry.logForSession(shortId, "Session",
+                    "Ended session=$shortId exitCode=$exitCode durationMs=$durationMs stopReason=${terminalReason.get()} userStopped=$userStopped")
+                val keep = !forceCold && (userStopped || exitCode == 0)
+                releaseResources(prepared.signature.takeIf { keep })
+                // Headless Wine services may inherit the pipe. Their silence must not stall
+                // teardown; any queued output is still written before the timing footer.
+                logDrainDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                drainRequested.set(true)
+            }
+
+            fun addToSnippet(line: String) {
+                if (logSnippet.length < 65_536) logSnippet.append(line).append('\n')
+            }
+
             try {
-                logFile.bufferedWriter().use { writer ->
+                logFile.bufferedWriter(bufferSize = 65_536).use { writer ->
                     writer.write("# ShioriBox Session $sessionId | ${request.gameTitle}\n")
                     writer.write("# Command=${plan.command.joinToString(" ")}\n")
                     writer.write("# WorkDir=${plan.workingDir.absolutePath}\n")
@@ -843,87 +1216,100 @@ class ShioriLaunchOrchestrator(
                     val lineTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
                     var lastFlushMs = System.currentTimeMillis()
                     var linesSinceFlush = 0
-                    BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            val nowMs = System.currentTimeMillis()
-                            val ts = lineTimeFmt.format(Date(nowMs))
-                            writer.write("[")
-                            writer.write(ts)
-                            writer.write("] ")
-                            writer.write(line)
+                    var finishedStreamWhileAliveAt = 0L
+                    var callbackErrorLogged = false
+                    while (true) {
+                        val record = lines.poll(100, TimeUnit.MILLISECONDS)
+                        if (record != null) {
+                            writer.write("[${lineTimeFmt.format(Date(record.atMillis))}] ${record.text}")
                             writer.newLine()
                             linesSinceFlush++
-                            val urgent = line.contains(":err:") ||
-                                line.contains("DXVK", ignoreCase = true) ||
-                                line.contains("Vulkan", ignoreCase = true)
-                            if (urgent || linesSinceFlush >= 16 || nowMs - lastFlushMs >= 250L) {
-                                writer.flush()
-                                lastFlushMs = nowMs
-                                linesSinceFlush = 0
+                            addToSnippet(record.text)
+                            runCatching { onLogLine(record.text) }.onFailure {
+                                if (!callbackErrorLogged) {
+                                    callbackErrorLogged = true
+                                    LauncherLogger.error(logsDir, "Monitor", "Session $shortId log callback failed", it)
+                                }
                             }
-                            if (logSnippet.length < 65_536) {
-                                logSnippet.append(line).append('\n')
+                        }
+                        val nowMs = System.currentTimeMillis()
+                        if (linesSinceFlush >= 128 || (linesSinceFlush > 0 && nowMs - lastFlushMs >= 250L)) {
+                            writer.flush()
+                            lastFlushMs = nowMs
+                            linesSinceFlush = 0
+                        }
+
+                        if (!resourcesReleased) {
+                            when {
+                                !process.isAlive -> {
+                                    val launcherExit = process.exitValue()
+                                    val stopping = stopRequested.get() || terminalReason.get() != null
+                                    val now = System.nanoTime()
+                                    val gameActive = launcherExit == 0 && !stopping && probeGame(now)
+                                    if (!handoff.shouldWait(now, launcherExit, stopping, gameActive)) {
+                                        finishProcess(forceCold = captureError.get() != null && !stopping)
+                                    }
+                                }
+                                inputDone.get() -> {
+                                    if (finishedStreamWhileAliveAt == 0L) finishedStreamWhileAliveAt = System.nanoTime()
+                                    if (msSince(finishedStreamWhileAliveAt) >= 2_000L && !probeGame(System.nanoTime())) {
+                                        LauncherLogger.info(logsDir, "Monitor", "Session $shortId still alive 2s after stdout closed")
+                                        terminateProcessBounded(process, logsDir, "monitor-eof-timeout:$shortId")
+                                        finishProcess(forceCold = true)
+                                    }
+                                }
                             }
-                            onLogLine(line)
+                        }
+                        if (resourcesReleased && lines.isEmpty() && (inputDone.get() || System.nanoTime() >= logDrainDeadline)) {
+                            captureClosed.set(true)
+                            break
                         }
                     }
-                    LauncherLogger.info(logsDir, "Monitor", "Session $shortId stdout EOF (alive=${process.isAlive})")
                 }
             } catch (t: Throwable) {
-                if (!stopped.get() && terminalReason.get() == null) {
-                    logSnippet.append("ShioriBox launcher error: ").append(t.message).append('\n')
-                    LauncherLogger.error(logsDir, "Monitor", "Session $shortId stream error: ${t.message}", t)
-                } else {
-                    LauncherLogger.info(
-                        logsDir,
-                        "Monitor",
-                        "Session $shortId stream closed after stop (reason=${terminalReason.get() ?: "STOPPED"})",
-                    )
-                }
+                logFailure = true
+                addToSnippet("ShioriBox launcher error: ${t.message}")
+                LauncherLogger.error(logsDir, "Monitor", "Session $shortId log capture failed: ${t.message}", t)
             } finally {
-                // Claim PROCESS_EXITED atomically first so any late teardown call cannot rewrite a natural crash into a user stop.
-                terminalReason.compareAndSet(null, "PROCESS_EXITED")
+                captureClosed.set(true)
+                readerThread.interrupt()
+                if (!resourcesReleased) {
+                    terminateProcessBounded(process, logsDir, "monitor-finalize:$shortId")
+                    finishProcess(forceCold = true)
+                }
                 val finalReason = terminalReason.get() ?: "PROCESS_EXITED"
                 val userStopped = finalReason != "PROCESS_EXITED"
-
-                exitCode = runCatching {
-                    val exitedInTime = process.waitFor(2, TimeUnit.SECONDS)
-                    if (!exitedInTime) {
-                        LauncherLogger.info(
-                            logsDir,
-                            "Monitor",
-                            "Session $shortId still alive 2s after EOF (reason=$finalReason); escalating termination",
-                        )
-                        terminateProcessBounded(process, logsDir, "monitor-eof-timeout:$shortId")
-                    }
-                    process.exitValue()
-                }.getOrDefault(-1)
-
-                val durationMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
+                val finalExit = exitCode ?: -1
+                captureError.get()?.takeUnless { userStopped || logFailure }?.let {
+                    addToSnippet("ShioriBox launcher error: ${it.message}")
+                    LauncherLogger.error(logsDir, "Monitor", "Session $shortId output read failed: ${it.message}", it)
+                }
+                val timing = "# Timing: prepareMs=$prepareMs warmHit=${plan.warmServerReused} " +
+                    "firstStdoutMs=${firstStdoutMs.get()} firstWindowMapMs=${firstWindowMapMs.get()} durationMs=$durationMs"
                 LauncherLogger.info(
                     logsDir,
                     "Monitor",
-                    "Session $shortId ended: exitCode=$exitCode durationMs=$durationMs stopReason=$finalReason userStopped=$userStopped",
+                    "Session $shortId ended: exitCode=$finalExit durationMs=$durationMs stopReason=$finalReason userStopped=$userStopped",
                 )
-                XServerTelemetry.logForSession(
-                    shortId,
-                    "Session",
-                    "Ended session=$shortId exitCode=$exitCode durationMs=$durationMs stopReason=$finalReason userStopped=$userStopped",
-                )
+                LauncherLogger.info(logsDir, "Timing", "$shortId $timing")
                 runCatching {
-                    logFile.appendText("# --- Session Ended: stopReason=$finalReason userStopped=$userStopped exitCode=$exitCode durationMs=$durationMs ---\n")
+                    logFile.appendText("# --- Session Ended: stopReason=$finalReason userStopped=$userStopped exitCode=$finalExit durationMs=$durationMs ---\n$timing\n")
                 }
-                cleanupServicesOnce()
 
                 val findings = CrashDoctorEngine.diagnose(
-                    logText = logSnippet.toString(),
+                    logText = buildString {
+                        append(logSnippet)
+                        if (logFile.isFile) append('\n').append(readLogTail(logFile))
+                        val wrapperLog = File(logsDir, "vulkan_wrapper_$shortId.log")
+                        if (wrapperLog.isFile) append('\n').append(readLogTail(wrapperLog))
+                        if (firstWindowMapMs.get() < 0L) append("\nNo X11 window was mapped\n")
+                    },
                     context = CrashContext(
-                        exitCode = exitCode,
+                        exitCode = finalExit,
                         runDurationMs = durationMs,
                         activeLocale = plan.effectiveLocale,
-                        wineRuntime = request.wineRuntime,
-                        renderer = request.renderer,
+                        wineRuntime = if (container.useArm64Ec) WineRuntimeMode.ARM64EC_FEX else WineRuntimeMode.WOW64_BOX64,
+                        renderer = prepared.signature.effectiveRenderer,
                         videoSafeMode = request.videoSafeMode,
                         detectedDisabledHookDlls = request.disabledHookDlls.toList(),
                         terminatedByUser = userStopped,
@@ -932,7 +1318,7 @@ class ShioriLaunchOrchestrator(
                 onFinished(
                     VnSessionOutcome(
                         sessionId = sessionId,
-                        exitCode = exitCode,
+                        exitCode = finalExit,
                         durationMs = durationMs,
                         logFile = logFile.takeIf { it.isFile },
                         rawLogSnippet = logSnippet.toString(),
@@ -980,22 +1366,51 @@ class ShioriLaunchOrchestrator(
             }
 
             override fun stopGracefully(reason: String) {
-                terminalReason.compareAndSet(null, reason)
+                // The launcher process may already be gone while its game is still active.
+                if (!terminalReason.compareAndSet(null, reason)) return
+                stopRequested.set(true)
                 runCatching { mouseTap.close() }
                 runCatching { keyTap.close() }
                 LauncherLogger.info(logsDir, "Session", "stopGracefully session=$shortId reason=$reason")
                 XServerTelemetry.logForSession(shortId, "Session", "stopGracefully session=$shortId reason=$reason")
                 terminateProcessBounded(process, logsDir, "stopGracefully:$reason:$shortId")
-                cleanupServicesOnce()
             }
         }
         activeSessionHolder.set(activeSession)
+        readerThread.start()
         monitorThread.start()
         return activeSession
     }
 
+    private fun hasVisibleGameWindow(xServer: XServer): Boolean {
+        data class Bounds(val x1: Int, val y1: Int, val x2: Int, val y2: Int)
+        data class Descendant(val window: Window, val parentX: Int, val parentY: Int, val clip: Bounds)
+
+        xServer.lock(XServer.Lockable.WINDOW_MANAGER).use {
+            val screen = Bounds(0, 0, xServer.screenInfo.width.toInt(), xServer.screenInfo.height.toInt())
+            val pending = ArrayDeque<Descendant>()
+            xServer.windowManager.rootWindow.children.forEach { pending.addLast(Descendant(it, 0, 0, screen)) }
+            while (pending.isNotEmpty()) {
+                val (window, parentX, parentY, clip) = pending.removeLast()
+                if (!window.attributes.isMapped) continue
+                val x = parentX + window.x
+                val y = parentY + window.y
+                val bounds = Bounds(maxOf(clip.x1, x), maxOf(clip.y1, y),
+                    minOf(clip.x2, x + window.width), minOf(clip.y2, y + window.height))
+                if (bounds.x2 <= bounds.x1 || bounds.y2 <= bounds.y1) continue
+                val title = window.netWmName.ifBlank { window.name }
+                if (window.isInputOutput && isVisibleGameWindow(window.className, title,
+                        bounds.x2 - bounds.x1, bounds.y2 - bounds.y1)) return true
+                // Wine's desktop window isn't a game; its mapped children can be.
+                window.children.forEach { pending.addLast(Descendant(it, x, y, bounds)) }
+            }
+        }
+        return false
+    }
+
     private fun acquireSessionSlotOrThrow(logsDir: File, onStage: (String) -> Unit) {
         val existingToStop: ActiveVnSession? = synchronized(sessionStateLock) {
+            check(!maintenanceActive) { MAINTENANCE_IN_PROGRESS }
             if (!sessionActive) {
                 sessionActive = true
                 return
@@ -1014,13 +1429,15 @@ class ShioriLaunchOrchestrator(
         val deadline = System.currentTimeMillis() + SESSION_ACQUIRE_TIMEOUT_MS
         synchronized(sessionStateLock) {
             while (sessionActive) {
+                check(!maintenanceActive) { MAINTENANCE_IN_PROGRESS }
                 val remaining = deadline - System.currentTimeMillis()
                 if (remaining <= 0L) {
                     LauncherLogger.error(logsDir, "Session", "Timed out waiting for previous session to exit")
                     error("上一场游戏会话仍在释放资源，请稍候 2 秒后再试")
                 }
-                runCatching { sessionStateLock.wait(remaining) }
+                sessionStateLock.wait(remaining)
             }
+            check(!maintenanceActive) { MAINTENANCE_IN_PROGRESS }
             sessionActive = true
         }
     }
@@ -1043,98 +1460,168 @@ class ShioriLaunchOrchestrator(
         }
     }
 
-    /**
-     * Stops stray `wineserver` / `wine` / `box64` child processes belonging exclusively to our app's
-     * UID and runtime paths so zombie background Wine daemons never hijack X11 sockets or lock the prefix.
-     */
-    private fun cleanupStaleWineProcesses(
-        useArm64Ec: Boolean,
-        wineRoot: File,
-        imageFsRoot: File,
-        winePrefix: File,
-        logsDir: File,
-    ) {
-        runCatching {
-            val wineserverBin = File(wineRoot, "bin/wineserver")
-            val box64Bin = File(imageFsRoot, "usr/bin/box64")
-            if (wineserverBin.isFile && (useArm64Ec || box64Bin.isFile)) {
-                val cmd = if (useArm64Ec) {
-                    listOf(wineserverBin.absolutePath, "-k")
-                } else {
-                    listOf(box64Bin.absolutePath, wineserverBin.absolutePath, "-k")
+    /** Releases an idle warm container. An in-flight session performs the reset as it exits. */
+    fun shutdownWarmWineServer(reason: String = "MANUAL_RESET"): WarmServerResetResult {
+        var acquired = false
+        return try {
+            synchronized(sessionStateLock) {
+                if (sessionActive) {
+                    resetWarmOnExit = true
+                    return WarmServerResetResult.DeferredSessionActive
                 }
-                val pb = ProcessBuilder(cmd).redirectErrorStream(true)
-                val env = pb.environment()
-                env["WINEPREFIX"] = winePrefix.absolutePath
-                env["TMPDIR"] = File(imageFsRoot, "usr/tmp").apply { mkdirs() }.absolutePath
-                env["LD_LIBRARY_PATH"] = "${File(imageFsRoot, "usr/lib").absolutePath}:/system/lib64"
-                env["BOX64_NOBANNER"] = "1"
-                env["BOX64_NORCFILES"] = "1"
-                val proc = pb.start()
-                if (!proc.waitFor(700, TimeUnit.MILLISECONDS)) {
-                    proc.destroyForcibly()
-                }
+                if (maintenanceActive) return WarmServerResetResult.CleanupFailed(MAINTENANCE_IN_PROGRESS)
+                maintenanceActive = true
+                acquired = true
             }
-        }
-
-        runCatching {
-            val myPid = AndroidProcess.myPid()
-            val myUid = AndroidProcess.myUid()
-            val imageFsPath = imageFsRoot.absolutePath
-            val procDir = File("/proc")
-            val pids = procDir.list { _, name -> name.all(Char::isDigit) } ?: return
-            val targetPids = mutableListOf<Int>()
-            for (pidStr in pids) {
-                val pid = pidStr.toIntOrNull() ?: continue
-                if (pid == myPid || pid <= 1) continue
-                val pidDir = File(procDir, pidStr)
-                val ownerUid = runCatching { android.system.Os.stat(pidDir.absolutePath).st_uid }.getOrNull()
-                if (ownerUid != null && ownerUid != myUid) continue
-                val cmdline = runCatching {
-                    File(pidDir, "cmdline").readBytes().toString(Charsets.UTF_8)
-                }.getOrNull() ?: continue
-                if (cmdline.contains(imageFsPath) ||
-                    cmdline.contains("wineserver") ||
-                    cmdline.contains("wine-preloader") ||
-                    cmdline.contains("/box64") ||
-                    cmdline.contains(".exe", ignoreCase = true)
-                ) {
-                    targetPids.add(pid)
-                }
-            }
-            if (targetPids.isNotEmpty()) {
-                targetPids.forEach { pid -> runCatching { AndroidProcess.sendSignal(pid, 15) } } // SIGTERM
-                Thread.sleep(150)
-                targetPids.forEach { pid ->
-                    if (File(procDir, pid.toString()).exists()) {
-                        runCatching { AndroidProcess.sendSignal(pid, 9) } // SIGKILL
-                    }
-                }
-                LauncherLogger.info(logsDir, "Cleanup", "Terminated ${targetPids.size} stray Wine/Box64 process(es)")
-            }
+            reclaimIdleWine(reason)
+            WarmServerResetResult.ResetOk
+        } catch (failure: Throwable) {
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+            WarmServerResetResult.CleanupFailed(failure.message ?: CLEANUP_NOT_CONFIRMED)
+        } finally {
+            if (acquired) releaseMaintenanceSlot()
         }
     }
 
-    private fun clearStaleWineTmpSockets(tmpDir: File) {
-        if (!tmpDir.isDirectory) return
-        runCatching {
-            tmpDir.listFiles()?.forEach { entry ->
-                val name = entry.name
-                if (name.startsWith(".wine-") || name.startsWith("wine-")) {
-                    ArchiveExtractor.deleteRecursivelyNoFollow(entry)
-                }
-            }
+    suspend fun <T> withMaintenanceLock(reason: String, block: suspend () -> T): T {
+        synchronized(sessionStateLock) {
+            check(!sessionActive) { MAINTENANCE_SESSION_ACTIVE }
+            check(!maintenanceActive) { MAINTENANCE_IN_PROGRESS }
+            maintenanceActive = true
+        }
+        try {
+            withContext(Dispatchers.IO) { reclaimIdleWine(reason) }
+            return block()
+        } finally {
+            releaseMaintenanceSlot()
         }
     }
 
-    private fun tryStageDxvkComponent(
-        dxvkId: String,
-        prefixRoot: File,
-        syswow64Dir: File,
-        system32Dir: File,
-    ): DxvkStageSummary = stageDxvkFromDirectory(
-        File(runtimeManager.getComponentsDir(), "dxvk/$dxvkId"), prefixRoot, syswow64Dir, system32Dir,
-    )
+    private fun reclaimIdleWine(reason: String) {
+        val logsDir = runtimeManager.getLogsDir()
+        LauncherLogger.info(logsDir, "WarmServer", "Full shutdown: $reason")
+        check(discardWarmServer(null, logsDir)) { CLEANUP_NOT_CONFIRMED }
+    }
+
+    private fun currentWineScope(container: WineContainer): WineProcessScope =
+        synchronized(sessionStateLock) { lastActiveContainer?.takeIf { it.container == container }?.scope } ?: WineProcessScope(container)
+
+    private fun discardWarmServer(preferred: WineContainer?, logsDir: File): Boolean {
+        val (active, warm) = synchronized(sessionStateLock) {
+            (lastActiveContainer to warmServer).also { forgetWarmServerLocked() }
+        }
+        return try {
+            val known = active?.container ?: warm?.container
+            val primary = known ?: preferred ?: wineContainer(useArm64Ec = false)
+            val candidates = listOfNotNull(primary, preferred, wineContainer(!primary.useArm64Ec)).distinct()
+            val byPrefix = candidates.groupBy { it.winePrefix.canonicalPath }
+            for (group in byPrefix.values) {
+                val container = group.first()
+                val scope = active?.takeIf { it.container == container }?.scope ?: WineProcessScope(container)
+                val result = scope.stopAll(logsDir, group.drop(1))
+                if (result != WineStopState.STOPPED) {
+                    LauncherLogger.error(logsDir, "WarmServer", "Wine shutdown $result; leaving sockets and registry untouched")
+                    return false
+                }
+            }
+            val cleared = candidates.map(WineContainer::tmpDir).distinct().all(::clearStaleWineTmpSockets)
+            if (!cleared) LauncherLogger.error(logsDir, "WarmServer", "Could not clear stale Wine sockets")
+            if (cleared) synchronized(sessionStateLock) {
+                if (lastActiveContainer === active) lastActiveContainer = null
+            }
+            cleared
+        } catch (interrupted: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        } catch (failure: Exception) {
+            LauncherLogger.error(logsDir, "WarmServer", "Could not prove Wine cleanup: ${failure.message}", failure)
+            false
+        }
+    }
+
+    private fun rememberWarmServer(container: WineContainer, signature: WarmServerSignature, identity: WineProcessIdentity, logsDir: File) {
+        // Called with the session state lock held, immediately before releasing the session slot.
+        forgetWarmServerLocked()
+        val warm = WarmWineServer(signature, container, identity,
+            System.nanoTime() + TimeUnit.SECONDS.toNanos(WARM_IDLE_SECONDS))
+        warmServer = warm
+        warmExpiry = warmExpiryExecutor.schedule({
+            val shouldReset = synchronized(sessionStateLock) {
+                (warmServer === warm && !sessionActive && !maintenanceActive).also {
+                    if (it) maintenanceActive = true
+                }
+            }
+            if (shouldReset) {
+                try {
+                    LauncherLogger.info(logsDir, "WarmServer", "Warm wineserver expired after ${WARM_IDLE_SECONDS}s idle")
+                    discardWarmServer(container, logsDir)
+                } finally {
+                    releaseMaintenanceSlot()
+                }
+            }
+        }, WARM_IDLE_SECONDS, TimeUnit.SECONDS)
+        LauncherLogger.info(logsDir, "WarmServer", "Keeping warm wineserver pid=${identity.pid}")
+    }
+
+    private fun prestartWineServer(container: WineContainer, plan: PreparedLaunchPlan, logsDir: File, shortId: String) {
+        val output = File(logsDir, "session_${shortId}_wineserver.log")
+        runCatching {
+            // The long form sets a finite timeout; Wine parses a numeric short option without "=".
+            val process = ProcessBuilder(container.serverCommand("--persistent=$WARM_IDLE_SECONDS"))
+                .directory(plan.workingDir)
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(output))
+                .apply { environment().putAll(plan.environment) }
+                .start()
+            if (process.waitFor(WARM_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS) && process.exitValue() == 0) {
+                LauncherLogger.info(logsDir, "WarmServer", "Prestarted wineserver (persistence ${WARM_IDLE_SECONDS}s)")
+            } else {
+                LauncherLogger.info(logsDir, "WarmServer", "Prestart not confirmed within ${WARM_READY_TIMEOUT_MS}ms; launching game normally")
+            }
+        }.onFailure {
+            LauncherLogger.info(logsDir, "WarmServer", "Prestart unavailable; launching game normally: ${it.message}")
+        }
+    }
+
+    private fun warmRevision(file: File): String = "${file.absolutePath}:${file.length()}:${file.lastModified()}"
+
+    private fun hasExternalCdRomMapping(winePrefix: File): Boolean = runCatching {
+        val mapping = readCdRomMapping(winePrefix)
+        mapping.linkExists && !mapping.owned
+    }.getOrDefault(false)
+
+    private fun cdRomMappingMatches(winePrefix: File, game: File?): Boolean = runCatching {
+        val mapping = readCdRomMapping(winePrefix)
+        when {
+            game == null -> !mapping.owned
+            mapping.linkExists && !mapping.owned -> true
+            else -> mapping.owned && mapping.target == game.path
+        }
+    }.getOrDefault(false)
+
+    private fun clearStaleWineTmpSockets(tmpDir: File): Boolean = runCatching {
+        val path = tmpDir.toPath()
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return true
+        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) return false
+        Files.newDirectoryStream(path) { child ->
+            val name = child.fileName.toString()
+            name.startsWith(".wine-") || name.startsWith("wine-")
+        }.use { paths ->
+            paths.forEach { pathToRemove ->
+                ArchiveExtractor.deleteRecursivelyNoFollow(pathToRemove.toFile())
+                check(!Files.exists(pathToRemove, LinkOption.NOFOLLOW_LINKS))
+            }
+        }
+        true
+    }.getOrDefault(false)
+
+    private fun readLogTail(file: File, limit: Int = 65_536): String = runCatching {
+        java.io.RandomAccessFile(file, "r").use { input ->
+            val size = minOf(limit.toLong(), input.length()).toInt()
+            input.seek(input.length() - size)
+            ByteArray(size).also(input::readFully).toString(Charsets.UTF_8)
+        }
+    }.getOrDefault("")
 
     private fun describeDll(file: File): String =
         "(exists=${file.exists()},size=${file.length()},symlink=${Files.isSymbolicLink(file.toPath())})"

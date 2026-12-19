@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -86,6 +87,9 @@ fun ShioriAppRoot(
     val selectedGroupDir by viewModel.selectedGroupDirPath.collectAsState()
     val runtimeStatus by viewModel.runtimeStatus.collectAsState()
     val runtimeProgress by viewModel.runtimeProgress.collectAsState()
+    val isMaintenanceBusy by viewModel.isMaintenanceBusy.collectAsState()
+    val isResettingWarm by viewModel.isResettingWarm.collectAsState()
+    val logStats by viewModel.logStats.collectAsState()
     val settings by viewModel.settings.collectAsState()
     val pendingImport by viewModel.pendingImport.collectAsState()
     val saveDialog by viewModel.saveDialog.collectAsState()
@@ -126,6 +130,7 @@ fun ShioriAppRoot(
     ) {
         Scaffold(
             containerColor = Color.Transparent,
+            contentColor = MaterialTheme.colorScheme.onBackground,
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
                 if (!isTabletLayout) {
@@ -170,7 +175,8 @@ fun ShioriAppRoot(
                             LibraryScreen(
                                 workGroups = workGroups,
                                 selectedGroupDirPath = selectedGroupDir,
-                                runtimeReady = runtimeStatus.isReadyToLaunch,
+                                runtimeReady = runtimeStatus.isReadyToLaunch && !isMaintenanceBusy,
+                                isMaintenanceBusy = isMaintenanceBusy,
                                 isExpandedWidth = isExpandedLayout,
                                 onSelectGroup = { viewModel.selectWorkGroup(it.gameDirPath) },
                                 onLaunchGame = onLaunchGame,
@@ -192,6 +198,7 @@ fun ShioriAppRoot(
                                     GameDetailPanel(
                                         group = selectedGroup,
                                         runtimeStatus = runtimeStatus,
+                                        isMaintenanceBusy = isMaintenanceBusy,
                                         onSelectVariant = { viewModel.switchActiveVariant(selectedGroup.gameDirPath, it.id) },
                                         onScanMoreVariants = viewModel::inspectDirectoryForImport,
                                         onLaunch = onLaunchGame,
@@ -205,6 +212,7 @@ fun ShioriAppRoot(
                                         onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(active.id, it) },
                                         onResolutionChange = { viewModel.updateGameResolution(active.id, it) },
                                         onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(active.id, it) },
+                                        onMountVirtualCdRomChange = { viewModel.updateGameMountVirtualCdRom(active.id, it) },
                                         onOpenSaves = viewModel::openSaveManager,
                                         onRescan = viewModel::rescanGame,
                                         onDeleteVariant = viewModel::deleteVariant,
@@ -233,11 +241,16 @@ fun ShioriAppRoot(
                     TopDestination.SETTINGS -> {
                         SettingsScreen(
                             settings = settings,
+                            logFileCount = logStats.first,
+                            logTotalBytes = logStats.second,
                             onThemeModeChange = viewModel::setThemeMode,
                             onGestureConfigChange = viewModel::setGestureConfig,
                             onShowCapsuleChange = viewModel::setShowCapsuleOnLaunch,
                             onVerboseDiagnosticsChange = viewModel::setVerboseDiagnostics,
                             onExportDiagnosticBundle = { viewModel.exportDiagnosticBundle(selectedGroup?.activeEntry) },
+                            onClearDiagnosticLogs = viewModel::clearDiagnosticLogs,
+                            onResetWarmContainer = viewModel::resetWarmContainer,
+                            isResettingWarm = isResettingWarm,
                         )
                     }
                 }
@@ -254,6 +267,7 @@ fun ShioriAppRoot(
                 GameDetailPanel(
                     group = selectedGroup,
                     runtimeStatus = runtimeStatus,
+                    isMaintenanceBusy = isMaintenanceBusy,
                     onSelectVariant = { viewModel.switchActiveVariant(selectedGroup.gameDirPath, it.id) },
                     onScanMoreVariants = viewModel::inspectDirectoryForImport,
                     onLaunch = {
@@ -270,6 +284,7 @@ fun ShioriAppRoot(
                     onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(active.id, it) },
                     onResolutionChange = { viewModel.updateGameResolution(active.id, it) },
                     onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(active.id, it) },
+                    onMountVirtualCdRomChange = { viewModel.updateGameMountVirtualCdRom(active.id, it) },
                     onOpenSaves = viewModel::openSaveManager,
                     onRescan = viewModel::rescanGame,
                     onDeleteVariant = viewModel::deleteVariant,
@@ -304,9 +319,15 @@ fun ShioriAppRoot(
                                     )
                                 },
                                 shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text("一键收录全部 ${importChoice.primaryCandidates.size} 个启动项（合并为同一卡片）")
+                                Text(
+                                    text = "一键收录全部 ${importChoice.primaryCandidates.size} 个启动项",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                         LazyColumn(

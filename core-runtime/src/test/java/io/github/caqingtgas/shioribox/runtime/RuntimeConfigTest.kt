@@ -11,6 +11,8 @@ import com.winlator.cmod.xserver.Window
 import com.winlator.cmod.xserver.errors.BadMatch
 import com.winlator.cmod.xserver.events.ShmCompletion
 import com.winlator.cmod.xserver.extensions.MITSHMExtension
+import com.winlator.cmod.xserver.extensions.PresentExtension
+import com.winlator.cmod.xserver.extensions.SyncExtension
 import com.winlator.cmod.xserver.requests.DrawRequests
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
 import io.github.caqingtgas.shioribox.core.model.GameLocale
@@ -36,6 +38,9 @@ import java.io.FileOutputStream
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.FileTime
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class RuntimeConfigTest {
 
@@ -733,6 +738,219 @@ class RuntimeConfigTest {
         } catch (_: BadMatch) {
             // The same gate is called by CopyArea before entering Android's native pixel copy.
         }
+    }
+
+    @Test
+    fun syncAwaitReleasesTheFenceMonitorAndWakesOnTriggerOrDestroy() {
+        val sync = SyncExtension()
+        for (destroy in listOf(false, true)) {
+            val id = if (destroy) 12 else 11
+            addUnsignaledFence(sync, id)
+            val task = FutureTask { awaitFence(sync, id) }
+            val worker = Thread(task, "sync-await-test").apply { isDaemon = true; start() }
+            try {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1)
+                while (worker.state != Thread.State.TIMED_WAITING && !task.isDone && System.nanoTime() < deadline) {
+                    Thread.sleep(2)
+                }
+                assertEquals(Thread.State.TIMED_WAITING, worker.state)
+                if (destroy) {
+                    SyncExtension::class.java.getDeclaredMethod("destroyFence", Int::class.javaPrimitiveType)
+                        .apply { isAccessible = true }.invoke(sync, id)
+                } else {
+                    sync.setTriggered(id)
+                }
+                task.get(1, TimeUnit.SECONDS)
+            } finally {
+                worker.interrupt()
+            }
+        }
+    }
+
+    @Test
+    fun syncAwaitUnsignaledFenceHasABoundedTimeout() {
+        val sync = SyncExtension()
+        addUnsignaledFence(sync, 13)
+        val task = FutureTask {
+            val started = System.nanoTime()
+            awaitFence(sync, 13)
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+        }
+        val worker = Thread(task, "sync-timeout-test").apply { isDaemon = true; start() }
+        try {
+            val elapsed = task.get(4, TimeUnit.SECONDS)
+            assertTrue("unexpected fence timeout: $elapsed ms", elapsed in 1_800L..3_500L)
+        } finally {
+            worker.interrupt()
+        }
+    }
+
+    private fun addUnsignaledFence(sync: SyncExtension, id: Int) {
+        SyncExtension::class.java.getDeclaredMethod("createFence", Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }.invoke(sync, id, false)
+    }
+
+    private fun awaitFence(sync: SyncExtension, id: Int) {
+        SyncExtension::class.java.getDeclaredMethod("awaitFence", IntArray::class.java)
+            .apply { isAccessible = true }.invoke(sync, intArrayOf(id))
+    }
+
+    @Test
+    fun presentQueryCapabilitiesOpcode4Writes32BytesInBothClientByteOrders() {
+        val opcodes = PresentExtension::class.java.declaredClasses.single { it.simpleName == "ClientOpcodes" }
+        val opcode = opcodes.getDeclaredField("QUERY_CAPABILITIES").apply { isAccessible = true }.getByte(null)
+        assertEquals(4.toByte(), opcode)
+        val reply = PresentExtension::class.java
+            .getDeclaredMethod("writeCapabilitiesReply", Short::class.javaPrimitiveType, XOutputStream::class.java)
+            .apply { isAccessible = true }
+        for (order in listOf(ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN)) {
+            val out = XOutputStream(64)
+            out.setByteOrder(order)
+            reply.invoke(null, 0x1234.toShort(), out)
+            assertEquals(32, out.buffer.remaining())
+            assertEquals(1.toByte(), out.buffer.get())
+            assertEquals(0.toByte(), out.buffer.get())
+            assertEquals(0x1234.toShort(), out.buffer.short)
+            assertEquals(0, out.buffer.int)
+            assertEquals(0, out.buffer.int)
+            repeat(20) { assertEquals(0.toByte(), out.buffer.get()) }
+        }
+    }
+
+    @Test
+    fun warmServerRequiresALiveServerAndAnUnchangedSignature() {
+        val sig = WarmServerSignature(false, GameLocale.JA_JP, RendererBackend.DXVK_SAREK, false,
+            "1280x720", false, null, false)
+        assertTrue(sig.canReuse(sig.copy(), true))
+        assertFalse(sig.canReuse(sig, false))
+        assertFalse(sig.canReuse(null, true))
+        val mounted = sig.copy(mountVirtualCdRom = true, cdRomDirPath = "/games/a")
+        assertTrue(mounted.canReuse(mounted, true))
+        for (changed in listOf(
+            sig.copy(useArm64Ec = true), sig.copy(locale = GameLocale.ZH_CN),
+            sig.copy(effectiveRenderer = RendererBackend.WINED3D),
+            sig.copy(virtualDesktop = true), sig.copy(resolution = "1920x1080"),
+            mounted, sig.copy(videoSafeMode = true), sig.copy(translatorPreset = TranslatorPreset.CONSERVATIVE),
+            sig.copy(runtimeRevision = listOf("new component")),
+        )) assertFalse(changed.canReuse(sig, true))
+        assertFalse(mounted.copy(cdRomDirPath = "/games/b").canReuse(mounted, true))
+    }
+
+    @Test
+    fun textWritePreservesMtimeAndDoesNotFollowSymlinks() {
+        val root = tempFolder.newFolder("textRoot")
+        val target = File(root, "etc/fonts.conf")
+        assertTrue(ArchiveExtractor.writeTextIfChangedNoFollow(root, target, "字體\n"))
+        val stamp = FileTime.fromMillis(1_700_000_000_000)
+        Files.setLastModifiedTime(target.toPath(), stamp)
+        assertFalse(ArchiveExtractor.writeTextIfChangedNoFollow(root, target, "字體\n"))
+        assertEquals(stamp, Files.getLastModifiedTime(target.toPath()))
+        assertTrue(ArchiveExtractor.writeTextIfChangedNoFollow(root, target, "字体\n"))
+        assertEquals("字体\n", target.readText())
+        assertFalse(stamp == Files.getLastModifiedTime(target.toPath()))
+
+        val outside = tempFolder.newFile("outside.conf").apply { writeText("字体\n") }
+        Files.delete(target.toPath())
+        Files.createSymbolicLink(target.toPath(), outside.toPath())
+        assertTrue(ArchiveExtractor.writeTextIfChangedNoFollow(root, target, "字体\n"))
+        assertFalse(Files.isSymbolicLink(target.toPath()))
+        assertEquals("字体\n", outside.readText())
+
+        val outsideDir = tempFolder.newFolder("outsideDir")
+        Files.createSymbolicLink(File(root, "redirect").toPath(), outsideDir.toPath())
+        try {
+            ArchiveExtractor.writeTextIfChangedNoFollow(root, File(root, "redirect/fonts.conf"), "outside")
+            fail("Should reject a symbolic-link parent")
+        } catch (_: SecurityException) {
+            assertFalse(File(outsideDir, "fonts.conf").exists())
+        }
+    }
+
+    @Test
+    fun virtualCdRomTracksOwnedLinkAndPreservesExternalEntriesAndRegistry() {
+        val prefixRoot = tempFolder.newFolder("prefix")
+        val prefix = File(prefixRoot, ".wine")
+        val marker = File(prefix, ".shiori_virtual_cdrom_e")
+        val first = tempFolder.newFolder("gameA").canonicalFile
+        val second = tempFolder.newFolder("gameB").canonicalFile
+        val drive = File(prefix, "dosdevices/e:").toPath()
+        val patches = mutableListOf<Boolean?>()
+        var external = 0
+        fun map(game: File?) = ShioriLaunchOrchestrator.setVirtualCdRom(
+            prefixRoot, prefix, game, onExternalMapping = { external++ }, patchDrive = { patches.add(it) },
+        )
+
+        map(first)
+        assertEquals(first.toPath(), Files.readSymbolicLink(drive))
+        assertEquals(first.path, marker.readText())
+        map(second)
+        assertEquals(second.toPath(), Files.readSymbolicLink(drive))
+        assertEquals(second.path, marker.readText())
+        map(null)
+        assertFalse(Files.exists(drive))
+        assertFalse(marker.exists())
+        assertEquals(listOf(true, true, false), patches)
+
+        Files.createSymbolicLink(drive, first.toPath())
+        map(null)
+        map(second)
+        assertEquals(first.toPath(), Files.readSymbolicLink(drive))
+        assertEquals(listOf(true, true, false, null, null), patches)
+        assertEquals(1, external)
+        assertFalse(marker.exists())
+
+        Files.delete(drive)
+        drive.toFile().writeText("keep")
+        map(null)
+        map(first)
+        assertEquals("keep", drive.toFile().readText())
+        assertEquals(2, external)
+        assertTrue(patches.takeLast(2).all { it == null })
+    }
+
+    @Test
+    fun virtualCdRomRetainsMarkerUntilOfflineRegistryRemovalSucceeds() {
+        val prefixRoot = tempFolder.newFolder("prefix")
+        val prefix = File(prefixRoot, ".wine")
+        val marker = File(prefix, ".shiori_virtual_cdrom_e")
+        val game = tempFolder.newFolder("game").canonicalFile
+        ShioriLaunchOrchestrator.setVirtualCdRom(prefixRoot, prefix, game)
+        try {
+            ShioriLaunchOrchestrator.setVirtualCdRom(prefixRoot, prefix, null, patchDrive = { error("disk") })
+            fail("Registry failure must be reported")
+        } catch (e: IllegalStateException) {
+            assertEquals("disk", e.message)
+        }
+        assertTrue(marker.exists())
+        ShioriLaunchOrchestrator.setVirtualCdRom(prefixRoot, prefix, null, patchDrive = { assertEquals(false, it) })
+        assertFalse(marker.exists())
+    }
+
+    @Test
+    fun unityAndDxvkLaunchSettingsPreserveExistingOverrides() {
+        val gameDir = tempFolder.newFolder("unity")
+        val request = VnLaunchRequest(
+            "unity", "Unity", gameDir, File(gameDir, "game.exe"), GameLocale.JA_JP, WineRuntimeMode.WOW64_BOX64,
+            RendererBackend.DXVK_MODERN, VulkanDriverMode.SYSTEM, TranslatorPreset.COMPATIBILITY, emptyList(), emptySet(), false,
+            engineId = "Unity",
+        )
+        assertFalse(request.mountVirtualCdRom)
+        assertEquals(listOf("-popupwindow", "-screen-fullscreen", "0"),
+            ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request))
+        assertTrue(ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request.copy(virtualDesktop = true)).isEmpty())
+        assertTrue(ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request.copy(engineId = "kirikiri")).isEmpty())
+
+        val overrides = "version=n,b;d3d11=n"
+        assertEquals("$overrides;winemenubuilder.exe=d", ShioriLaunchOrchestrator.withMenuBuilderDisabled(overrides))
+        val explicit = "$overrides;winemenubuilder.exe=b"
+        assertEquals(explicit, ShioriLaunchOrchestrator.withMenuBuilderDisabled(explicit))
+
+        val env = mutableMapOf("KEEP" to "1")
+        ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(env, request.renderer, true)
+        assertEquals(mapOf("KEEP" to "1", "DXVK_ASYNC" to "1", "DXVK_GPLASYNCCACHE" to "1", "WRAPPER_LOG_LEVEL" to "debug"), env)
+        val nativeEnv = mutableMapOf<String, String>()
+        ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(nativeEnv, RendererBackend.WINED3D, false)
+        assertTrue(nativeEnv.isEmpty())
     }
 
     private fun assertRegion(region: GLRenderer.ActiveRegion, rect: List<Int>, fitted: Boolean) {

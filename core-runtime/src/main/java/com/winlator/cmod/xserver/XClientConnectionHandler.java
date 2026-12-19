@@ -15,7 +15,7 @@ public class XClientConnectionHandler implements ConnectionHandler {
     @Override
     public void handleNewConnection(Client client) {
         client.createIOStreams();
-        client.setTag(new XClient(xServer, client.getInputStream(), client.getOutputStream()));
+        client.setTag(new XClient(xServer, client.getInputStream(), client.getOutputStream(), client));
         XServerTelemetry.log("X11", "New client connected #" + (++clientCounter) + " fd=" + client.clientSocket.fd);
     }
 
