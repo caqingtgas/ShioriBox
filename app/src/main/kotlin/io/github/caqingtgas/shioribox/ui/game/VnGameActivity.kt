@@ -25,8 +25,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -48,7 +50,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -68,6 +69,7 @@ import io.github.caqingtgas.shioribox.runtime.VnDirectTouchView
 import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
 import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
@@ -88,6 +90,7 @@ class VnGameActivity : ComponentActivity() {
     private val crashOutcomeState = mutableStateOf<VnSessionOutcome?>(null)
     private val ctrlLockedState = mutableStateOf(false)
     private val precisionModeState = mutableStateOf(false)
+    private val autoFitWindowState = mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -102,6 +105,7 @@ class VnGameActivity : ComponentActivity() {
 
         val initialSettings = app.preferences.settings.value
         precisionModeState.value = initialSettings.gestureConfig.precisionTrackpadMode
+        autoFitWindowState.value = initialSettings.gestureConfig.autoFitActiveWindow
 
         setContent {
             ShioriBoxTheme(themeMode = initialSettings.themeMode) {
@@ -111,6 +115,7 @@ class VnGameActivity : ComponentActivity() {
                     launchError = launchErrorState.value,
                     ctrlLocked = ctrlLockedState.value,
                     precisionMode = precisionModeState.value,
+                    autoFitWindow = autoFitWindowState.value,
                     initialCapsuleExpanded = initialSettings.showCapsuleOnLaunch,
                     crashOutcome = crashOutcomeState.value,
                     gameTitle = currentGame?.title ?: "视觉小说",
@@ -138,12 +143,21 @@ class VnGameActivity : ComponentActivity() {
                         touchView?.setCtrlSkipLocked(next)
                     },
                     onSendSpace = { touchView?.triggerKeyPress(KeyEvent.KEYCODE_SPACE) },
+                    onToggleAutoFit = {
+                        val next = !autoFitWindowState.value
+                        autoFitWindowState.value = next
+                        touchView?.setAutoFitActiveWindow(next)
+                        currentGame?.let { g ->
+                            app.repository.persistAutoFitWindowAsync(g.id, next)
+                        }
+                    },
                     onTogglePrecision = {
                         val next = !precisionModeState.value
                         precisionModeState.value = next
                         val updated = app.preferences.settings.value.gestureConfig.copy(
                             directTouchEnabled = !next,
                             precisionTrackpadMode = next,
+                            autoFitActiveWindow = autoFitWindowState.value,
                         )
                         touchView?.updateGestureConfig(updated)
                     },
@@ -174,6 +188,8 @@ class VnGameActivity : ComponentActivity() {
                     return@launch
                 }
                 currentGame = game
+                autoFitWindowState.value = game.autoFitWindow
+                view.setAutoFitActiveWindow(game.autoFitWindow)
                 launchBannerState.value = "正在启动《${game.title}》…"
 
                 val session = withContext(Dispatchers.IO) {
@@ -239,7 +255,6 @@ class VnGameActivity : ComponentActivity() {
                                 }
                             },
                         )
-                        // Publish immediately inside IO block before coroutine cancellation can drop the return value
                         if (activityClosed.get()) {
                             started.stopGracefully("ACTIVITY_CLOSED_EARLY")
                             return@runCatching null
@@ -265,8 +280,7 @@ class VnGameActivity : ComponentActivity() {
                 }
 
                 view.attachSession(session)
-                // Keep the non-blocking loading pill alive until a real viewable game window maps
-                // (Unity/Electron often take 15-25s on first boot); only auto-hide as a 45s safety fallback.
+                view.setAutoFitActiveWindow(autoFitWindowState.value)
                 view.postDelayed({ isLaunchingState.value = false }, 45_000L)
             } finally {
                 launchInProgress.set(false)
@@ -382,6 +396,7 @@ private fun VnGameScreen(
     launchError: String?,
     ctrlLocked: Boolean,
     precisionMode: Boolean,
+    autoFitWindow: Boolean,
     initialCapsuleExpanded: Boolean,
     crashOutcome: VnSessionOutcome?,
     gameTitle: String,
@@ -389,6 +404,7 @@ private fun VnGameScreen(
     onRightClick: () -> Unit,
     onToggleCtrlLock: () -> Unit,
     onSendSpace: () -> Unit,
+    onToggleAutoFit: () -> Unit,
     onTogglePrecision: () -> Unit,
     onToggleSoftKeyboard: () -> Unit,
     onDismissLaunchBanner: () -> Unit,
@@ -411,7 +427,7 @@ private fun VnGameScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        // 启动过渡轻遮罩（不阻挡游戏画面交互，实时显示耗时并随真实窗口映射自动收起，也可点按手动收起）
+        // 启动过渡轻遮罩
         var elapsedSec by remember(isLaunching) { mutableIntStateOf(0) }
         LaunchedEffect(isLaunching) {
             if (isLaunching) {
@@ -461,7 +477,7 @@ private fun VnGameScreen(
             }
         }
 
-        // 右上侧极简半透明可折叠悬浮胶囊（严格避开底部字幕框）
+        // 右上侧极简半透明可折叠悬浮胶囊
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -510,6 +526,12 @@ private fun VnGameScreen(
                             onClick = onSendSpace,
                         )
                         CapsuleAction(
+                            icon = if (autoFitWindow) Icons.Rounded.FitScreen else Icons.Rounded.AspectRatio,
+                            label = if (autoFitWindow) "满屏" else "原窗",
+                            highlighted = autoFitWindow,
+                            onClick = onToggleAutoFit,
+                        )
+                        CapsuleAction(
                             icon = if (precisionMode) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
                             label = if (precisionMode) "触控板" else "直触",
                             highlighted = precisionMode,
@@ -542,7 +564,7 @@ private fun VnGameScreen(
             }
         }
 
-        // 启动前异常明确弹窗（支持一键导出完整诊断包）
+        // 启动前异常明确弹窗
         if (launchError != null) {
             AlertDialog(
                 onDismissRequest = onDismissCrash,
@@ -589,7 +611,7 @@ private fun CapsuleAction(
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
         ) {
             Icon(
                 imageVector = icon,

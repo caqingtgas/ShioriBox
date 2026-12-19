@@ -6,6 +6,7 @@ import com.winlator.cmod.xconnector.XInputStream;
 import com.winlator.cmod.xconnector.XOutputStream;
 import com.winlator.cmod.xconnector.XStreamLock;
 import com.winlator.cmod.xserver.Drawable;
+import com.winlator.cmod.xserver.Visual;
 import com.winlator.cmod.xserver.GraphicsContext;
 import com.winlator.cmod.xserver.XClient;
 import com.winlator.cmod.xserver.errors.BadDrawable;
@@ -120,9 +121,17 @@ public abstract class DrawRequests {
         GraphicsContext graphicsContext =  client.xServer.graphicsContextManager.getGraphicsContext(gcId);
         if (graphicsContext == null) throw new BadGraphicsContext(gcId);
 
-        if (srcDrawable.visual.depth != dstDrawable.visual.depth) throw new BadMatch();
+        validateCopyAreaDepths(srcDrawable.visual, dstDrawable.visual);
 
         dstDrawable.copyArea(srcX, srcY, dstX, dstY, width, height, srcDrawable, graphicsContext.getFunction());
+    }
+
+    /** True-color windows and pixmaps share a backing format at depths 24 and 32. */
+    public static void validateCopyAreaDepths(Visual srcVisual, Visual dstVisual) throws BadMatch {
+        if (srcVisual == null || dstVisual == null) return;
+        int src = srcVisual.depth;
+        int dst = dstVisual.depth;
+        if (src != dst && !(src == 24 && dst == 32) && !(src == 32 && dst == 24)) throw new BadMatch();
     }
 
     public static void polyLine(XClient client, XInputStream inputStream, XOutputStream outputStream) throws XRequestError {

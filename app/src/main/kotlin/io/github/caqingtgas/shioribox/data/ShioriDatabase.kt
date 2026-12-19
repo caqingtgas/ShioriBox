@@ -4,16 +4,27 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [GameEntryEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class ShioriDatabase : RoomDatabase() {
     abstract fun gameDao(): GameEntryDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE games ADD COLUMN autoFitWindow INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE games ADD COLUMN extractedIconPath TEXT")
+                db.execSQL("ALTER TABLE games ADD COLUMN variantLabel TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE games ADD COLUMN isPrimaryLaunch INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile
         private var instance: ShioriDatabase? = null
 
@@ -23,7 +34,10 @@ abstract class ShioriDatabase : RoomDatabase() {
                     context.applicationContext,
                     ShioriDatabase::class.java,
                     "shioribox.db",
-                ).build().also { instance = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { instance = it }
             }
     }
 }

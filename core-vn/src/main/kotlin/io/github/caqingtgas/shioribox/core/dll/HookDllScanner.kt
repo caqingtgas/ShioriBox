@@ -44,27 +44,31 @@ object HookDllScanner {
         disabledBaseNames: Set<String> = emptySet(),
         extraOverrides: Map<String, String> = emptyMap()
     ): String {
-        val disabled = disabledBaseNames.mapTo(hashSetOf(), ::normalize)
+        val disabled = disabledBaseNames.mapTo(hashSetOf()) { baseName(normalize(it)) }
         val overrides = sortedMapOf<String, String>()
         candidates.forEach { candidate ->
             val name = normalize(candidate.dllBaseName)
             if (candidate.safeToAutoOverride && !candidate.blockedAsCoreSystem &&
-                name in SAFE_PROXY_WHITELIST && !isCore(name) && name !in disabled
+                name in SAFE_PROXY_WHITELIST && !isCore(name) && baseName(name) !in disabled
             ) overrides[name] = "n,b"
         }
         for ((key, input) in extraOverrides.toSortedMap()) {
             val name = normalize(key)
+            val unstarred = name.removePrefix("*")
             val mode = input.split(',').joinToString(",") { it.trim().lowercase(Locale.ROOT) }
-            if (DLL_NAME.matches(name) && !isCore(name) && name !in disabled &&
+            if (DLL_NAME.matches(unstarred) && !isCore(name) && baseName(name) !in disabled &&
                 (mode.isEmpty() || MODE.matches(mode))
             ) overrides[name] = mode
         }
         return overrides.entries.joinToString(";") { (name, value) -> "$name=$value" }
     }
 
-    private fun isCore(name: String) =
-        name in CORE_SYSTEM_BLACKLIST || name.startsWith("api-ms-win-") || name.startsWith("ext-ms-win-")
+    private fun isCore(name: String): Boolean {
+        val base = baseName(name)
+        return base in CORE_SYSTEM_BLACKLIST || base.startsWith("api-ms-win-") || base.startsWith("ext-ms-win-")
+    }
 
+    private fun baseName(name: String) = name.trimStart('*')
     private fun normalize(name: String) = name.trim().lowercase(Locale.ROOT).removeSuffix(".dll")
     private val DLL_NAME = Regex("[a-z0-9_][a-z0-9_.+-]*")
     private val MODE = Regex("(?:n|native|b|builtin)(?:,(?:n|native|b|builtin))?")

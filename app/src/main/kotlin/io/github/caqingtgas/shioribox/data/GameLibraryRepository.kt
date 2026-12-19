@@ -8,11 +8,13 @@ import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
+import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import io.github.caqingtgas.shioribox.core.pe.PeIconExtractor
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManager
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManifest
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
@@ -21,14 +23,23 @@ import io.github.caqingtgas.shioribox.core.saves.SaveRootType
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
 import io.github.caqingtgas.shioribox.runtime.VnLaunchRequest
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class GameLibraryRepository(
@@ -37,6 +48,9 @@ class GameLibraryRepository(
     private val runtimeManager: ShioriRuntimeManager,
 ) {
     private val json = Json { prettyPrint = true; ignoreUnknownKeys = true }
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val autoFitMutexes = ConcurrentHashMap<String, Mutex>()
+    private val pendingAutoFit = ConcurrentHashMap<String, Boolean>()
 
     fun observeGames(): Flow<List<GameEntryEntity>> = gameDao.observeAll()
 
@@ -48,60 +62,194 @@ class GameLibraryRepository(
         GameDirectoryScanner.discoverExecutables(gameDir)
     }
 
-    suspend fun importGame(gameDir: File, executableFile: File): GameEntryEntity =
-        withContext(Dispatchers.IO) {
-            val canonDir = gameDir.canonicalFile
-            val canonExe = executableFile.canonicalFile
-            require(canonDir.isDirectory) { "游戏目录无效：${gameDir.absolutePath}" }
-            require(canonExe.isFile) { "可执行文件无效：${executableFile.absolutePath}" }
+    suspend fun discoverPrimaryExecutables(gameDir: File): List<File> = withContext(Dispatchers.IO) {
+        GameDirectoryScanner.discoverPrimaryExecutables(gameDir)
+    }
+
+    suspend fun classifyExecutableLabel(exeFile: File, gameDir: File): String = withContext(Dispatchers.IO) {
+        GameDirectoryScanner.classifyExecutableLabel(exeFile, gameDir)
+    }
+
+    private fun prepareEntity(
+        canonDir: File,
+        canonExe: File,
+        gpuRenderer: String?,
+        existingByRelPath: Map<String, GameEntryEntity>,
+        workTitle: String,
+        defaultAutoFit: Boolean,
+        isPrimaryLaunch: Boolean,
+    ): GameEntryEntity {
+        val report = GameDirectoryScanner.inspectGame(canonDir, canonExe, gpuRenderer)
+        val relExePath = canonExe.relativeTo(canonDir).invariantSeparatorsPath
+        val existing = existingByRelPath[relExePath]
+        val extractedIconRel = extractAndCacheIcon(canonExe) ?: existing?.extractedIconPath
+        val variantLabel = GameDirectoryScanner.classifyExecutableLabel(canonExe, canonDir)
+        val safeVulkanDefault = if (report.recommendedPreset.vulkanDriver == VulkanDriverMode.TURNIP) {
+            VulkanDriverMode.AUTO
+        } else {
+            report.recommendedPreset.vulkanDriver
+        }
+        return GameEntryEntity(
+            id = existing?.id ?: UUID.randomUUID().toString(),
+            title = existing?.title ?: workTitle,
+            gameDirPath = canonDir.absolutePath,
+            executableName = relExePath,
+            engineId = report.engine.engineId,
+            engineDisplayName = report.engine.displayName,
+            peArchitecture = report.pe.architecture.name,
+            requiresVcRedist = report.pe.requiresVcRedist,
+            selectedLocale = existing?.selectedLocale ?: GameLocale.AUTO.name,
+            recommendedLocale = report.recommendedPreset.recommendedLocale.name,
+            wineRuntimeMode = existing?.wineRuntimeMode ?: report.recommendedPreset.wineRuntime.name,
+            rendererBackend = existing?.rendererBackend ?: report.recommendedPreset.renderer.name,
+            vulkanDriverMode = existing?.vulkanDriverMode ?: safeVulkanDefault.name,
+            translatorPreset = existing?.translatorPreset ?: report.recommendedPreset.translatorPreset.name,
+            videoSafeMode = existing?.videoSafeMode ?: false,
+            virtualDesktop = existing?.virtualDesktop ?: report.recommendedPreset.virtualDesktop,
+            resolution = existing?.resolution ?: report.recommendedPreset.resolution,
+            detectedHookDllsJson = json.encodeToString(report.hookDlls),
+            disabledHookDllsJson = existing?.disabledHookDllsJson ?: "[]",
+            coverRelativePath = report.detectedCoverRelativePath ?: existing?.coverRelativePath,
+            playTimeSeconds = existing?.playTimeSeconds ?: 0L,
+            lastPlayedEpochMs = existing?.lastPlayedEpochMs ?: 0L,
+            addedAtEpochMs = existing?.addedAtEpochMs ?: System.currentTimeMillis(),
+            lastExitCode = existing?.lastExitCode,
+            lastDiagnosisTitle = existing?.lastDiagnosisTitle,
+            autoFitWindow = existing?.autoFitWindow ?: defaultAutoFit,
+            extractedIconPath = extractedIconRel,
+            variantLabel = variantLabel,
+            isPrimaryLaunch = isPrimaryLaunch,
+        )
+    }
+
+    suspend fun importGame(
+        gameDir: File,
+        executableFile: File,
+        makePrimary: Boolean = true,
+        defaultAutoFit: Boolean = true,
+    ): GameEntryEntity = withContext(Dispatchers.IO) {
+        val canonDir = gameDir.canonicalFile
+        val canonExe = executableFile.canonicalFile
+        require(canonDir.isDirectory) { "游戏目录无效：${gameDir.absolutePath}" }
+        require(canonExe.isFile) { "可执行文件无效：${executableFile.absolutePath}" }
+        require(canonExe.path == canonDir.path || canonExe.path.startsWith(canonDir.path + File.separator)) {
+            "主程序文件必须位于所选游戏目录内"
+        }
+
+        val gpuRenderer = runtimeManager.getGpuRendererString()
+        val existingDirEntries = gameDao.findByDirPath(canonDir.absolutePath)
+        val existingByRelPath = existingDirEntries.associateBy { it.executableName }
+        val existingPrimaryId = existingDirEntries.firstOrNull { it.isPrimaryLaunch }?.id
+        val workTitle = existingDirEntries.firstOrNull()?.title
+            ?: canonDir.name.ifBlank { canonExe.nameWithoutExtension }
+        val relExePath = canonExe.relativeTo(canonDir).invariantSeparatorsPath
+        val existingId = existingByRelPath[relExePath]?.id
+        val shouldReplacePrimary = makePrimary || existingPrimaryId == null
+        val isPrimary = shouldReplacePrimary || (existingId != null && existingId == existingPrimaryId)
+        val entity = prepareEntity(
+            canonDir = canonDir,
+            canonExe = canonExe,
+            gpuRenderer = gpuRenderer,
+            existingByRelPath = existingByRelPath,
+            workTitle = workTitle,
+            defaultAutoFit = defaultAutoFit,
+            isPrimaryLaunch = isPrimary,
+        )
+        gameDao.upsertBatch(
+            gameDirPath = canonDir.absolutePath,
+            entries = listOf(entity),
+            replacePrimaryId = if (shouldReplacePrimary) entity.id else null,
+        )
+        entity
+    }
+
+    suspend fun importAllExecutables(
+        gameDir: File,
+        executables: List<File>,
+        defaultAutoFit: Boolean = true,
+    ): List<GameEntryEntity> = withContext(Dispatchers.IO) {
+        require(executables.isNotEmpty()) { "未找到可导入的可执行文件" }
+        val canonDir = gameDir.canonicalFile
+        require(canonDir.isDirectory) { "游戏目录无效：${gameDir.absolutePath}" }
+        val canonExes = executables.map { exe ->
+            val canonExe = exe.canonicalFile
+            require(canonExe.isFile) { "可执行文件无效：${exe.absolutePath}" }
             require(canonExe.path == canonDir.path || canonExe.path.startsWith(canonDir.path + File.separator)) {
                 "主程序文件必须位于所选游戏目录内"
             }
+            canonExe
+        }.distinctBy { it.absolutePath }
 
-            val gpuRenderer = runtimeManager.getGpuRendererString()
-            val report = GameDirectoryScanner.inspectGame(canonDir, canonExe, gpuRenderer)
-            val relExePath = canonExe.relativeTo(canonDir).invariantSeparatorsPath
-            // Canonical relative EXE path is the sole unique key inside a game directory
-            val existing = gameDao.findByPath(canonDir.absolutePath, relExePath)
+        val gpuRenderer = runtimeManager.getGpuRendererString()
+        val existingDirEntries = gameDao.findByDirPath(canonDir.absolutePath)
+        val existingByRelPath = existingDirEntries.associateBy { it.executableName }
+        val existingPrimaryId = existingDirEntries.firstOrNull { it.isPrimaryLaunch }?.id
+        val workTitle = existingDirEntries.firstOrNull()?.title
+            ?: canonDir.name.ifBlank { canonExes.first().nameWithoutExtension }
 
-            val title = existing?.title ?: canonDir.name.ifBlank {
-                canonExe.nameWithoutExtension
-            }
-            val safeVulkanDefault = if (report.recommendedPreset.vulkanDriver == VulkanDriverMode.TURNIP) {
-                VulkanDriverMode.AUTO
+        // Keep user's already-selected primary variant intact when scanning more executables in the same directory.
+        val prepared = canonExes.mapIndexed { idx, canonExe ->
+            val relPath = canonExe.relativeTo(canonDir).invariantSeparatorsPath
+            val existingId = existingByRelPath[relPath]?.id
+            val isPrimary = if (existingPrimaryId != null) {
+                existingId == existingPrimaryId
             } else {
-                report.recommendedPreset.vulkanDriver
+                idx == 0
             }
-            val entity = GameEntryEntity(
-                id = existing?.id ?: UUID.randomUUID().toString(),
-                title = title,
-                gameDirPath = canonDir.absolutePath,
-                executableName = relExePath,
-                engineId = report.engine.engineId,
-                engineDisplayName = report.engine.displayName,
-                peArchitecture = report.pe.architecture.name,
-                requiresVcRedist = report.pe.requiresVcRedist,
-                selectedLocale = existing?.selectedLocale ?: GameLocale.AUTO.name,
-                recommendedLocale = report.recommendedPreset.recommendedLocale.name,
-                wineRuntimeMode = existing?.wineRuntimeMode ?: report.recommendedPreset.wineRuntime.name,
-                rendererBackend = existing?.rendererBackend ?: report.recommendedPreset.renderer.name,
-                vulkanDriverMode = existing?.vulkanDriverMode ?: safeVulkanDefault.name,
-                translatorPreset = existing?.translatorPreset ?: report.recommendedPreset.translatorPreset.name,
-                videoSafeMode = existing?.videoSafeMode ?: false,
-                virtualDesktop = existing?.virtualDesktop ?: report.recommendedPreset.virtualDesktop,
-                resolution = existing?.resolution ?: report.recommendedPreset.resolution,
-                detectedHookDllsJson = json.encodeToString(report.hookDlls),
-                disabledHookDllsJson = existing?.disabledHookDllsJson ?: "[]",
-                coverRelativePath = report.detectedCoverRelativePath ?: existing?.coverRelativePath,
-                playTimeSeconds = existing?.playTimeSeconds ?: 0L,
-                lastPlayedEpochMs = existing?.lastPlayedEpochMs ?: 0L,
-                addedAtEpochMs = existing?.addedAtEpochMs ?: System.currentTimeMillis(),
-                lastExitCode = existing?.lastExitCode,
-                lastDiagnosisTitle = existing?.lastDiagnosisTitle,
+            prepareEntity(
+                canonDir = canonDir,
+                canonExe = canonExe,
+                gpuRenderer = gpuRenderer,
+                existingByRelPath = existingByRelPath,
+                workTitle = workTitle,
+                defaultAutoFit = defaultAutoFit,
+                isPrimaryLaunch = isPrimary,
             )
-            gameDao.upsert(entity)
-            entity
         }
+        val replacePrimaryId = if (existingPrimaryId == null) prepared.first().id else null
+        gameDao.upsertBatch(
+            gameDirPath = canonDir.absolutePath,
+            entries = prepared,
+            replacePrimaryId = replacePrimaryId,
+        )
+        prepared
+    }
+
+    /**
+     * 无损刷新从 v0.1.5 升级而来的既有记录：补齐缺失的 `.exe` PNG 图标缓存、
+     * 启动项中文标签，并对 `selectedLocale == AUTO` 的汉化启动程序刷新简体中文推荐区域。
+     */
+    suspend fun refreshLegacyEntriesOnStartup() = withContext(Dispatchers.IO) {
+        val all = runCatching { gameDao.listAll() }.getOrDefault(emptyList())
+        for (entry in all) {
+            val canonDir = runCatching { File(entry.gameDirPath).canonicalFile }.getOrNull() ?: continue
+            val canonExe = runCatching { File(canonDir, entry.executableName).canonicalFile }.getOrNull() ?: continue
+            if (!canonDir.isDirectory || !canonExe.isFile) continue
+            if (canonExe.path != canonDir.path && !canonExe.path.startsWith(canonDir.path + File.separator)) continue
+            val iconExists = entry.extractedIconPath?.let { File(context.filesDir, it).isFile } == true
+            val detectedLocale = CjkLocaleDetector.detectFromExecutableName(canonExe.name)
+            val needsLocaleUpgrade = detectedLocale != null && entry.recommendedLocale != detectedLocale.name
+            val needsLabel = entry.variantLabel.isBlank()
+            val needsIcon = !iconExists
+            if (!needsIcon && !needsLabel && !needsLocaleUpgrade) continue
+
+            val newIcon = if (needsIcon) extractAndCacheIcon(canonExe) else entry.extractedIconPath
+            val newLabel = if (needsLabel) GameDirectoryScanner.classifyExecutableLabel(canonExe, canonDir) else entry.variantLabel
+            val newRecLocale = detectedLocale?.name ?: entry.recommendedLocale
+            runCatching {
+                gameDao.updateEnrichedMetadata(
+                    id = entry.id,
+                    extractedIconPath = newIcon,
+                    recommendedLocale = newRecLocale,
+                    variantLabel = newLabel,
+                )
+            }
+        }
+    }
+
+    suspend fun setPrimaryVariant(gameDirPath: String, entryId: String) = withContext(Dispatchers.IO) {
+        gameDao.setPrimaryVariant(gameDirPath, entryId)
+    }
 
     suspend fun rescanGame(entity: GameEntryEntity): GameEntryEntity? = withContext(Dispatchers.IO) {
         val canonDir = File(entity.gameDirPath).canonicalFile
@@ -112,7 +260,8 @@ class GameLibraryRepository(
         }
         val gpuRenderer = runtimeManager.getGpuRendererString()
         val report = GameDirectoryScanner.inspectGame(canonDir, canonExe, gpuRenderer)
-        // Update ONLY scan-derived metadata columns so concurrent user settings / playtime are never clobbered
+        val iconRel = extractAndCacheIcon(canonExe)
+        val label = GameDirectoryScanner.classifyExecutableLabel(canonExe, canonDir)
         gameDao.updateScanMetadata(
             id = entity.id,
             engineId = report.engine.engineId,
@@ -122,6 +271,8 @@ class GameLibraryRepository(
             recommendedLocale = report.recommendedPreset.recommendedLocale.name,
             detectedHookDllsJson = json.encodeToString(report.hookDlls),
             coverRelativePath = report.detectedCoverRelativePath,
+            extractedIconPath = iconRel,
+            variantLabel = label,
         )
         gameDao.getById(entity.id)
     }
@@ -132,6 +283,27 @@ class GameLibraryRepository(
 
     suspend fun updateVideoSafeMode(gameId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
         gameDao.updateVideoSafeMode(gameId, enabled)
+    }
+
+    suspend fun updateAutoFitWindow(gameId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        gameDao.updateAutoFitWindow(gameId, enabled)
+    }
+
+    /**
+     * Application-scoped, per-game serialized persistence so toggling 「满屏 / 原窗」
+     * immediately before exiting VnGameActivity never loses the last user choice.
+     */
+    fun persistAutoFitWindowAsync(gameId: String, enabled: Boolean) {
+        pendingAutoFit[gameId] = enabled
+        val mutex = autoFitMutexes.computeIfAbsent(gameId) { Mutex() }
+        persistScope.launch {
+            mutex.withLock {
+                while (true) {
+                    val nextValue = pendingAutoFit.remove(gameId) ?: break
+                    runCatching { gameDao.updateAutoFitWindow(gameId, nextValue) }
+                }
+            }
+        }
     }
 
     suspend fun updateDisabledHookDlls(gameId: String, disabled: Set<String>) = withContext(Dispatchers.IO) {
@@ -163,7 +335,11 @@ class GameLibraryRepository(
     }
 
     suspend fun deleteGame(id: String) = withContext(Dispatchers.IO) {
-        gameDao.deleteById(id)
+        gameDao.deleteAndPromotePrimary(id)
+    }
+
+    suspend fun deleteWorkGroup(gameDirPath: String) = withContext(Dispatchers.IO) {
+        gameDao.deleteByDirPath(gameDirPath)
     }
 
     suspend fun recordSession(
@@ -199,16 +375,16 @@ class GameLibraryRepository(
         }
 
     fun buildLaunchRequest(entity: GameEntryEntity, verboseDiagnostics: Boolean = BuildConfig.DEBUG): VnLaunchRequest {
-        val requested = entity.parsedLocale()
-        val effectiveLocale = if (requested == GameLocale.AUTO) {
-            entity.parsedRecommendedLocale()
-        } else {
-            requested
-        }
         val gameDir = File(entity.gameDirPath).canonicalFile
         val exeFile = File(gameDir, entity.executableName).canonicalFile
         if (exeFile.path != gameDir.path && !exeFile.path.startsWith(gameDir.path + File.separator)) {
             throw SecurityException("游戏主程序路径越界：${entity.executableName}")
+        }
+        val requested = entity.parsedLocale()
+        val effectiveLocale = if (requested == GameLocale.AUTO) {
+            CjkLocaleDetector.detectFromExecutableName(exeFile.name) ?: entity.parsedRecommendedLocale()
+        } else {
+            requested
         }
         return VnLaunchRequest(
             gameId = entity.id,
@@ -226,7 +402,28 @@ class GameLibraryRepository(
             resolution = entity.resolution,
             virtualDesktop = entity.virtualDesktop,
             verboseDiagnostics = verboseDiagnostics,
+            engineId = entity.engineId,
+            chromiumSoftwareMode = true,
         )
+    }
+
+    private fun extractAndCacheIcon(canonExe: File): String? = runCatching {
+        val pngBytes = PeIconExtractor.extractBestIconPng(canonExe) ?: return@runCatching null
+        val iconsDir = File(context.filesDir, "icons").apply { mkdirs() }
+        val key = sha256Hex("${canonExe.absolutePath}|${canonExe.length()}|${canonExe.lastModified()}").take(24)
+        val outFile = File(iconsDir, "$key.png")
+        val tmpFile = File(iconsDir, ".$key.tmp")
+        tmpFile.writeBytes(pngBytes)
+        if (!tmpFile.renameTo(outFile)) {
+            outFile.writeBytes(pngBytes)
+            tmpFile.delete()
+        }
+        "icons/$key.png"
+    }.getOrNull()
+
+    private fun sha256Hex(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
     private fun buildSaveRootDirs(gameDir: File): Map<SaveRootType, File> {
@@ -243,12 +440,39 @@ class GameLibraryRepository(
 
     suspend fun locateSaves(entity: GameEntryEntity): List<SaveLocationSummary> =
         withContext(Dispatchers.IO) {
-            val gameDir = File(entity.gameDirPath)
+            val gameDir = File(entity.gameDirPath).canonicalFile
             val driveC = File(runtimeManager.getPrefixDir(), ".wine/drive_c")
+            val siblings = gameDao.findByDirPath(entity.gameDirPath).ifEmpty { listOf(entity) }
+            val hints = linkedSetOf<String>()
+            if (entity.title.isNotBlank()) hints.add(entity.title)
+            if (gameDir.name.isNotBlank()) hints.add(gameDir.name)
+
+            val genericStems = setOf("game", "main", "start", "launcher", "setup", "unins000", "dxsetup", "config")
+            val saveDirNames = setOf("save", "saves", "savedata", "save_data", "save data", "userdata", "user_data", "saved games")
+            for (variant in siblings) {
+                val exeStem = File(variant.executableName).nameWithoutExtension
+                val lowerStem = exeStem.lowercase(Locale.ROOT)
+                if (exeStem.length >= 3 && lowerStem !in genericStems) {
+                    hints.add(exeStem)
+                }
+                // Include nested variant save folders (e.g. bin/save, chs/savedata) while staying inside gameDir.
+                val relParent = File(variant.executableName).parent ?: continue
+                val nestedDir = runCatching { File(gameDir, relParent).canonicalFile }.getOrNull() ?: continue
+                if (!nestedDir.path.startsWith(gameDir.path + File.separator)) continue
+                if (!Files.isDirectory(nestedDir.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+                nestedDir.listFiles().orEmpty().forEach { child ->
+                    if (Files.isDirectory(child.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                        child.name.lowercase(Locale.ROOT) in saveDirNames
+                    ) {
+                        val rel = child.relativeTo(gameDir).invariantSeparatorsPath
+                        hints.add("GAME_DIR:$rel")
+                    }
+                }
+            }
             SaveLocator.locateSaves(
                 gameDir = gameDir,
                 winePrefixDriveC = driveC,
-                extraHints = listOf(entity.title, gameDir.name),
+                extraHints = hints.toList(),
             )
         }
 
@@ -313,8 +537,6 @@ class GameLibraryRepository(
                 }
             }
 
-            // Prioritize the requested session's logs first, then include recent per-session logs across
-            // all three streams (session / xserver / vulkan_wrapper) so multi-game exports stay complete.
             val allLogFiles = logsDir.listFiles { f ->
                 f.isFile && f.extension == "log" && f.length() > 0L && f.name !in pinnedLogNames
             }?.sortedByDescending { it.lastModified() }.orEmpty()
@@ -391,9 +613,11 @@ class GameLibraryRepository(
         appendLine("\n=== Games DB ===")
         runCatching { gameDao.listAll() }.getOrDefault(emptyList()).forEach { g ->
             appendLine(
-                "- title=${g.title} | engine=${g.engineId}(${g.peArchitecture}) | locale=${g.selectedLocale}/${g.recommendedLocale} " +
+                "- title=${g.title} [${g.variantLabel}] primary=${g.isPrimaryLaunch} autoFit=${g.autoFitWindow} " +
+                    "| engine=${g.engineId}(${g.peArchitecture}) | locale=${g.selectedLocale}/${g.recommendedLocale} " +
                     "| runtime=${g.wineRuntimeMode} | renderer=${g.rendererBackend} | vk=${g.vulkanDriverMode} " +
-                    "| vd=${g.virtualDesktop}:${g.resolution} | lastExit=${g.lastExitCode} | path=${g.gameDirPath}/${g.executableName}",
+                    "| vd=${g.virtualDesktop}:${g.resolution} | icon=${g.extractedIconPath != null} | lastExit=${g.lastExitCode} " +
+                    "| path=${g.gameDirPath}/${g.executableName}",
             )
         }
 
@@ -403,11 +627,18 @@ class GameLibraryRepository(
             appendLine("  ${f.name} -> $target")
         }
 
-        appendLine("\n=== Key Prefix Files ===")
+        appendLine("\n=== Key Prefix & Renderer DLLs ===")
         listOf(
             File(winePrefix, "drive_c/windows/system32/kernel32.dll"),
             File(winePrefix, "drive_c/windows/system32/wow64.dll"),
+            File(winePrefix, "drive_c/windows/system32/dxgi.dll"),
+            File(winePrefix, "drive_c/windows/system32/d3d11.dll"),
+            File(winePrefix, "drive_c/windows/system32/d3d9.dll"),
             File(winePrefix, "drive_c/windows/syswow64/kernel32.dll"),
+            File(winePrefix, "drive_c/windows/syswow64/dxgi.dll"),
+            File(winePrefix, "drive_c/windows/syswow64/d3d11.dll"),
+            File(winePrefix, "drive_c/windows/syswow64/d3d9.dll"),
+            File(winePrefix, "drive_c/windows/syswow64/ddraw.dll"),
             File(winePrefix, "drive_c/windows/system32/locale.nls"),
             File(winePrefix, ".update-timestamp"),
             File(winePrefix, ".shiori_dll_links"),
@@ -447,7 +678,7 @@ class GameLibraryRepository(
         val fc = File(imageFs, "usr/etc/fonts/fonts.conf")
         appendLine(if (fc.isFile) runCatching { fc.readText() }.getOrDefault("(read err)") else "(missing)")
 
-        appendLine("=== user.reg [Software\\\\Wine\\\\Explorer|Drivers|Fonts] ===")
+        appendLine("=== user.reg [Software\\\\Wine\\\\Explorer|Drivers|Fonts|DllOverrides] ===")
         val userReg = File(winePrefix, "user.reg")
         if (userReg.isFile) {
             runCatching {
@@ -457,7 +688,8 @@ class GameLibraryRepository(
                         if (line.startsWith("[")) {
                             capture = line.contains("Software\\\\Wine\\\\Explorer", ignoreCase = true) ||
                                 line.contains("Software\\\\Wine\\\\Drivers", ignoreCase = true) ||
-                                line.contains("Software\\\\Wine\\\\Fonts]", ignoreCase = true)
+                                line.contains("Software\\\\Wine\\\\Fonts]", ignoreCase = true) ||
+                                line.contains("Software\\\\Wine\\\\DllOverrides]", ignoreCase = true)
                         }
                         if (capture) appendLine("  $line")
                     }

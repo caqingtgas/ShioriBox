@@ -14,6 +14,7 @@ import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
+import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.data.UserSettings
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
@@ -27,15 +28,24 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+data class ExecutableCandidate(
+    val file: File,
+    val relativePath: String,
+    val labelZh: String,
+)
 
 data class PendingImportChoice(
     val gameDir: File,
-    val executables: List<File>,
+    val primaryCandidates: List<ExecutableCandidate>,
+    val allCandidates: List<ExecutableCandidate>,
 )
 
 data class SaveDialogState(
@@ -51,14 +61,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val preferences = app.preferences
 
     private val runtimeTaskBusy = AtomicBoolean(false)
+    private val saveDialogTokenCounter = AtomicLong(0L)
+    private val _pendingPrimaryByDir = MutableStateFlow<Map<String, String>>(emptyMap())
 
     val games: StateFlow<List<GameEntryEntity>> = repository.observeGames()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val workGroups: StateFlow<List<GameWorkGroup>> = combine(games, _pendingPrimaryByDir) { entries, pending ->
+        GameWorkGroup.groupEntries(entries).map { group ->
+            val preferredId = pending[group.gameDirPath]
+            val preferred = preferredId?.let { id -> group.variants.firstOrNull { it.id == id } }
+            if (preferred != null && preferred.id != group.activeEntry.id) {
+                group.copy(activeEntry = preferred)
+            } else {
+                group
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val settings: StateFlow<UserSettings> = preferences.settings
 
-    private val _selectedGameId = MutableStateFlow<String?>(null)
-    val selectedGameId: StateFlow<String?> = _selectedGameId.asStateFlow()
+    private val _selectedGroupDirPath = MutableStateFlow<String?>(null)
+    val selectedGroupDirPath: StateFlow<String?> = _selectedGroupDirPath.asStateFlow()
 
     private val _runtimeStatus = MutableStateFlow(runtimeManager.getStatus())
     val runtimeStatus: StateFlow<RuntimeInstallStatus> = _runtimeStatus.asStateFlow()
@@ -80,14 +104,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val catalog: List<RuntimeComponentSpec> = RuntimeCatalog.defaultComponents()
 
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.refreshLegacyEntriesOnStartup()
+        }
+        viewModelScope.launch {
+            games.collect { entries ->
+                val pending = _pendingPrimaryByDir.value
+                if (pending.isEmpty()) return@collect
+                val remaining = pending.filterNot { (dir, id) ->
+                    entries.none { it.gameDirPath == dir && it.id == id } ||
+                        entries.any { it.gameDirPath == dir && it.id == id && it.isPrimaryLaunch }
+                }
+                if (remaining.size != pending.size) {
+                    _pendingPrimaryByDir.value = remaining
+                }
+            }
+        }
+    }
+
     fun refreshRuntimeStatus() {
         viewModelScope.launch(Dispatchers.IO) {
             _runtimeStatus.value = runtimeManager.getStatus()
         }
     }
 
-    fun selectGame(gameId: String?) {
-        _selectedGameId.value = gameId
+    fun selectWorkGroup(gameDirPath: String?) {
+        _selectedGroupDirPath.value = gameDirPath
+    }
+
+    fun switchActiveVariant(gameDirPath: String, entryId: String) {
+        _pendingPrimaryByDir.value = _pendingPrimaryByDir.value + (gameDirPath to entryId)
+        viewModelScope.launch {
+            runCatching { repository.setPrimaryVariant(gameDirPath, entryId) }
+                .onFailure {
+                    if (_pendingPrimaryByDir.value[gameDirPath] == entryId) {
+                        _pendingPrimaryByDir.value = _pendingPrimaryByDir.value - gameDirPath
+                    }
+                }
+        }
     }
 
     fun inspectDirectoryForImport(dir: File) {
@@ -96,12 +151,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _messages.tryEmit("目录不存在或无访问权限：${dir.absolutePath}")
                 return@launch
             }
-            val exes = repository.discoverExecutables(dir)
-            when {
-                exes.isEmpty() -> _messages.tryEmit("该目录内未找到 Windows 可执行文件（.exe）")
-                exes.size == 1 -> finalizeImport(dir, exes.first())
-                else -> _pendingImport.value = PendingImportChoice(dir, exes)
+            val canonDir = withContext(Dispatchers.IO) { dir.canonicalFile }
+            val allExes = repository.discoverExecutables(canonDir)
+            if (allExes.isEmpty()) {
+                _messages.tryEmit("该目录内未找到 Windows 可执行文件（.exe）")
+                return@launch
             }
+            val primaryExes = repository.discoverPrimaryExecutables(canonDir)
+            if (allExes.size == 1) {
+                finalizeImport(canonDir, allExes.first())
+                return@launch
+            }
+            val primaryCandidates = primaryExes.map { exe ->
+                ExecutableCandidate(
+                    file = exe,
+                    relativePath = runCatching { exe.relativeTo(canonDir).invariantSeparatorsPath }.getOrElse { exe.name },
+                    labelZh = repository.classifyExecutableLabel(exe, canonDir),
+                )
+            }
+            val allCandidates = allExes.map { exe ->
+                ExecutableCandidate(
+                    file = exe,
+                    relativePath = runCatching { exe.relativeTo(canonDir).invariantSeparatorsPath }.getOrElse { exe.name },
+                    labelZh = repository.classifyExecutableLabel(exe, canonDir),
+                )
+            }
+            _pendingImport.value = PendingImportChoice(
+                gameDir = canonDir,
+                primaryCandidates = primaryCandidates,
+                allCandidates = allCandidates,
+            )
         }
     }
 
@@ -112,15 +191,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun finalizeImport(dir: File, exe: File) {
         _pendingImport.value = null
         viewModelScope.launch {
-            runCatching { repository.importGame(dir, exe) }
+            val defaultAutoFit = settings.value.gestureConfig.autoFitActiveWindow
+            runCatching { repository.importGame(dir, exe, makePrimary = true, defaultAutoFit = defaultAutoFit) }
                 .onSuccess { imported ->
-                    _selectedGameId.value = imported.id
+                    _pendingPrimaryByDir.value = _pendingPrimaryByDir.value - imported.gameDirPath
+                    _selectedGroupDirPath.value = imported.gameDirPath
                     val dllCount = imported.parsedHookDlls().count { it.safeToAutoOverride }
                     val extra = if (dllCount > 0) "，已自动挂载 $dllCount 个外挂补丁" else ""
-                    _messages.tryEmit("已收录《${imported.title}》（${imported.engineDisplayName}$extra）")
+                    _messages.tryEmit("已收录《${imported.title}》（${imported.displayVariantTitle()}$extra）")
                 }
                 .onFailure { err ->
                     _messages.tryEmit("导入失败：${err.message ?: "无法读取游戏目录"}")
+                }
+        }
+    }
+
+    fun finalizeImportAll(dir: File, executables: List<File>) {
+        _pendingImport.value = null
+        viewModelScope.launch {
+            val defaultAutoFit = settings.value.gestureConfig.autoFitActiveWindow
+            runCatching { repository.importAllExecutables(dir, executables, defaultAutoFit = defaultAutoFit) }
+                .onSuccess { list ->
+                    val first = list.firstOrNull() ?: return@onSuccess
+                    _selectedGroupDirPath.value = first.gameDirPath
+                    _messages.tryEmit("已收录《${first.title}》共 ${list.size} 个启动项并合并为同一张卡片")
+                }
+                .onFailure { err ->
+                    _messages.tryEmit("批量导入失败：${err.message ?: "无法读取游戏目录"}")
                 }
         }
     }
@@ -131,6 +228,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateGameVideoSafeMode(gameId: String, enabled: Boolean) {
         viewModelScope.launch { repository.updateVideoSafeMode(gameId, enabled) }
+    }
+
+    fun updateGameAutoFitWindow(gameId: String, enabled: Boolean) {
+        viewModelScope.launch { repository.updateAutoFitWindow(gameId, enabled) }
     }
 
     fun updateGameDisabledHookDlls(gameId: String, disabled: Set<String>) {
@@ -165,18 +266,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val updated = repository.rescanGame(entity)
             if (updated != null) {
-                _messages.tryEmit("已完成重新体检：${updated.engineDisplayName}")
+                _messages.tryEmit("已完成重新体检：${updated.engineDisplayName}（${updated.displayVariantTitle()}）")
             } else {
                 _messages.tryEmit("原目录或主程序不存在，无法重新扫描")
             }
         }
     }
 
-    fun deleteGame(entity: GameEntryEntity) {
+    fun deleteVariant(entity: GameEntryEntity) {
         viewModelScope.launch {
+            _pendingPrimaryByDir.value = _pendingPrimaryByDir.value - entity.gameDirPath
+            val siblingCount = workGroups.value
+                .firstOrNull { it.gameDirPath == entity.gameDirPath }
+                ?.variants?.size ?: 1
             repository.deleteGame(entity.id)
-            if (_selectedGameId.value == entity.id) _selectedGameId.value = null
-            _messages.tryEmit("已从书架移除《${entity.title}》（本地游戏文件未被删除）")
+            if (siblingCount <= 1 && _selectedGroupDirPath.value == entity.gameDirPath) {
+                _selectedGroupDirPath.value = null
+            }
+            _messages.tryEmit("已移除启动项「${entity.displayVariantTitle()}」（本地文件未被删除）")
+        }
+    }
+
+    fun deleteWorkGroup(group: GameWorkGroup) {
+        viewModelScope.launch {
+            _pendingPrimaryByDir.value = _pendingPrimaryByDir.value - group.gameDirPath
+            repository.deleteWorkGroup(group.gameDirPath)
+            if (_selectedGroupDirPath.value == group.gameDirPath) {
+                _selectedGroupDirPath.value = null
+            }
+            _messages.tryEmit("已从书架移除《${group.title}》（本地游戏文件未被删除）")
         }
     }
 
@@ -291,23 +409,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openSaveManager(game: GameEntryEntity) {
+        val token = saveDialogTokenCounter.incrementAndGet()
+        _saveDialog.value = SaveDialogState(game = game, locations = emptyList(), isBusy = true)
         viewModelScope.launch {
-            _saveDialog.value = SaveDialogState(game = game, locations = emptyList(), isBusy = true)
             val locs = repository.locateSaves(game)
-            _saveDialog.value = SaveDialogState(game = game, locations = locs, isBusy = false)
+            if (saveDialogTokenCounter.get() == token && _saveDialog.value != null) {
+                _saveDialog.value = SaveDialogState(game = game, locations = locs, isBusy = false)
+            }
         }
     }
 
     fun closeSaveManager() {
+        saveDialogTokenCounter.incrementAndGet()
         _saveDialog.value = null
     }
 
     fun exportSavesForOpenGame() {
         val state = _saveDialog.value ?: return
+        val token = saveDialogTokenCounter.get()
         viewModelScope.launch {
             _saveDialog.value = state.copy(isBusy = true)
             val result = repository.exportSaves(state.game)
-            _saveDialog.value = state.copy(isBusy = false)
+            if (saveDialogTokenCounter.get() == token && _saveDialog.value != null) {
+                _saveDialog.value = _saveDialog.value?.copy(isBusy = false)
+            }
             result.onSuccess { (zipFile, manifest) ->
                 _messages.tryEmit("已打包 ${manifest.entries.size} 个存档文件")
                 _shareFileEvents.tryEmit(zipFile to "application/zip")
@@ -319,6 +444,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importSavesFromUri(uri: Uri) {
         val state = _saveDialog.value ?: return
+        val token = saveDialogTokenCounter.get()
         viewModelScope.launch {
             _saveDialog.value = state.copy(isBusy = true)
             val result = withContext(Dispatchers.IO) {
@@ -335,9 +461,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             val refreshed = repository.locateSaves(state.game)
-            _saveDialog.value = state.copy(locations = refreshed, isBusy = false)
+            if (saveDialogTokenCounter.get() == token && _saveDialog.value != null) {
+                _saveDialog.value = state.copy(locations = refreshed, isBusy = false)
+            }
             result.onSuccess { manifest ->
-                _messages.tryEmit("已安全导入 ${manifest.entries.size} 个存档文件（原进度已自动备份）")
+                _messages.tryEmit("已安全导入 ${manifest.entries.size} 个存档文件（被覆盖的原进度已自动备份）")
             }.onFailure { err ->
                 _messages.tryEmit("存档导入失败：${err.message}")
             }

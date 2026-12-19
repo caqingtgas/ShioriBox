@@ -191,6 +191,14 @@ object ArchiveExtractor {
         }
     }
 
+    internal fun createDirectoriesNoFollow(rootDir: File, targetDir: File) {
+        val rootPath = rootDir.toPath().toAbsolutePath().normalize()
+        if (!Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw SecurityException("根路径不是普通目录：$rootPath")
+        }
+        ensureRealDirectoriesInsideRoot(rootPath, targetDir.toPath().toAbsolutePath().normalize())
+    }
+
     fun safeWriteTextNoFollow(rootDir: File, target: File, content: String) {
         safeWriteBytesNoFollow(rootDir, target, content.toByteArray(Charsets.UTF_8))
     }

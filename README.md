@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/Baseline-v0.1.5-5B8DEF.svg?style=flat-square" alt="Baseline: v0.1.5" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/Release-v0.2.0-5B8DEF.svg?style=flat-square" alt="Release: v0.2.0" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前基线：`v0.1.5`（Phase 2 MVP 真机验真基线）**  
-> 已在真机（Snapdragon 8s Gen 3 · Adreno 735 · Android 16）验证精简本体 APK + 黄金底座 v2 安装、四层 CJK 字体/编码、外挂补丁自动覆盖、EVB 汉化加壳运行与安全退出闭环，自动化单元测试 45/45 通过、全量 9 个 ARM64 `.so` 满足 16 KiB 页对齐。下一步进入 `v0.2.x`（触控手感与自动填满视窗、Unity/Tyrano 现代引擎出画、藏书阁与多启动项体验打磨），详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.0`（Phase 3 体验跃升与现代引擎兼容预览版 · 待真机覆盖升级验真；稳定真机验真基线：`v0.1.5`）**  
+> 本版围绕真实玩家体验完成全链路推进：55ms 真实按压驻留与 dp 级防抖的顺滑直触、活动小窗自动等比居中满屏（悬浮胶囊一键切「满屏 / 原窗」且保留可见弹窗不被裁切）、纯 JVM `.exe` PE 图标自动提取、同目录多启动项合并单张藏书卡与独立参数记忆、汉化启动程序自动 `ZH_CN` 防标题乱码、DXVK 双布局全套部署 + `dxgi`/`d3d11` 严格同源覆写、Chromium/Tyrano 软件合成安全启动与 24↔32 位 X11 互拷边界加固。服务端全量单元测试 **86/86 通过**、9 个 ARM64 `.so` 全部满足 16 KiB 页对齐与 `GNU_RELRO` 隔离，已通过独立只读复核闭环。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

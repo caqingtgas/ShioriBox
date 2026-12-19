@@ -283,10 +283,19 @@ public class WindowManager extends XResourceManager {
         else parent.sendEvent(Event.SUBSTRUCTURE_REDIRECT, new ConfigureRequest(parent, window, window.previousSibling(), x, y, width, height, borderWidth, stackMode, valueMask));
     }
 
-    public void reparentWindow(Window window, Window newParent) {
+    public void reparentWindow(Window window, Window parent) {
+        reparentWindow(window, parent, window.getX(), window.getY());
+    }
+
+    public void reparentWindow(Window window, Window parent, short x, short y) {
+        if (window == parent || window.isAncestorOf(parent)) return;
+
         Window oldParent = window.getParent();
         if (oldParent != null) oldParent.removeChild(window);
-        newParent.addChild(window);
+        parent.addChild(window);
+        window.setX(x);
+        window.setY(y);
+        if (window.attributes.isMapped()) triggerOnUpdateWindowGeometry(window, false);
     }
 
     public Window findPointWindow(short rootX, short rootY) {

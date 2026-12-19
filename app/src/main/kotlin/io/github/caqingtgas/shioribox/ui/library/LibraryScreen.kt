@@ -43,16 +43,16 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
+import io.github.caqingtgas.shioribox.data.GameWorkGroup
 
 @Composable
 fun LibraryScreen(
-    games: List<GameEntryEntity>,
-    selectedGameId: String?,
+    workGroups: List<GameWorkGroup>,
+    selectedGroupDirPath: String?,
     runtimeReady: Boolean,
     isExpandedWidth: Boolean,
-    onSelectGame: (GameEntryEntity) -> Unit,
+    onSelectGroup: (GameWorkGroup) -> Unit,
     onLaunchGame: (GameEntryEntity) -> Unit,
     onImportDirectory: () -> Unit,
     onGoToRuntime: () -> Unit,
@@ -73,9 +73,15 @@ fun LibraryScreen(
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
-                if (games.isNotEmpty()) {
+                if (workGroups.isNotEmpty()) {
+                    val totalVariants = workGroups.sumOf { it.variants.size }
+                    val subtitle = if (totalVariants > workGroups.size) {
+                        "已收录 ${workGroups.size} 部作品 · $totalVariants 个启动项"
+                    } else {
+                        "已收录 ${workGroups.size} 部作品"
+                    }
                     Text(
-                        text = "已收录 ${games.size} 部作品",
+                        text = subtitle,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -91,7 +97,7 @@ fun LibraryScreen(
             }
         }
 
-        // 未装底座时的轻提示条（真实有效状态，非假状态栏）
+        // 未装底座时的真实引导条
         if (!runtimeReady) {
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
@@ -122,23 +128,23 @@ fun LibraryScreen(
             }
         }
 
-        if (games.isEmpty()) {
+        if (workGroups.isEmpty()) {
             EmptyBookshelf(onImportDirectory = onImportDirectory, modifier = Modifier.weight(1f))
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = if (isExpandedWidth) 210.dp else 164.dp),
+                columns = GridCells.Adaptive(minSize = if (isExpandedWidth) 212.dp else 164.dp),
                 contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 modifier = Modifier.weight(1f),
             ) {
-                items(games, key = { it.id }) { game ->
-                    GameShelfCard(
-                        game = game,
-                        isSelected = game.id == selectedGameId,
-                        onSelect = { onSelectGame(game) },
+                items(workGroups, key = { it.gameDirPath }) { group ->
+                    WorkShelfCard(
+                        group = group,
+                        isSelected = group.gameDirPath == selectedGroupDirPath,
+                        onSelect = { onSelectGroup(group) },
                         onQuickLaunch = {
-                            if (runtimeReady) onLaunchGame(game) else onGoToRuntime()
+                            if (runtimeReady) onLaunchGame(group.activeEntry) else onGoToRuntime()
                         },
                     )
                 }
@@ -178,7 +184,7 @@ private fun EmptyBookshelf(
             }
             Text("书架还是空的", style = MaterialTheme.typography.titleLarge)
             Text(
-                text = "将本地 PC 视觉小说文件夹放入手机或平板存储，添加后自动识别引擎、字体区域与外挂补丁。",
+                text = "将本地 PC 视觉小说文件夹放入手机或平板存储，添加后自动识别引擎、字体区域、图标与外挂补丁。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -196,21 +202,23 @@ private fun EmptyBookshelf(
 }
 
 @Composable
-private fun GameShelfCard(
-    game: GameEntryEntity,
+private fun WorkShelfCard(
+    group: GameWorkGroup,
     isSelected: Boolean,
     onSelect: () -> Unit,
     onQuickLaunch: () -> Unit,
 ) {
-    val cover = rememberCoverBitmap(game.gameDirPath, game.coverRelativePath)
-    val enabledHookCount = remember(game.detectedHookDllsJson, game.disabledHookDllsJson) {
-        val disabled = game.parsedDisabledHookDlls()
-        game.parsedHookDlls().count { it.safeToAutoOverride && it.dllBaseName !in disabled }
+    val active = group.activeEntry
+    val artwork = rememberGameArtwork(
+        gameDirPath = group.gameDirPath,
+        coverRelativePath = group.coverRelativePath,
+        extractedIconPath = group.extractedIconPath,
+    )
+    val enabledHookCount = remember(active.detectedHookDllsJson, active.disabledHookDllsJson) {
+        val disabled = active.parsedDisabledHookDlls()
+        active.parsedHookDlls().count { it.safeToAutoOverride && it.dllBaseName !in disabled }
     }
-    val localeLabel = when (game.parsedLocale()) {
-        GameLocale.AUTO -> game.parsedRecommendedLocale().displayNameZh.substringBefore(" ")
-        else -> game.parsedLocale().displayNameZh.substringBefore(" ")
-    }
+    val localeLabel = active.effectiveLocale().displayNameZh.substringBefore(" ")
 
     OutlinedCard(
         onClick = onSelect,
@@ -234,30 +242,80 @@ private fun GameShelfCard(
                         Brush.linearGradient(
                             listOf(
                                 MaterialTheme.colorScheme.surfaceContainerHigh,
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+                                MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f),
                             ),
                         ),
                     ),
             ) {
-                if (cover != null) {
-                    Image(
-                        bitmap = cover,
-                        contentDescription = game.title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.matchParentSize(),
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier.matchParentSize(),
-                        contentAlignment = Alignment.Center,
+                when {
+                    artwork != null && !artwork.isIconBadge -> {
+                        Image(
+                            bitmap = artwork.bitmap,
+                            contentDescription = group.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.matchParentSize(),
+                        )
+                    }
+
+                    artwork != null && artwork.isIconBadge -> {
+                        Box(
+                            modifier = Modifier.matchParentSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                ),
+                                shadowElevation = 4.dp,
+                                modifier = Modifier.size(64.dp),
+                            ) {
+                                Image(
+                                    bitmap = artwork.bitmap,
+                                    contentDescription = group.title,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(8.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    else -> {
+                        Box(
+                            modifier = Modifier.matchParentSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = group.title.take(1),
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
+                            )
+                        }
+                    }
+                }
+
+                if (group.variants.size > 1) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp),
                     ) {
                         Text(
-                            text = game.title.take(1),
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                            text = "${group.variants.size} 个启动项",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
                 }
+
                 FilledTonalIconButton(
                     onClick = onQuickLaunch,
                     modifier = Modifier
@@ -278,7 +336,7 @@ private fun GameShelfCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = game.title,
+                    text = group.title,
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -287,11 +345,15 @@ private fun GameShelfCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    InfoBadge(game.engineDisplayName)
+                    InfoBadge(active.engineDisplayName)
                     InfoBadge(localeLabel)
                 }
                 val metaText = buildString {
-                    append(formatPlayTime(game.playTimeSeconds))
+                    if (group.variants.size > 1 && active.variantLabel.isNotBlank()) {
+                        append(active.variantLabel)
+                        append(" · ")
+                    }
+                    append(formatPlayTime(group.totalPlayTimeSeconds))
                     if (enabledHookCount > 0) append(" · 补丁 $enabledHookCount")
                 }
                 Text(

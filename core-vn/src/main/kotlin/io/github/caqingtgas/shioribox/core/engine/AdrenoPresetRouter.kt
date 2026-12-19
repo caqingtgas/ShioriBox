@@ -26,7 +26,13 @@ object AdrenoPresetRouter {
         }
     }
 
-    fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?): LaunchPreset {
+    @JvmOverloads
+    fun recommendPreset(
+        engine: EngineMatch,
+        pe: PeInspectionResult,
+        gpuRenderer: String?,
+        localeOverride: GameLocale? = null
+    ): LaunchPreset {
         val gpu = detectAdrenoGeneration(gpuRenderer)
         val modern64 = pe.architecture in setOf(PeArchitecture.X86_64, PeArchitecture.ARM64) &&
             engine.engineId in setOf("unity", "unreal")
@@ -48,7 +54,9 @@ object AdrenoPresetRouter {
             renderer = renderer,
             vulkanDriver = driver,
             translatorPreset = TranslatorPreset.COMPATIBILITY,
-            recommendedLocale = engine.suggestedLocale?.takeUnless { it == GameLocale.AUTO } ?: GameLocale.ZH_CN,
+            recommendedLocale = localeOverride?.takeUnless { it == GameLocale.AUTO }
+                ?: engine.suggestedLocale?.takeUnless { it == GameLocale.AUTO }
+                ?: GameLocale.ZH_CN,
             notesZh = buildList {
                 if (gpu == AdrenoGeneration.ADRENO_710_720_732) add("此型号默认使用设备原生 Vulkan 驱动。")
                 if (modern64 && gpu == AdrenoGeneration.OTHER_GPU) add("未识别到支持的 Adreno 型号，默认使用 WineD3D。")

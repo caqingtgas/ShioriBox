@@ -22,11 +22,13 @@ import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
 import io.github.caqingtgas.shioribox.core.doctor.CrashContext
 import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
+import io.github.caqingtgas.shioribox.core.engine.EngineFingerprinter
 import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
 import io.github.caqingtgas.shioribox.core.locale.FontConfigGenerator
 import io.github.caqingtgas.shioribox.core.locale.RegValueType
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
+import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
@@ -41,9 +43,29 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+private val DXVK_REQUIRED_DLLS = setOf("d3d11.dll", "dxgi.dll")
+
+internal data class DxvkStageSummary(
+    val stagedX64Dlls: Set<String> = emptySet(),
+    val stagedX32Dlls: Set<String> = emptySet(),
+) {
+    val commonStagedDlls: Set<String> get() = stagedX64Dlls intersect stagedX32Dlls
+    val asymmetricStagedDlls: Set<String> get() = (stagedX64Dlls + stagedX32Dlls) - commonStagedDlls
+
+    // Only activate DXVK if both Wine architectures have a matching d3d11/dxgi pair.
+    val hasCompleteDxgiPair: Boolean get() = commonStagedDlls.containsAll(DXVK_REQUIRED_DLLS)
+}
+
+internal data class RendererDllOverrides(
+    val wineDllOverrides: String,
+    val registryPatches: List<WineRegistryEntry>,
+)
 
 class ShioriLaunchOrchestrator(
     private val context: Context,
@@ -57,8 +79,124 @@ class ShioriLaunchOrchestrator(
         private val sessionStateLock = Object()
         private var sessionActive = false
         private val activeSessionHolder = AtomicReference<ActiveVnSession?>(null)
-        private val RENDERER_OVERRIDE_DLLS = listOf("ddraw.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
+        private val RENDERER_OVERRIDE_DLLS = listOf(
+            "ddraw.dll", "d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll",
+        )
+        private val DXVK_DLLS = RENDERER_OVERRIDE_DLLS.filterNot { it == "ddraw.dll" }
+        private const val DLL_OVERRIDE_SECTION = "Software\\Wine\\DllOverrides"
         private const val SESSION_ACQUIRE_TIMEOUT_MS = 4_000L
+        private const val SESSION_TAP_HOLD_MS = 50L
+        private val sessionTapExecutor = ScheduledThreadPoolExecutor(1) { work ->
+            Thread(work, "shioribox-input-release").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
+
+        /** Installs the ordinary files for each architecture; safe copy replaces prefix symlinks. */
+        internal fun stageDxvkFromDirectory(
+            baseDir: File,
+            prefixRoot: File,
+            syswow64Dir: File,
+            system32Dir: File,
+        ): DxvkStageSummary {
+            if (!Files.isDirectory(baseDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return DxvkStageSummary()
+            val dirsByName = baseDir.walkTopDown()
+                .onEnter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+                .filter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+                .groupBy { it.name.lowercase(Locale.ROOT) }
+
+            fun stage(primary: String, alternate: String, destination: File): Set<String> {
+                val layouts = (dirsByName[primary].orEmpty() + dirsByName[alternate].orEmpty()).map { dir ->
+                    dir.listFiles().orEmpty()
+                        .filter { Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+                        .associateBy { it.name.lowercase(Locale.ROOT) }
+                }
+                // If both layout names appear, don't combine DLLs across versions.
+                val files = layouts.firstOrNull { "d3d11.dll" in it && "dxgi.dll" in it }
+                    ?: layouts.firstOrNull { it.keys.any(DXVK_DLLS::contains) }
+                    ?: return emptySet()
+                return DXVK_DLLS.mapNotNullTo(linkedSetOf()) { name ->
+                    val source = files[name] ?: return@mapNotNullTo null
+                    ArchiveExtractor.safeCopyFileNoFollow(source, prefixRoot, File(destination, name))
+                    name
+                }
+            }
+
+            return DxvkStageSummary(
+                stagedX64Dlls = stage("x64", "system32", system32Dir),
+                stagedX32Dlls = stage("x32", "syswow64", syswow64Dir),
+            )
+        }
+
+        private fun normalizedDllBase(value: String): String =
+            value.trim().lowercase(Locale.ROOT).removePrefix("*").removeSuffix(".dll")
+
+        private fun isDxvk(renderer: RendererBackend): Boolean =
+            renderer == RendererBackend.DXVK_MODERN || renderer == RendererBackend.DXVK_SAREK
+
+        /** Generate registry and environment modes from one effective backend decision. */
+        internal fun buildRendererDllOverrides(
+            renderer: RendererBackend,
+            stagedDxvk: DxvkStageSummary,
+            candidates: List<HookDllCandidate>,
+            disabledHookDlls: Set<String>,
+            videoSafeMode: Boolean = false,
+        ): RendererDllOverrides {
+            val disabled = disabledHookDlls.mapTo(hashSetOf(), ::normalizedDllBase)
+            val common = stagedDxvk.commonStagedDlls.mapTo(hashSetOf(), ::normalizedDllBase)
+            val asymmetric = stagedDxvk.asymmetricStagedDlls.mapTo(hashSetOf(), ::normalizedDllBase)
+            val useDxvk = isDxvk(renderer)
+            val enabledHooks = candidates.asSequence().filter { it.safeToAutoOverride && !it.blockedAsCoreSystem }
+                .map { normalizedDllBase(it.dllBaseName) }
+                .filterNot(disabled::contains)
+                .toSet()
+            val modes = linkedMapOf<String, String>()
+            val patches = mutableListOf<WineRegistryEntry>()
+            for (dll in RENDERER_OVERRIDE_DLLS) {
+                val name = normalizedDllBase(dll)
+                val dxvkMode = when {
+                    !useDxvk || name in disabled -> null
+                    name in common -> "n"
+                    name in asymmetric -> "n,b"
+                    else -> null
+                }
+                val mode = dxvkMode ?: when {
+                    renderer == RendererBackend.CNC_DDRAW && name == "ddraw" -> "n,b"
+                    name in enabledHooks -> "n,b"
+                    else -> "b"
+                }
+                modes[name] = mode
+                val registryMode = when (mode) {
+                    "n" -> "native"
+                    "b" -> "builtin"
+                    else -> "n,b"
+                }
+                patches += WineRegistryEntry(DLL_OVERRIDE_SECTION, name, registryMode)
+                if (dxvkMode != null) {
+                    modes["*$name"] = dxvkMode
+                    patches += WineRegistryEntry(DLL_OVERRIDE_SECTION, "*$name", registryMode)
+                } else {
+                    patches += WineRegistryEntry(DLL_OVERRIDE_SECTION, "*$name", "", RegValueType.DELETE)
+                }
+            }
+            if (videoSafeMode) {
+                modes["winegstreamer"] = ""
+                modes["mfplat"] = ""
+            }
+            // Disable the game-local hook, not the builtin mode selected in its place.
+            val activeCandidates = candidates.filterNot { normalizedDllBase(it.dllBaseName) in disabled }
+            val overrides = HookDllScanner.buildWineDllOverrides(candidates = activeCandidates, extraOverrides = modes)
+            return RendererDllOverrides(overrides, patches)
+        }
+
+        internal fun chromiumSoftwareLaunchArgs(
+            request: VnLaunchRequest,
+            workingDir: File,
+        ): List<String> {
+            if (!request.chromiumSoftwareMode ||
+                !EngineFingerprinter.isChromiumBasedEngine(request.engineId, workingDir)
+            ) return emptyList()
+            // Legacy Chromium games in this Wine runtime cannot start Chromium's helper sandboxes.
+            return listOf("--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-gpu-sandbox")
+        }
 
         /**
          * Converts a canonical host file path into a Wine DOS path (`D:\...` when under Android
@@ -76,6 +214,27 @@ class ShioriLaunchOrchestrator(
             }
             val stripped = filePath.trimStart('/').replace('/', '\\')
             return "Z:\\$stripped"
+        }
+
+        internal fun prepareDxvkStateCachePath(imageFsRoot: File, extStorage: File?, logsDir: File): String? {
+            val cacheDir = File(imageFsRoot, "usr/var/cache/dxvk")
+            return runCatching {
+                ArchiveExtractor.createDirectoriesNoFollow(imageFsRoot, cacheDir)
+                check(Files.isWritable(cacheDir.toPath())) { "DXVK cache not writable: $cacheDir" }
+                toWindowsDosPath(cacheDir, extStorage)
+            }.onFailure {
+                LauncherLogger.info(logsDir, "Renderer", "Skipping DXVK_STATE_CACHE_PATH: " + it.message)
+            }.getOrNull()
+        }
+
+        internal fun findRegularFile(dir: File, exactName: String): File? {
+            if (!Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+            return dir.walkTopDown()
+                .onEnter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+                .firstOrNull {
+                    it.name.equals(exactName, ignoreCase = true) &&
+                        Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS)
+                }
         }
 
         private fun releaseSessionSlot() {
@@ -172,13 +331,12 @@ class ShioriLaunchOrchestrator(
         )
         val wrapperIcdFile = runtimeManager.writeDynamicVulkanWrapperIcd(imageFsRoot)
 
-        // 4. Patch user.reg & system.reg ONCE BEFORE launch:
+        // 4. Prepare registry patches; write once after resolving the renderer.
         //    - CJK Replacements + Codepages lock + SystemLink
         //    - Audio driver = alsa (matches our embedded ALSAServer)
         //    - Native Wine virtual desktop: write Desktop="Default" + Desktops\Default="<WxH>" when
         //      virtualDesktop=true, and cleanly DELETE both values when virtualDesktop=false (writing
         //      Desktop="" crashes wineserver with `get_desktop_window failed`).
-        val tReg = System.currentTimeMillis()
         val userReg = File(winePrefix, "user.reg")
         val systemReg = File(winePrefix, "system.reg")
         ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
@@ -198,16 +356,6 @@ class ShioriLaunchOrchestrator(
         val userRegPatches = CjkProfileGenerator.buildUserRegPatches(effectiveLocale) + listOf(
             WineRegistryEntry("Software\\Wine\\Drivers", "Audio", "alsa"),
         ) + desktopPatches
-        WineRegistryPatcher.patchFile(userReg, userRegPatches)
-        WineRegistryPatcher.patchFile(
-            systemReg,
-            CjkProfileGenerator.buildSystemRegPatches(effectiveLocale),
-        )
-        LauncherLogger.info(
-            logsDir,
-            "PrepareEnv",
-            "Patched user.reg+system.reg (${effectiveLocale.unixLocale}, vd=${request.virtualDesktop}:$safeResolution) in ${System.currentTimeMillis() - tReg}ms",
-        )
 
         // 5. Auto-fallback Vulkan driver & renderer if optional components aren't installed yet
         if (request.vulkanDriver == VulkanDriverMode.TURNIP) {
@@ -215,69 +363,69 @@ class ShioriLaunchOrchestrator(
             LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: TURNIP not wired yet, falling back to SYSTEM Adreno driver")
         }
 
-        // 6. Stage real renderer DLLs & compose WINEDLLOVERRIDES (graceful fallback to WINED3D when optional component absent)
-        val extraOverrides = linkedMapOf<String, String>()
+        // 6. Resolve/stage the renderer before writing the registry and environment overrides.
         var effectiveRenderer = request.renderer
+        var stagedDxvk = DxvkStageSummary()
+        var cncConfigStaged = false
+
+        fun fallbackToWineD3d(reason: String) {
+            effectiveRenderer = RendererBackend.WINED3D
+            fallbackNotes.add("Renderer ${request.renderer} -> WINED3D ($reason)")
+            LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: $reason, falling back to WINED3D")
+        }
+
         when (request.renderer) {
             RendererBackend.WINED3D -> Unit
-
             RendererBackend.CNC_DDRAW -> {
-                val ddrawSrc = findRegularFile(File(runtimeManager.getComponentsDir(), "cnc-ddraw"), "ddraw.dll")
-                if (ddrawSrc != null) {
+                val cncDir = File(runtimeManager.getComponentsDir(), "cnc-ddraw")
+                val ddrawSrc = findRegularFile(cncDir, "ddraw.dll")
+                if (ddrawSrc == null) {
+                    fallbackToWineD3d("cnc-ddraw not installed")
+                } else {
+                    runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
                     ArchiveExtractor.safeCopyFileNoFollow(ddrawSrc, prefixRoot, File(syswow64Dir, "ddraw.dll"))
-                    extraOverrides["ddraw"] = "n,b"
-                } else {
-                    effectiveRenderer = RendererBackend.WINED3D
-                    fallbackNotes.add("Renderer CNC_DDRAW -> WINED3D (cnc-ddraw not installed)")
-                    LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: cnc-ddraw not installed, falling back to WINED3D")
+                    findRegularFile(cncDir, "ddraw.ini")?.let { source ->
+                        ArchiveExtractor.safeCopyFileNoFollow(source, prefixRoot, File(syswow64Dir, "ddraw.ini"))
+                        cncConfigStaged = true
+                    }
                 }
             }
 
-            RendererBackend.DXVK_SAREK -> {
-                if (tryStageDxvkComponent("dxvk-1.11.1-sarek", prefixRoot, syswow64Dir, system32Dir)) {
-                    extraOverrides["d3d9"] = "n,b"
-                    extraOverrides["d3d10core"] = "n,b"
-                    extraOverrides["d3d11"] = "n,b"
-                    extraOverrides["dxgi"] = "n,b"
+            RendererBackend.DXVK_SAREK, RendererBackend.DXVK_MODERN -> {
+                val dxvkId = if (request.renderer == RendererBackend.DXVK_SAREK) "dxvk-1.11.1-sarek" else "dxvk-2.4.1"
+                val disabled = request.disabledHookDlls.mapTo(hashSetOf(), ::normalizedDllBase)
+                if ("d3d11" in disabled || "dxgi" in disabled) {
+                    fallbackToWineD3d("DXVK d3d11/dxgi pair disabled")
                 } else {
-                    effectiveRenderer = RendererBackend.WINED3D
-                    fallbackNotes.add("Renderer DXVK_SAREK -> WINED3D (dxvk-1.11.1-sarek not installed)")
-                    LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: dxvk-1.11.1-sarek not installed, falling back to WINED3D")
-                }
-            }
-
-            RendererBackend.DXVK_MODERN -> {
-                if (tryStageDxvkComponent("dxvk-2.4.1", prefixRoot, syswow64Dir, system32Dir)) {
-                    extraOverrides["d3d9"] = "n,b"
-                    extraOverrides["d3d10core"] = "n,b"
-                    extraOverrides["d3d11"] = "n,b"
-                    extraOverrides["dxgi"] = "n,b"
-                } else {
-                    effectiveRenderer = RendererBackend.WINED3D
-                    fallbackNotes.add("Renderer DXVK_MODERN -> WINED3D (dxvk-2.4.1 not installed)")
-                    LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: dxvk-2.4.1 not installed, falling back to WINED3D")
+                    // Files absent from this package must not leak from the previous renderer.
+                    runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
+                    stagedDxvk = tryStageDxvkComponent(dxvkId, prefixRoot, syswow64Dir, system32Dir)
+                    LauncherLogger.info(
+                        logsDir, "Renderer",
+                        "$dxvkId staged system32=${stagedDxvk.stagedX64Dlls} syswow64=${stagedDxvk.stagedX32Dlls}",
+                    )
+                    if (!stagedDxvk.hasCompleteDxgiPair) fallbackToWineD3d("$dxvkId lacks a complete d3d11/dxgi pair")
                 }
             }
         }
         if (effectiveRenderer == RendererBackend.WINED3D) {
             runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
-            extraOverrides["ddraw"] = "b"
-            extraOverrides["d3d9"] = "b"
-            extraOverrides["d3d10core"] = "b"
-            extraOverrides["d3d11"] = "b"
-            extraOverrides["dxgi"] = "b"
         }
-        if (request.videoSafeMode) {
-            // Non-destructive media backend bypass: disables winegstreamer/mfplat without altering game files
-            extraOverrides["winegstreamer"] = ""
-            extraOverrides["mfplat"] = ""
-        }
-        val dllOverrides = HookDllScanner.buildWineDllOverrides(
-            candidates = request.hookDllCandidates,
-            disabledBaseNames = request.disabledHookDlls,
-            extraOverrides = extraOverrides,
-        )
 
+        val rendererOverrides = buildRendererDllOverrides(
+            effectiveRenderer, stagedDxvk, request.hookDllCandidates,
+            request.disabledHookDlls, request.videoSafeMode,
+        )
+        val tReg = System.currentTimeMillis()
+        WineRegistryPatcher.patchFile(userReg, userRegPatches + rendererOverrides.registryPatches)
+        WineRegistryPatcher.patchFile(systemReg, CjkProfileGenerator.buildSystemRegPatches(effectiveLocale))
+        LauncherLogger.info(
+            logsDir, "PrepareEnv",
+            "Patched user.reg+system.reg (${effectiveLocale.unixLocale}, vd=${request.virtualDesktop}:$safeResolution, renderer=$effectiveRenderer) in ${System.currentTimeMillis() - tReg}ms",
+        )
+        val dllOverrides = rendererOverrides.wineDllOverrides
+
+        val extStorage = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
         val env = linkedMapOf<String, String>()
         env["HOME"] = prefixRoot.absolutePath
         env["USER"] = "xuser"
@@ -321,6 +469,22 @@ class ShioriLaunchOrchestrator(
         if (effectiveRenderer == RendererBackend.DXVK_SAREK) {
             env["WRAPPER_NO_PATCH_OPCONSTCOMP"] = "1"
         }
+        if (isDxvk(effectiveRenderer)) {
+            val localProxies = workingDir.listFiles().orEmpty().filter {
+                it.name.lowercase(Locale.ROOT) in DXVK_REQUIRED_DLLS && it.isFile
+            }.joinToString { it.name }
+            if (localProxies.isNotEmpty()) {
+                LauncherLogger.info(
+                    logsDir, "Renderer",
+                    "Game-local d3d11/dxgi DLLs ($localProxies) may take precedence over the staged d3d11/dxgi pair; files left unchanged",
+                )
+            }
+            prepareDxvkStateCachePath(imageFsRoot, extStorage, logsDir)?.let { env["DXVK_STATE_CACHE_PATH"] = it }
+            env["DXVK_LOG_LEVEL"] = if (request.verboseDiagnostics) "info" else "warn"
+        }
+        if (cncConfigStaged) {
+            env["CNC_DDRAW_CONFIG_FILE"] = "C:\\windows\\syswow64\\ddraw.ini"
+        }
 
         // TLS / Network / X11 / Media / Audio (aligned with Winlator-CMOD Bionic Proton 10.0-4)
         env["OPENSSL_CONF"] = File(imageFsRoot, "usr/etc/tls/openssl.cnf").absolutePath
@@ -349,7 +513,7 @@ class ShioriLaunchOrchestrator(
             // Balanced X-Ray diagnostics: keep all error channels + X11/WGL/D3D/Vulkan/loaddll/media/font
             // while omitting ultra-spammy `warn+module` (1000+ Unity AOT probes) and `BOX64_LOG=1` (40 lines/spawn)
             // that previously added several seconds of boot latency.
-            env["WINEDEBUG"] = "err+all,warn+x11drv,warn+wgl,warn+d3d,warn+vulkan,warn+loaddll,warn+dshow,warn+quartz,warn+font,fixme-all"
+            env["WINEDEBUG"] = "err+all,warn+x11drv,warn+wgl,warn+d3d,warn+vulkan,trace+loaddll,warn+dshow,warn+quartz,warn+font,fixme-all"
             val shortId = sessionId.take(8).replace(Regex("[^a-zA-Z0-9_-]"), "_")
             val wrapperLogFile = File(logsDir, "vulkan_wrapper_$shortId.log")
             env["WRAPPER_LOG_LEVEL"] = "info"
@@ -430,7 +594,6 @@ class ShioriLaunchOrchestrator(
         // Virtual desktop is driven via HKCU\Software\Wine\Explorer\Desktops so Wine spawns the
         // virtual desktop automatically while preserving the game's real exit code (never silently
         // failing inside `explorer.exe /desktop=... /storage/...` POSIX-path parsing!).
-        val extStorage = runCatching { Environment.getExternalStorageDirectory()?.canonicalFile }.getOrNull()
         val windowsExePath = toWindowsDosPath(exeCanon, extStorage)
         val cmd = mutableListOf<String>()
         if (!useArm64Ec) {
@@ -438,6 +601,12 @@ class ShioriLaunchOrchestrator(
         }
         cmd.add(wineBin.absolutePath)
         cmd.add(windowsExePath)
+        val chromiumFlags = chromiumSoftwareLaunchArgs(request, workingDir)
+        if (chromiumFlags.isNotEmpty()) {
+            cmd.addAll(chromiumFlags)
+            env["SHIORIBOX_CHROMIUM_SW"] = "1"
+            LauncherLogger.info(logsDir, "Renderer", "Enabled Chromium software compositor for ${request.gameTitle}")
+        }
 
         LauncherLogger.info(
             logsDir,
@@ -607,7 +776,7 @@ class ShioriLaunchOrchestrator(
             LauncherLogger.info(
                 logsDir,
                 "Launch",
-                "Started session ${sessionId.take(8)} (${request.gameTitle}) cmd=${plan.command.firstOrNull()} -> ${plan.command.lastOrNull()}",
+                "Started session ${sessionId.take(8)} (${request.gameTitle}) cmd=${plan.command.firstOrNull()} -> ${plan.command.lastOrNull { !it.startsWith("--") }}",
             )
         } catch (t: Throwable) {
             LauncherLogger.error(logsDir, "Launch", "startSession failed for ${request.gameTitle}: ${t.message}", t)
@@ -621,15 +790,24 @@ class ShioriLaunchOrchestrator(
         // Single atomic terminal state eliminates race between natural crash exit and late onDestroy() stopGracefully().
         val terminalReason = AtomicReference<String?>(null)
         val logSnippet = StringBuilder()
+        val mouseTap = SessionTap()
+        val keyTap = SessionTap()
 
         fun cleanupServicesOnce() {
             if (!stopped.compareAndSet(false, true)) return
+            runCatching { mouseTap.close() }
+            runCatching { keyTap.close() }
             rollbackAllResources()
         }
 
         val healthLine = "# Health: kernel32=${File(winePrefixDir, "drive_c/windows/system32/kernel32.dll").exists()} " +
             "wow64=${File(winePrefixDir, "drive_c/windows/system32/wow64.dll").exists()} " +
             "syswow64K32=${File(winePrefixDir, "drive_c/windows/syswow64/kernel32.dll").exists()} " +
+            "sys32Dxgi=${describeDll(File(winePrefixDir, "drive_c/windows/system32/dxgi.dll"))} " +
+            "sys32D3d11=${describeDll(File(winePrefixDir, "drive_c/windows/system32/d3d11.dll"))} " +
+            "sys32D3d9=${describeDll(File(winePrefixDir, "drive_c/windows/system32/d3d9.dll"))} " +
+            "syswowDxgi=${describeDll(File(winePrefixDir, "drive_c/windows/syswow64/dxgi.dll"))} " +
+            "syswowD3d11=${describeDll(File(winePrefixDir, "drive_c/windows/syswow64/d3d11.dll"))} " +
             "libGL=${File(imageFsRootFile, "usr/lib/libGL.so.1.5.0").isFile} " +
             "vkWrapper=${File(imageFsRootFile, "usr/lib/libvulkan_wrapper.so").isFile}"
 
@@ -763,16 +941,18 @@ class ShioriLaunchOrchestrator(
                 )
             }
         }, "shioribox-proc-${sessionId.take(6)}").apply { isDaemon = true }
-        monitorThread.start()
-
         val activeSession = object : ActiveVnSession {
             override val sessionId: String = sessionId
 
             override fun sendMouseClick(x: Int, y: Int, rightButton: Boolean) {
-                xServer.injectPointerMove(x, y)
                 val btn = if (rightButton) Pointer.Button.BUTTON_RIGHT else Pointer.Button.BUTTON_LEFT
-                xServer.injectPointerButtonPress(btn)
-                xServer.injectPointerButtonRelease(btn)
+                mouseTap.start(
+                    press = {
+                        xServer.injectPointerMove(x, y)
+                        xServer.injectPointerButtonPress(btn)
+                    },
+                    release = { xServer.injectPointerButtonRelease(btn) },
+                )
             }
 
             override fun sendMouseScroll(up: Boolean) {
@@ -793,12 +973,16 @@ class ShioriLaunchOrchestrator(
                     android.view.KeyEvent.KEYCODE_ESCAPE -> XKeycode.KEY_ESC
                     else -> XKeycode.KEY_SPACE
                 }
-                xServer.injectKeyPress(keycode)
-                xServer.injectKeyRelease(keycode)
+                keyTap.start(
+                    press = { xServer.injectKeyPress(keycode) },
+                    release = { xServer.injectKeyRelease(keycode) },
+                )
             }
 
             override fun stopGracefully(reason: String) {
                 terminalReason.compareAndSet(null, reason)
+                runCatching { mouseTap.close() }
+                runCatching { keyTap.close() }
                 LauncherLogger.info(logsDir, "Session", "stopGracefully session=$shortId reason=$reason")
                 XServerTelemetry.logForSession(shortId, "Session", "stopGracefully session=$shortId reason=$reason")
                 terminateProcessBounded(process, logsDir, "stopGracefully:$reason:$shortId")
@@ -806,6 +990,7 @@ class ShioriLaunchOrchestrator(
             }
         }
         activeSessionHolder.set(activeSession)
+        monitorThread.start()
         return activeSession
     }
 
@@ -947,48 +1132,44 @@ class ShioriLaunchOrchestrator(
         prefixRoot: File,
         syswow64Dir: File,
         system32Dir: File,
-    ): Boolean {
-        val baseDir = File(runtimeManager.getComponentsDir(), "dxvk/$dxvkId")
-        if (!baseDir.isDirectory) return false
-        val dllNames = listOf("d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
-        val x32Dir = baseDir.walkTopDown().firstOrNull { it.isDirectory && it.name.equals("x32", ignoreCase = true) }
-        val x64Dir = baseDir.walkTopDown().firstOrNull { it.isDirectory && it.name.equals("x64", ignoreCase = true) }
+    ): DxvkStageSummary = stageDxvkFromDirectory(
+        File(runtimeManager.getComponentsDir(), "dxvk/$dxvkId"), prefixRoot, syswow64Dir, system32Dir,
+    )
 
-        var stagedCount = 0
-        if (x32Dir != null) {
-            dllNames.forEach { name ->
-                val f = File(x32Dir, name)
-                if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                    ArchiveExtractor.safeCopyFileNoFollow(f, prefixRoot, File(syswow64Dir, name))
-                    stagedCount++
-                }
-            }
-        }
-        if (x64Dir != null) {
-            dllNames.forEach { name ->
-                val f = File(x64Dir, name)
-                if (Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                    ArchiveExtractor.safeCopyFileNoFollow(f, prefixRoot, File(system32Dir, name))
-                    stagedCount++
-                }
-            }
-        }
-        if (stagedCount == 0) {
-            dllNames.forEach { name ->
-                findRegularFile(baseDir, name)?.let { f ->
-                    ArchiveExtractor.safeCopyFileNoFollow(f, prefixRoot, File(syswow64Dir, name))
-                    stagedCount++
-                }
-            }
-        }
-        return stagedCount > 0
-    }
+    private fun describeDll(file: File): String =
+        "(exists=${file.exists()},size=${file.length()},symlink=${Files.isSymbolicLink(file.toPath())})"
 
-    private fun findRegularFile(dir: File, exactName: String): File? {
-        if (!dir.isDirectory) return null
-        return dir.walkTopDown().firstOrNull {
-            it.name.equals(exactName, ignoreCase = true) &&
-                Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS)
+    private class SessionTap {
+        private var heldRelease: Runnable? = null
+        private var future: ScheduledFuture<*>? = null
+        private var closed = false
+
+        @Synchronized
+        fun start(press: () -> Unit, release: () -> Unit) {
+            if (closed) return
+            releaseHeld()
+            press()
+            val callback = Runnable { release() }
+            heldRelease = callback
+            future = sessionTapExecutor.schedule({
+                synchronized(this) {
+                    if (heldRelease === callback) releaseHeld()
+                }
+            }, SESSION_TAP_HOLD_MS, TimeUnit.MILLISECONDS)
+        }
+
+        @Synchronized
+        fun close() {
+            closed = true
+            releaseHeld()
+        }
+
+        private fun releaseHeld() {
+            future?.cancel(false)
+            future = null
+            val release = heldRelease
+            heldRelease = null
+            release?.run()
         }
     }
 }

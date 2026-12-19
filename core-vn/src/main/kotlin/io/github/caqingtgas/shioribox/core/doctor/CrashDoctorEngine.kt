@@ -93,6 +93,27 @@ object CrashDoctorEngine {
                 if (useJp) "切换到日区" else "切换到简体中文",
                 if (useJp) RepairActionType.SWITCH_LOCALE_JP else RepairActionType.SWITCH_LOCALE_ZH_CN, line)
         }
+        if (context.exitCode != 0) {
+            fun markerLine(vararg markers: String): String? = logText.lineSequence().firstOrNull { line ->
+                markers.any { line.contains(it, ignoreCase = true) }
+            }
+            val dxgiMismatch = markerLine("Adapter is not a DXVK adapter")
+                ?: if (logText.contains("This is not the device we're looking for", ignoreCase = true)) {
+                    markerLine("dxgi_factory_CreateSwapChainForHwnd")
+                } else null
+            dxgiMismatch?.let { line ->
+                find("dxgi-dxvk-mismatch", DiagnosisSeverity.HIGH, "DXVK 与 Wine 图形组件不匹配",
+                    "游戏加载的 DXGI 与当前 DXVK 渲染设备不匹配，无法创建游戏画面。请切换到 WineD3D 后重试。",
+                    "切换到 WineD3D", RepairActionType.SWITCH_RENDERER_WINED3D, line)
+            }
+            val zinkLost = markerLine("ZINK: vkQueueSubmit failed", "zink_screen_check_last_finished")
+                ?: if (logText.contains("zink", ignoreCase = true)) markerLine("VK_ERROR_DEVICE_LOST") else null
+            zinkLost?.let { line ->
+                find("zink-device-lost", DiagnosisSeverity.HIGH, "Zink 图形驱动丢失 Vulkan 设备",
+                    "游戏运行时 Zink 无法继续向显卡提交画面。请导出诊断包，便于判断是否需要调整驱动或渲染设置。",
+                    "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+            }
+        }
         if (context.exitCode != 0) firstEvidence {
             graphics.containsMatchIn(it) && failure.containsMatchIn(it) && !isRecoverableWglFallback(it)
         }?.let { line ->

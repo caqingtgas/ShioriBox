@@ -1,17 +1,31 @@
 package io.github.caqingtgas.shioribox.runtime
 
 import com.winlator.cmod.core.XServerTelemetry
+import com.winlator.cmod.renderer.GLRenderer
 import com.winlator.cmod.renderer.Texture
 import com.winlator.cmod.xconnector.XOutputStream
+import com.winlator.cmod.xserver.Drawable
 import com.winlator.cmod.xserver.PixmapManager
+import com.winlator.cmod.xserver.Visual
 import com.winlator.cmod.xserver.Window
+import com.winlator.cmod.xserver.errors.BadMatch
 import com.winlator.cmod.xserver.events.ShmCompletion
 import com.winlator.cmod.xserver.extensions.MITSHMExtension
+import com.winlator.cmod.xserver.requests.DrawRequests
+import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
+import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
+import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
+import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
+import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
@@ -36,6 +50,7 @@ class RuntimeConfigTest {
         assertTrue(config.twoFingerVerticalScroll)
         assertTrue(config.longPressCtrlSkip)
         assertFalse(config.precisionTrackpadMode)
+        assertTrue(config.autoFitActiveWindow)
         assertEquals(450L, config.longPressThresholdMs)
     }
 
@@ -314,6 +329,54 @@ class RuntimeConfigTest {
     }
 
     @Test
+    fun dxvkCachePathIsCreatedAndExposedAsADosPath() {
+        val external = tempFolder.newFolder("external")
+        val imageFs = File(external, "imagefs").apply { mkdir() }
+        val logs = tempFolder.newFolder("logs")
+        val cacheDir = File(imageFs, "usr/var/cache/dxvk")
+        assertEquals("D:\\imagefs\\usr\\var\\cache\\dxvk",
+            ShioriLaunchOrchestrator.prepareDxvkStateCachePath(imageFs, external, logs))
+        assertTrue(cacheDir.isDirectory)
+        assertEquals("Z:" + cacheDir.absolutePath.replace('/', '\\'),
+            ShioriLaunchOrchestrator.prepareDxvkStateCachePath(imageFs, null, logs))
+    }
+
+    @Test
+    fun dxvkCacheRejectsSymlinksWithoutWritingOutsideTheImageFs() {
+        val imageFs = tempFolder.newFolder("imagefs")
+        val outside = tempFolder.newFolder("outside")
+        val logs = tempFolder.newFolder("logs")
+        val usr = File(imageFs, "usr").apply { mkdir() }
+        val varDir = File(usr, "var")
+        Files.createSymbolicLink(varDir.toPath(), outside.toPath())
+
+        assertNull(ShioriLaunchOrchestrator.prepareDxvkStateCachePath(imageFs, null, logs))
+        assertFalse(File(outside, "cache").exists())
+        Files.delete(varDir.toPath())
+
+        val parent = File(varDir, "cache").apply { mkdirs() }
+        val cacheDir = File(parent, "dxvk")
+        Files.createSymbolicLink(cacheDir.toPath(), outside.toPath())
+        assertNull(ShioriLaunchOrchestrator.prepareDxvkStateCachePath(imageFs, null, logs))
+        assertTrue(Files.isSymbolicLink(cacheDir.toPath()))
+        assertTrue("Skipping DXVK_STATE_CACHE_PATH" in File(logs, LauncherLogger.LOG_FILENAME).readText())
+    }
+
+    @Test
+    fun findRegularFileDoesNotTraverseDirectorySymlinks() {
+        val component = tempFolder.newFolder("component")
+        val outside = tempFolder.newFolder("outside")
+        val externalDll = File(outside, "ddraw.dll").apply { writeText("outside") }
+        Files.createSymbolicLink(File(component, "linked-directory").toPath(), outside.toPath())
+        Files.createSymbolicLink(File(component, "ddraw.dll").toPath(), externalDll.toPath())
+
+        assertNull(ShioriLaunchOrchestrator.findRegularFile(component, "ddraw.dll"))
+        val realDir = File(component, "real-directory").apply { mkdir() }
+        val localDll = File(realDir, "DDRAW.DLL").apply { writeText("local") }
+        assertEquals(localDll, ShioriLaunchOrchestrator.findRegularFile(component, "ddraw.dll"))
+    }
+
+    @Test
     fun launcherLoggerPersistsAndBoundsLogEntries() {
         val logsDir = tempFolder.newFolder("launcher_logs")
         LauncherLogger.info(logsDir, "Test", "prefix initialized")
@@ -416,4 +479,301 @@ class RuntimeConfigTest {
         assertEquals(0.toByte(), out.buffer.get()) // pixmapFormat
         repeat(15) { assertEquals(0.toByte(), out.buffer.get()) }
     }
+
+    @Test
+    fun activeViewportCentersLegacyGameAndMapsBothEdgesAndCenter() {
+        val region = GLRenderer.computeActiveRegion(
+            listOf(GLRenderer.WindowRect(4, 23, 640, 480, "KiriKiri")),
+            1280, 720, true,
+        )
+        assertRegion(region, listOf(4, 23, 640, 480), true)
+        val snap = GLRenderer.computeViewportSnapshot(2400, 1080, 1280, 720, region, false)
+        assertEquals(listOf(480, 0, 1440, 1080), listOf(snap.viewOffsetX, snap.viewOffsetY, snap.viewWidth, snap.viewHeight))
+        assertTrue(snap.autoFitActive)
+        assertArrayEquals(intArrayOf(324, 263), GLRenderer.mapViewPointToX(snap, 1200f, 540f))
+        assertArrayEquals(intArrayOf(4, 23), GLRenderer.mapViewPointToX(snap, 480f, 0f))
+        assertArrayEquals(intArrayOf(643, 23), GLRenderer.mapViewPointToX(snap, 1920f, 0f))
+        assertArrayEquals(intArrayOf(4, 502), GLRenderer.mapViewPointToX(snap, 480f, 1080f))
+        assertArrayEquals(intArrayOf(643, 502), GLRenderer.mapViewPointToX(snap, 1920f, 1080f))
+        assertNull(GLRenderer.mapViewPointToX(snap, 100f, 540f))
+        assertNull(GLRenderer.mapViewPointToX(snap, 1921f, 540f))
+
+        val full = GLRenderer.computeViewportSnapshot(2400, 1080, 1280, 720, region, true)
+        assertTrue(full.fullscreen)
+        assertEquals(listOf(0, 0, 2400, 1080), listOf(full.viewOffsetX, full.viewOffsetY, full.viewWidth, full.viewHeight))
+        assertArrayEquals(intArrayOf(324, 263), GLRenderer.mapViewPointToX(full, 1200f, 540f))
+    }
+
+    @Test
+    fun activeRegionIgnoresProbesAndDesktopAndClampsTheGameUnion() {
+        val game = GLRenderer.WindowRect(37, 21, 806, 625, "game.exe")
+        val windows = listOf(
+            GLRenderer.WindowRect(0, 0, 1280, 720, "EXPLORER.EXE"),
+            GLRenderer.WindowRect(0, 0, 1280, 720, "Wine Desktop"),
+            GLRenderer.WindowRect(1270, 710, 1, 1, "probe"),
+            GLRenderer.WindowRect(900, 700, 104, 1, null),
+            GLRenderer.WindowRect(1000, 690, 112, 27, "IME"),
+            game,
+        )
+        assertRegion(GLRenderer.computeActiveRegion(windows, 1280, 720, true), listOf(37, 21, 806, 625), true)
+        val clipped = GLRenderer.computeActiveRegion(
+            windows + GLRenderer.WindowRect(-80, 550, 320, 300, "dialog"), 1280, 720, true,
+        )
+        assertRegion(clipped, listOf(0, 21, 843, 699), true)
+    }
+
+    @Test
+    fun activeRegionIncludesVisibleModalButNotOffscreenWindowsOrTheWineProbe() {
+        val game = GLRenderer.WindowRect(20, 30, 640, 480, "game.exe")
+        val desktop = GLRenderer.WindowRect(0, 0, 1280, 720, "explorer.exe")
+        val extras = listOf(
+            desktop,
+            GLRenderer.WindowRect(1280, 0, 480, 300, "off right"),
+            GLRenderer.WindowRect(0, -300, 480, 300, "off top"),
+            GLRenderer.WindowRect(-480, 420, 480, 300, "off left"),
+            GLRenderer.WindowRect(700, 720, 480, 300, "off bottom"),
+            GLRenderer.WindowRect(900, 680, 104, 1, "probe"),
+        )
+        assertRegion(GLRenderer.computeActiveRegion(extras + game, 1280, 720, true), listOf(20, 30, 640, 480), true)
+        val popup = GLRenderer.WindowRect(680, 520, 116, 63, "settings")
+        assertRegion(GLRenderer.computeActiveRegion(extras + game + popup, 1280, 720, true), listOf(20, 30, 776, 553), true)
+        val clippedDesktop = GLRenderer.WindowRect(2, 3, 900, 680, "Wine Desktop")
+        val offscreenGame = GLRenderer.WindowRect(1280, 0, 480, 300, "game.exe")
+        assertRegion(
+            GLRenderer.computeActiveRegion(listOf(offscreenGame, clippedDesktop), 1280, 720, true),
+            listOf(2, 3, 900, 680), true,
+        )
+    }
+
+    @Test
+    fun activeRegionFallsBackForDisabledFitAndUnusableWindows() {
+        val game = GLRenderer.WindowRect(4, 23, 640, 480, "game.exe")
+        val onlyProbes = listOf(
+            GLRenderer.WindowRect(0, 0, 1, 1, null),
+            GLRenderer.WindowRect(0, 0, 104, 1, null),
+            GLRenderer.WindowRect(0, 0, 112, 27, null),
+        )
+        val offscreen = GLRenderer.WindowRect(1270, 700, 640, 480, "game.exe")
+        val full = listOf(0, 0, 1280, 720)
+        assertRegion(GLRenderer.computeActiveRegion(listOf(game), 1280, 720, false), full, false)
+        assertRegion(GLRenderer.computeActiveRegion(emptyList(), 1280, 720, true), full, false)
+        assertRegion(GLRenderer.computeActiveRegion(onlyProbes, 1280, 720, true), full, false)
+        assertRegion(GLRenderer.computeActiveRegion(listOf(offscreen), 1280, 720, true), full, false)
+        assertRegion(GLRenderer.computeActiveRegion(listOf(game), 0, 720, true), listOf(0, 0, 0, 720), false)
+    }
+
+    @Test
+    fun stagesAllDxvkDllsFromX64AndX32() {
+        assertStagesDxvkLayout("X64", "x32")
+    }
+
+    @Test
+    fun stagesAllDxvkDllsFromSystem32AndSyswow64() {
+        assertStagesDxvkLayout("system32", "SysWoW64")
+    }
+
+    @Test
+    fun dxvkStageSummaryDoesNotAcceptMissingDxgiInOneArchitecture() {
+        val packageDir = tempFolder.newFolder("dxvk-incomplete")
+        File(packageDir, "x64").apply { mkdirs() }.let { dir ->
+            File(dir, "d3d11.dll").writeText("64-bit d3d11")
+            File(dir, "dxgi.dll").writeText("64-bit dxgi")
+        }
+        File(packageDir, "x32").apply { mkdirs() }.let { dir ->
+            File(dir, "d3d11.dll").writeText("32-bit d3d11")
+        }
+        val prefix = tempFolder.newFolder("prefix")
+        val staged = ShioriLaunchOrchestrator.stageDxvkFromDirectory(
+            packageDir, prefix, File(prefix, ".wine/drive_c/windows/syswow64"), File(prefix, ".wine/drive_c/windows/system32"),
+        )
+        assertEquals(setOf("d3d11.dll", "dxgi.dll"), staged.stagedX64Dlls)
+        assertEquals(setOf("d3d11.dll"), staged.stagedX32Dlls)
+        assertFalse(staged.hasCompleteDxgiPair)
+    }
+
+    @Test
+    fun rendererOverridesSynchronizeStrictDxvkAndWineD3dResetWhileKeepingAHook() {
+        val userReg = File(tempFolder.newFolder("prefix"), "user.reg")
+        val hookDir = tempFolder.newFolder("game")
+        File(hookDir, "d3d9.dll").writeText("local hook")
+        val hooks = listOf(HookDllCandidate("d3d9.dll", "d3d9", true, reasonZh = "proxy"))
+        val managed = dxvkDlls.map { it.removeSuffix(".dll") }.toSet()
+        for (backend in listOf(RendererBackend.DXVK_MODERN, RendererBackend.DXVK_SAREK)) {
+            val dxvk = ShioriLaunchOrchestrator.buildRendererDllOverrides(backend, DxvkStageSummary(dxvkDlls, dxvkDlls), hooks, setOf("D3D8.DLL"))
+            WineRegistryPatcher.patchFile(userReg, dxvk.registryPatches)
+            val nativeReg = userReg.readText()
+            val nativeEnv = parseDllOverrides(dxvk.wineDllOverrides)
+            assertTrue("[Software\\\\Wine\\\\DllOverrides]" in nativeReg)
+            for (name in managed - "d3d8") {
+                assertEquals("n", nativeEnv[name])
+                assertEquals("n", nativeEnv["*$name"])
+                assertTrue("\"$name\"=\"native\"" in nativeReg)
+                assertTrue("\"*$name\"=\"native\"" in nativeReg)
+            }
+            assertEquals("b", nativeEnv["d3d8"])
+            assertFalse("*d3d8" in nativeEnv)
+            assertTrue("\"d3d8\"=\"builtin\"" in nativeReg)
+        }
+
+        val wine = ShioriLaunchOrchestrator.buildRendererDllOverrides(RendererBackend.WINED3D, DxvkStageSummary(), hooks, emptySet())
+        WineRegistryPatcher.patchFile(userReg, wine.registryPatches)
+        val resetReg = userReg.readText()
+        val resetEnv = parseDllOverrides(wine.wineDllOverrides)
+        for (name in managed + "ddraw") {
+            val expected = if (name == "d3d9") "n,b" else "b"
+            val value = if (name == "d3d9") "n,b" else "builtin"
+            assertEquals(expected, resetEnv[name])
+            assertTrue("\"$name\"=\"$value\"" in resetReg)
+            assertFalse("*$name" in resetEnv)
+            assertFalse("\"*$name\"=" in resetReg)
+        }
+        assertEquals("local hook", File(hookDir, "d3d9.dll").readText())
+    }
+
+    @Test
+    fun asymmetricDxvkDllsKeepBuiltinFallbackInBothOverrideChannels() {
+        val requiredPair = setOf("d3d11.dll", "dxgi.dll")
+        val staged = DxvkStageSummary(requiredPair + "d3d9.dll", requiredPair + "d3d10core.dll")
+        assertEquals(requiredPair, staged.commonStagedDlls)
+        assertEquals(setOf("d3d9.dll", "d3d10core.dll"), staged.asymmetricStagedDlls)
+        assertTrue(staged.hasCompleteDxgiPair)
+
+        val overrides = ShioriLaunchOrchestrator.buildRendererDllOverrides(
+            RendererBackend.DXVK_MODERN, staged, emptyList(), emptySet(),
+        )
+        val env = parseDllOverrides(overrides.wineDllOverrides)
+        val userReg = File(tempFolder.newFolder("prefix"), "user.reg")
+        WineRegistryPatcher.patchFile(userReg, overrides.registryPatches)
+        val registry = userReg.readText()
+        for (name in listOf("d3d11", "*d3d11", "dxgi", "*dxgi")) {
+            assertEquals("n", env[name])
+            assertTrue("\"$name\"=\"native\"" in registry)
+        }
+        for (name in listOf("d3d9", "*d3d9", "d3d10core", "*d3d10core")) {
+            assertEquals("n,b", env[name])
+            assertTrue("\"$name\"=\"n,b\"" in registry)
+        }
+        assertEquals("b", env["d3d8"])
+    }
+
+    @Test
+    fun cncDdrawUsesNativeThenBuiltinAndClearsOldDxvkOverrides() {
+        val userReg = File(tempFolder.newFolder("prefix"), "user.reg")
+        val dxvk = ShioriLaunchOrchestrator.buildRendererDllOverrides(RendererBackend.DXVK_MODERN, DxvkStageSummary(dxvkDlls, dxvkDlls), emptyList(), emptySet())
+        WineRegistryPatcher.patchFile(userReg, dxvk.registryPatches)
+        val cnc = ShioriLaunchOrchestrator.buildRendererDllOverrides(RendererBackend.CNC_DDRAW, DxvkStageSummary(), emptyList(), emptySet())
+        WineRegistryPatcher.patchFile(userReg, cnc.registryPatches)
+        val env = parseDllOverrides(cnc.wineDllOverrides)
+        assertEquals("n,b", env["ddraw"])
+        assertEquals("b", env["dxgi"])
+        assertEquals("b", env["d3d11"])
+        assertFalse("*dxgi" in env)
+        val registry = userReg.readText()
+        assertTrue("\"ddraw\"=\"n,b\"" in registry)
+        assertTrue("\"dxgi\"=\"builtin\"" in registry)
+        assertFalse("\"*dxgi\"=" in registry)
+    }
+
+    @Test
+    fun chromiumSoftwareArgumentsUseTheActualWorkingDirectoryRegardlessOfRenderer() {
+        val dir = tempFolder.newFolder("win32")
+        val bin = File(dir, "bin").apply { mkdir() }
+        val other = File(dir, "classic").apply { mkdir() }
+        val request = VnLaunchRequest(
+            gameId = "demo", gameTitle = "Demo", gameDir = dir, executableFile = File(bin, "game.exe"),
+            locale = GameLocale.JA_JP, wineRuntime = WineRuntimeMode.WOW64_BOX64, renderer = RendererBackend.DXVK_MODERN,
+            vulkanDriver = VulkanDriverMode.SYSTEM, translatorPreset = TranslatorPreset.COMPATIBILITY,
+            hookDllCandidates = emptyList(), disabledHookDlls = emptySet(), videoSafeMode = false,
+        )
+        val expected = listOf("--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-gpu-sandbox")
+        fun args(r: VnLaunchRequest) =
+            ShioriLaunchOrchestrator.chromiumSoftwareLaunchArgs(r, r.executableFile.parentFile!!)
+
+        assertTrue(request.chromiumSoftwareMode)
+        assertTrue(args(request).isEmpty())
+        assertEquals(expected, args(request.copy(engineId = "tyrano")))
+        assertTrue(args(request.copy(engineId = "tyrano", chromiumSoftwareMode = false)).isEmpty())
+
+        File(bin, "chrome_elf.dll").writeText("runtime marker")
+        assertEquals(expected, args(request))
+        val fromRoot = request.copy(executableFile = File(dir, "game.exe"), renderer = RendererBackend.WINED3D)
+        assertTrue(args(fromRoot).isEmpty())
+        File(dir, "resources").mkdir()
+        File(dir, "resources/app.asar").writeText("Electron marker")
+        assertEquals(expected, args(fromRoot))
+        assertTrue(args(request.copy(executableFile = File(other, "game.exe"))).isEmpty())
+    }
+
+    @Test
+    fun copyAreaClippingKeepsSourceAndDestinationAligned() {
+        assertArrayEquals(intArrayOf(0, 6, 8, 0, 7, 6),
+            Drawable.clipCopyArea(-3, 4, 5, -2, 10, 8, 40, 40, 40, 40))
+        assertArrayEquals(intArrayOf(0, 3, 3, 0, 6, 5),
+            Drawable.clipCopyArea(-4, -2, -1, -5, 10, 10, 20, 20, 20, 20))
+        assertArrayEquals(intArrayOf(7, 3, 2, 8, 3, 3),
+            Drawable.clipCopyArea(7, 3, 2, 8, 10, 10, 10, 20, 20, 11))
+        assertNull(Drawable.clipCopyArea(-5, 0, 0, 0, 4, 4, 10, 10, 10, 10))
+        assertNull(Drawable.clipCopyArea(0, 0, 0, 10, 4, 4, 10, 10, 10, 10))
+        assertNull(Drawable.clipCopyArea(Int.MIN_VALUE, 0, 0, 0, Int.MAX_VALUE, 4, 10, 10, 10, 10))
+    }
+
+    @Test
+    fun copyAreaValidatesTwentyFourAndThirtyTwoBitVisualsBothWays() {
+        fun visual(depth: Int) = Visual(depth, true, depth, 8, 0xff0000, 0xff00, 0xff)
+        val rgb = visual(24)
+        val argb = visual(32)
+        DrawRequests.validateCopyAreaDepths(argb, rgb)
+        DrawRequests.validateCopyAreaDepths(rgb, argb)
+        DrawRequests.validateCopyAreaDepths(argb, argb)
+        DrawRequests.validateCopyAreaDepths(null, rgb)
+        DrawRequests.validateCopyAreaDepths(argb, null)
+        try {
+            DrawRequests.validateCopyAreaDepths(visual(8), rgb)
+            fail("An unrelated depth mismatch must still raise BadMatch")
+        } catch (_: BadMatch) {
+            // The same gate is called by CopyArea before entering Android's native pixel copy.
+        }
+    }
+
+    private fun assertRegion(region: GLRenderer.ActiveRegion, rect: List<Int>, fitted: Boolean) {
+        assertEquals(rect, listOf(region.x, region.y, region.width, region.height))
+        assertEquals(fitted, region.fitted)
+    }
+
+    private val dxvkDlls = setOf("d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll")
+
+    private fun assertStagesDxvkLayout(x64Name: String, x32Name: String) {
+        val component = tempFolder.newFolder("component")
+        val x64 = File(component, "release/$x64Name").apply { mkdirs() }
+        val x32 = File(component, "release/$x32Name").apply { mkdirs() }
+        val prefix = tempFolder.newFolder("prefix")
+        val sys32 = File(prefix, ".wine/drive_c/windows/system32").apply { mkdirs() }
+        val syswow = File(prefix, ".wine/drive_c/windows/syswow64").apply { mkdirs() }
+        val builtin = File(tempFolder.root, "builtin.dll").apply { writeText("original builtin") }
+        for (dll in dxvkDlls) {
+            File(x64, dll).writeText("x64:$dll")
+            File(x32, if (dll == "dxgi.dll") "DXGI.DLL" else dll).writeText("x32:$dll")
+            Files.createSymbolicLink(File(sys32, dll).toPath(), builtin.toPath())
+            val dangling = File(tempFolder.root, "missing.dll")
+            Files.createSymbolicLink(File(syswow, dll).toPath(), dangling.toPath())
+        }
+
+        val staged = ShioriLaunchOrchestrator.stageDxvkFromDirectory(component, prefix, syswow, sys32)
+        assertEquals(dxvkDlls, staged.stagedX64Dlls)
+        assertEquals(dxvkDlls, staged.stagedX32Dlls)
+        assertTrue(staged.hasCompleteDxgiPair)
+        for (dll in dxvkDlls) {
+            val dest64 = File(sys32, dll)
+            val dest32 = File(syswow, dll)
+            assertFalse(Files.isSymbolicLink(dest64.toPath()))
+            assertFalse(Files.isSymbolicLink(dest32.toPath()))
+            assertEquals("x64:$dll", dest64.readText())
+            assertEquals("x32:$dll", dest32.readText())
+        }
+        assertEquals("original builtin", builtin.readText())
+    }
+
+    private fun parseDllOverrides(raw: String): Map<String, String> =
+        raw.split(';').filter { it.isNotBlank() }.associate { it.substringBefore('=') to it.substringAfter('=') }
+
 }

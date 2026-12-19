@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -30,6 +31,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.core.saves.SaveRootType
 import io.github.caqingtgas.shioribox.ui.SaveDialogState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private fun saveRootLabel(type: SaveRootType): String = when (type) {
     SaveRootType.GAME_DIR -> "游戏目录内"
@@ -45,6 +49,12 @@ private fun formatBytes(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
+private fun formatModifiedTime(epochMs: Long): String {
+    if (epochMs <= 0L) return "时间未知"
+    val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    return fmt.format(Date(epochMs))
+}
+
 @Composable
 fun SaveManagerDialog(
     state: SaveDialogState,
@@ -52,6 +62,10 @@ fun SaveManagerDialog(
     onExport: () -> Unit,
     onImportPick: () -> Unit,
 ) {
+    val totalFiles = state.locations.sumOf { it.fileCount }
+    val totalBytes = state.locations.sumOf { it.totalBytes }
+    val latestModified = state.locations.maxOfOrNull { it.lastModifiedMs } ?: 0L
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("跨设备存档管家 · ${state.game.title}") },
@@ -61,7 +75,7 @@ fun SaveManagerDialog(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    text = "打包为标准 .vnsave.zip 即可在手机与安卓平板间无缝同步；导入前会自动备份当前设备进度。",
+                    text = "打包为标准 .vnsave.zip 即可在手机与安卓平板间无缝同步进度；同目录原版与汉化版共享此作品存档视图。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -92,6 +106,18 @@ fun SaveManagerDialog(
                         )
                     }
                 } else {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "已定位 ${state.locations.size} 处存档 · 共 $totalFiles 个文件 · ${formatBytes(totalBytes)} · 最近更新 ${formatModifiedTime(latestModified)}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier
@@ -113,13 +139,37 @@ fun SaveManagerDialog(
                                         style = MaterialTheme.typography.labelLarge,
                                     )
                                     Text(
-                                        text = "${loc.fileCount} 个文件 · ${formatBytes(loc.totalBytes)}",
+                                        text = "${loc.fileCount} 个文件 · ${formatBytes(loc.totalBytes)} · 更新于 ${formatModifiedTime(loc.lastModifiedMs)}",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
                             }
                         }
+                    }
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "导入新存档包前，系统会自动备份本次将被覆盖的既有存档文件至回滚区，并校验 SHA-256 与路径安全。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
 

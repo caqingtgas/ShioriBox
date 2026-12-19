@@ -93,44 +93,54 @@ Java_com_winlator_cmod_xserver_Drawable_drawBitmap(JNIEnv *env, jclass obj,
     }
 }
 
+static bool copyRegionFits(jshort x, jshort y, jshort width, jshort height, jshort stride,
+                           jlong length) {
+    if (width <= 0 || height <= 0 || stride <= 0 || x < 0 || y < 0 ||
+        (jlong)x + width > stride) {
+        return false;
+    }
+
+    // Both strides are positive, so the last row's end bounds every pixel in this region.
+    jlong lastRow = (jlong)y + height - 1;
+    return (lastRow * stride + x + width) * 4LL <= length;
+}
+
 JNIEXPORT void JNICALL
 Java_com_winlator_cmod_xserver_Drawable_copyArea(JNIEnv *env, jclass obj, jshort srcX,
                                             jshort srcY, jshort dstX, jshort dstY,
                                             jshort width, jshort height, jshort srcStride,
                                             jshort dstStride, jobject srcData,
                                             jobject dstData) {
+    if (!srcData || !dstData) return;
+
+    jlong srcLength = (*env)->GetDirectBufferCapacity(env, srcData);
+    jlong dstLength = (*env)->GetDirectBufferCapacity(env, dstData);
+    if (!copyRegionFits(srcX, srcY, width, height, srcStride, srcLength) ||
+        !copyRegionFits(dstX, dstY, width, height, dstStride, dstLength)) {
+        return;
+    }
+
     uint8_t *srcDataAddr = (*env)->GetDirectBufferAddress(env, srcData);
     uint8_t *dstDataAddr = (*env)->GetDirectBufferAddress(env, dstData);
-
     if (!srcDataAddr || !dstDataAddr) {
         printf("Error: NULL buffer address in copyArea\n");
         return;
     }
 
-    if (width <= 0 || height <= 0 || srcStride <= 0 || dstStride <= 0 ||
-        srcX < 0 || srcY < 0 || dstX < 0 || dstY < 0) {
+    size_t rowBytes = (size_t)width * 4;
+    if (srcStride == width && dstStride == width) {
+        jlong srcOffset = (jlong)srcY * srcStride * 4LL;
+        jlong dstOffset = (jlong)dstY * dstStride * 4LL;
+        memmove(dstDataAddr + dstOffset, srcDataAddr + srcOffset, rowBytes * height);
         return;
     }
 
-    jlong srcLength = (*env)->GetDirectBufferCapacity(env, srcData);
-    jlong dstLength = (*env)->GetDirectBufferCapacity(env, dstData);
-    jlong frameBytes = (jlong)width * (jlong)height * 4LL;
-
-    if (srcX == 0 && srcY == 0 && dstX == 0 && dstY == 0 &&
-        srcStride == width && dstStride == width &&
-        srcLength == dstLength && frameBytes == dstLength) {
-        memcpy(dstDataAddr, srcDataAddr, (size_t)dstLength);
-    } else {
-        jlong copyAmount = (jlong)width * 4LL;
-        for (int16_t y = 0; y < height; y++) {
-            jlong srcOffset = ((jlong)srcX + (jlong)(y + srcY) * (jlong)srcStride) * 4LL;
-            jlong dstOffset = ((jlong)dstX + (jlong)(y + dstY) * (jlong)dstStride) * 4LL;
-            if (srcOffset < 0 || dstOffset < 0 ||
-                srcOffset + copyAmount > srcLength || dstOffset + copyAmount > dstLength) {
-                break;
-            }
-            memcpy(dstDataAddr + dstOffset, srcDataAddr + srcOffset, (size_t)copyAmount);
-        }
+    bool bottomUp = srcDataAddr == dstDataAddr && srcStride == dstStride && dstY > srcY;
+    for (int row = 0; row < height; row++) {
+        int y = bottomUp ? height - 1 - row : row;
+        jlong srcOffset = ((jlong)srcX + ((jlong)srcY + y) * srcStride) * 4LL;
+        jlong dstOffset = ((jlong)dstX + ((jlong)dstY + y) * dstStride) * 4LL;
+        memmove(dstDataAddr + dstOffset, srcDataAddr + srcOffset, rowBytes);
     }
 }
 
@@ -139,19 +149,27 @@ Java_com_winlator_cmod_xserver_Drawable_copyAreaOp(JNIEnv *env, jclass obj, jsho
                                               jshort srcY, jshort dstX, jshort dstY,
                                               jshort width, jshort height, jshort srcStride,
                                               jshort dstStride, jobject srcData,
-                                              jobject dstData, int gcFunction) {
+                                              jobject dstData, jint gcFunction) {
+    if (!srcData || !dstData) return;
+
+    jlong srcLength = (*env)->GetDirectBufferCapacity(env, srcData);
+    jlong dstLength = (*env)->GetDirectBufferCapacity(env, dstData);
+    if (!copyRegionFits(srcX, srcY, width, height, srcStride, srcLength) ||
+        !copyRegionFits(dstX, dstY, width, height, dstStride, dstLength)) {
+        return;
+    }
+
     uint8_t *srcDataAddr = (*env)->GetDirectBufferAddress(env, srcData);
     uint8_t *dstDataAddr = (*env)->GetDirectBufferAddress(env, dstData);
-
     if (!srcDataAddr || !dstDataAddr) {
         printf("Error: NULL buffer address in copyAreaOp\n");
         return;
     }
 
-    for (int16_t y = 0; y < height; y++) {
-        for (int16_t x = 0; x < width; x++) {
-            int i = (x + srcX + (y + srcY) * srcStride) * 4;
-            int j = (x + dstX + (y + dstY) * dstStride) * 4;
+    for (int y = 0; y < height; y++) {
+        jlong i = ((jlong)srcX + ((jlong)srcY + y) * srcStride) * 4LL;
+        jlong j = ((jlong)dstX + ((jlong)dstY + y) * dstStride) * 4LL;
+        for (int x = 0; x < width; x++, i += 4, j += 4) {
             int srcColor = (srcDataAddr[i] << 16) | (srcDataAddr[i+1] << 8) | srcDataAddr[i+2];
             int dstColor = (dstDataAddr[j] << 16) | (dstDataAddr[j+1] << 8) | dstDataAddr[j+2];
 

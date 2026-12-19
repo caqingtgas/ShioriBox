@@ -49,6 +49,8 @@ data class VnLaunchRequest(
     val resolution: String = "1280x720",
     val virtualDesktop: Boolean = false,
     val verboseDiagnostics: Boolean = true,
+    val engineId: String = "",
+    val chromiumSoftwareMode: Boolean = true,
 )
 
 data class PreparedLaunchPlan(
@@ -76,6 +78,7 @@ data class TouchGestureConfig(
     val longPressCtrlSkip: Boolean = true,
     val longPressThresholdMs: Long = 450L,
     val precisionTrackpadMode: Boolean = false,
+    val autoFitActiveWindow: Boolean = true,
 )
 
 interface VnDisplaySurfaceHost {

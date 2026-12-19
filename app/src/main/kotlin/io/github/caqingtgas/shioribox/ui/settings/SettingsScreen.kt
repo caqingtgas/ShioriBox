@@ -108,7 +108,13 @@ fun SettingsScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("视觉小说触控手势", style = MaterialTheme.typography.titleMedium)
+                    Text("视觉小说触控与画面", style = MaterialTheme.typography.titleMedium)
+                    SettingSwitchRow(
+                        title = "新游戏默认小窗自动等比满屏",
+                        subtitle = "按原始宽高比居中放大 640×480 等经典老游戏小窗，不拉伸变形，可在游玩悬浮胶囊随时切换原窗",
+                        checked = g.autoFitActiveWindow,
+                        onCheckedChange = { onGestureConfigChange(g.copy(autoFitActiveWindow = it)) },
+                    )
                     SettingSwitchRow(
                         title = "直接触控（指哪点哪）",
                         subtitle = "单指点击画面内位置即触发左键推进（黑边区域自动忽略），平板外接键鼠与触控笔同步原生可用",

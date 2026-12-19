@@ -1,7 +1,9 @@
 package io.github.caqingtgas.shioribox.core.engine
 
 import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
+import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
 import io.github.caqingtgas.shioribox.core.model.GameInspectionReport
+import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.pe.PeInspector
 import java.io.File
 import java.nio.file.Files
@@ -33,12 +35,38 @@ object GameDirectoryScanner {
                 .thenBy { it.relativeTo(gameDir).invariantSeparatorsPath })
     }
 
+    fun discoverPrimaryExecutables(gameDir: File): List<File> {
+        val all = discoverExecutables(gameDir)
+        val gameName = gameDir.name.key()
+        return all.filter { scoreExecutable(it, gameDir, gameName) >= 0 }.ifEmpty { all }
+    }
+
+    fun classifyExecutableLabel(executableFile: File, gameDir: File): String {
+        val exe = resolveExecutable(gameDir, executableFile)
+        when (CjkLocaleDetector.detectFromExecutableName(exe.name)) {
+            GameLocale.ZH_CN -> return "汉化版"
+            GameLocale.ZH_TW -> return "繁中版"
+            GameLocale.JA_JP -> return "日文版"
+            GameLocale.EN_US -> return "英文版"
+            else -> Unit
+        }
+        if (isFile(exe) && PeInspector.isEnigmaVirtualBox(exe)) return "封包版"
+        val primary = discoverPrimaryExecutables(gameDir)
+        val top = primary.firstOrNull() ?: return "备用启动"
+        if (top.absoluteFile.toPath().normalize() != exe.absoluteFile.toPath().normalize()) return "备用启动"
+        val hasChineseSibling = primary.drop(1).any {
+            it.parentFile == top.parentFile &&
+                CjkLocaleDetector.detectFromExecutableName(it.name) in setOf(GameLocale.ZH_CN, GameLocale.ZH_TW)
+        }
+        return if (hasChineseSibling) "原版" else "主程序"
+    }
+
     fun inspectGame(gameDir: File, executableFile: File, gpuRenderer: String? = null): GameInspectionReport {
-        val actualExe = if (!executableFile.isAbsolute && executableFile.parent == null) File(gameDir, executableFile.path) else executableFile
         val game = gameDir.canonicalFile
-        val exe = actualExe.canonicalFile
+        val exe = resolveExecutable(gameDir, executableFile).canonicalFile
         require(exe.toPath() != game.toPath() && exe.toPath().startsWith(game.toPath())) { "executable must be inside the game directory" }
         val pe = PeInspector.inspect(exe)
+        val exeLocaleHint = CjkLocaleDetector.detectFromExecutableName(exe.name)
         val exeDir = exe.parentFile
         val rootEngine = EngineFingerprinter.identify(game, pe)
         val engine = if (exeDir != game) {
@@ -51,13 +79,16 @@ object GameDirectoryScanner {
             pe = pe,
             engine = engine,
             hookDlls = HookDllScanner.scanDirectory(exeDir),
-            recommendedPreset = AdrenoPresetRouter.recommendPreset(engine, pe, gpuRenderer),
+            recommendedPreset = AdrenoPresetRouter.recommendPreset(engine, pe, gpuRenderer, localeOverride = exeLocaleHint),
             detectedCoverRelativePath = (findCover(game) ?: (if (exeDir != game) findCover(exeDir) else null))
                 ?.relativeTo(game)?.invariantSeparatorsPath,
             detectedSaveSubdirs = listOf(game, exeDir).distinct().flatMap(::saveDirs)
                 .map { it.relativeTo(game).invariantSeparatorsPath }.distinct().sorted()
         )
     }
+
+    private fun resolveExecutable(gameDir: File, executableFile: File): File =
+        if (!executableFile.isAbsolute && executableFile.parent == null) File(gameDir, executableFile.path) else executableFile
 
     private fun scoreExecutable(file: File, root: File, gameName: String): Int {
         val name = file.nameWithoutExtension.key()
@@ -94,7 +125,9 @@ object GameDirectoryScanner {
         "crashpad", "dxsetup", "updater", "config", "benchmark", "install", "dotnet", "register")
     private val GAME_EXE_NAMES = setOf("game", "main", "start", "bgi", "bgi2", "krkr", "krkrz",
         "siglusengine", "reallive", "advhd", "cs2", "system40", "nscripter", "onscripter")
-    private val COVER_NAMES = listOf("cover", "folder", "icon", "title", "banner")
+    private val COVER_NAMES = listOf(
+        "cover", "folder", "icon", "title", "banner", "logo", "thumbnail", "thumb", "poster", "keyvisual", "boxart", "splash"
+    )
     private val COVER_EXTS = listOf("png", "jpg", "jpeg", "webp", "bmp")
     private val SAVE_NAMES = setOf("save", "saves", "savedata", "save_data", "save data", "userdata", "user_data", "saved games")
 }

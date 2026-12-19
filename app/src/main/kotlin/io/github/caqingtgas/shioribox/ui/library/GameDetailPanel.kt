@@ -2,6 +2,7 @@ package io.github.caqingtgas.shioribox.ui.library
 
 import android.graphics.BitmapFactory
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -21,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -30,6 +33,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
@@ -41,6 +45,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -54,6 +59,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.core.model.GameLocale
@@ -63,6 +69,7 @@ import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
+import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -70,36 +77,57 @@ import java.io.File
 
 private const val MAX_COVER_EDGE_PX = 512
 
+data class GameArtwork(
+    val bitmap: ImageBitmap,
+    val isIconBadge: Boolean,
+)
+
 @Composable
-fun rememberCoverBitmap(gameDirPath: String, coverRelativePath: String?): ImageBitmap? {
-    var bitmap by remember(gameDirPath, coverRelativePath) { mutableStateOf<ImageBitmap?>(null) }
-    LaunchedEffect(gameDirPath, coverRelativePath) {
-        bitmap = if (coverRelativePath.isNullOrBlank()) {
-            null
-        } else {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val baseDir = File(gameDirPath).canonicalFile
-                    val file = File(baseDir, coverRelativePath).canonicalFile
-                    if (!file.path.startsWith(baseDir.path + File.separator) || !file.isFile) {
-                        return@runCatching null
-                    }
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeFile(file.absolutePath, bounds)
-                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-                    var sample = 1
-                    while ((bounds.outWidth / sample) > MAX_COVER_EDGE_PX ||
-                        (bounds.outHeight / sample) > MAX_COVER_EDGE_PX
-                    ) {
-                        sample *= 2
-                    }
-                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-                    BitmapFactory.decodeFile(file.absolutePath, decodeOpts)?.asImageBitmap()
-                }.getOrNull()
+fun rememberGameArtwork(
+    gameDirPath: String,
+    coverRelativePath: String?,
+    extractedIconPath: String?,
+): GameArtwork? {
+    val context = LocalContext.current
+    var artwork by remember(gameDirPath, coverRelativePath, extractedIconPath) {
+        mutableStateOf<GameArtwork?>(null)
+    }
+    LaunchedEffect(gameDirPath, coverRelativePath, extractedIconPath) {
+        artwork = withContext(Dispatchers.IO) {
+            val coverBmp = decodeSafeBitmap(File(gameDirPath), coverRelativePath)
+            if (coverBmp != null) {
+                return@withContext GameArtwork(bitmap = coverBmp, isIconBadge = false)
             }
+            val iconBmp = decodeSafeBitmap(context.filesDir, extractedIconPath)
+            if (iconBmp != null) {
+                return@withContext GameArtwork(bitmap = iconBmp, isIconBadge = true)
+            }
+            null
         }
     }
-    return bitmap
+    return artwork
+}
+
+private fun decodeSafeBitmap(baseDir: File, relativePath: String?): ImageBitmap? {
+    if (relativePath.isNullOrBlank()) return null
+    return runCatching {
+        val canonBase = baseDir.canonicalFile
+        val file = File(canonBase, relativePath).canonicalFile
+        if (!file.path.startsWith(canonBase.path + File.separator) || !file.isFile) {
+            return@runCatching null
+        }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        var sample = 1
+        while ((bounds.outWidth / sample) > MAX_COVER_EDGE_PX ||
+            (bounds.outHeight / sample) > MAX_COVER_EDGE_PX
+        ) {
+            sample *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeFile(file.absolutePath, decodeOpts)?.asImageBitmap()
+    }.getOrNull()
 }
 
 fun formatPlayTime(seconds: Long): String {
@@ -112,10 +140,13 @@ fun formatPlayTime(seconds: Long): String {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GameDetailPanel(
-    game: GameEntryEntity,
+    group: GameWorkGroup,
     runtimeStatus: RuntimeInstallStatus,
+    onSelectVariant: (GameEntryEntity) -> Unit,
+    onScanMoreVariants: (File) -> Unit,
     onLaunch: (GameEntryEntity) -> Unit,
     onLocaleChange: (GameLocale) -> Unit,
+    onAutoFitWindowChange: (Boolean) -> Unit,
     onVideoSafeModeChange: (Boolean) -> Unit,
     onDisabledHookDllsChange: (Set<String>) -> Unit,
     onRendererChange: (RendererBackend) -> Unit,
@@ -126,14 +157,21 @@ fun GameDetailPanel(
     onVirtualDesktopChange: (Boolean) -> Unit,
     onOpenSaves: (GameEntryEntity) -> Unit,
     onRescan: (GameEntryEntity) -> Unit,
-    onDelete: (GameEntryEntity) -> Unit,
+    onDeleteVariant: (GameEntryEntity) -> Unit,
+    onDeleteGroup: (GameWorkGroup) -> Unit,
     onGoToRuntime: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val cover = rememberCoverBitmap(game.gameDirPath, game.coverRelativePath)
+    val game = group.activeEntry
+    val artwork = rememberGameArtwork(
+        gameDirPath = group.gameDirPath,
+        coverRelativePath = group.coverRelativePath,
+        extractedIconPath = game.extractedIconPath ?: group.extractedIconPath,
+    )
     val hookDlls = remember(game.detectedHookDllsJson) { game.parsedHookDlls() }
     val disabledDlls = remember(game.disabledHookDllsJson) { game.parsedDisabledHookDlls() }
     var advancedExpanded by remember(game.id) { mutableStateOf(false) }
+    var showDeleteDialog by remember(group.gameDirPath) { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -145,21 +183,21 @@ fun GameDetailPanel(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(172.dp)
+                .height(176.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(
                     Brush.linearGradient(
                         listOf(
                             MaterialTheme.colorScheme.surfaceContainerHigh,
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f),
                         ),
                     ),
                 ),
         ) {
-            if (cover != null) {
+            if (artwork != null && !artwork.isIconBadge) {
                 Image(
-                    bitmap = cover,
-                    contentDescription = game.title,
+                    bitmap = artwork.bitmap,
+                    contentDescription = group.title,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.matchParentSize(),
                 )
@@ -176,37 +214,65 @@ fun GameDetailPanel(
                         ),
                     ),
             )
-            Column(
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
+                    .fillMaxWidth()
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.Bottom,
             ) {
-                Text(
-                    text = game.title,
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                if (artwork != null && artwork.isIconBadge) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                        ),
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.size(58.dp),
+                    ) {
+                        Image(
+                            bitmap = artwork.bitmap,
+                            contentDescription = group.title,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(7.dp),
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    InfoBadge(game.engineDisplayName)
-                    InfoBadge(
-                        when (game.parsedArchitecture()) {
-                            PeArchitecture.X86_32 -> "32 位"
-                            PeArchitecture.X86_64 -> "64 位"
-                            PeArchitecture.ARM64 -> "ARM64"
-                            PeArchitecture.UNKNOWN -> "待识别"
-                        },
-                    )
                     Text(
-                        text = formatPlayTime(game.playTimeSeconds),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        text = group.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        InfoBadge(game.engineDisplayName)
+                        InfoBadge(
+                            when (game.parsedArchitecture()) {
+                                PeArchitecture.X86_32 -> "32 位"
+                                PeArchitecture.X86_64 -> "64 位"
+                                PeArchitecture.ARM64 -> "ARM64"
+                                PeArchitecture.UNKNOWN -> "待识别"
+                            },
+                        )
+                        Text(
+                            text = formatPlayTime(group.totalPlayTimeSeconds),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
@@ -240,12 +306,64 @@ fun GameDetailPanel(
             IconButton(onClick = { onRescan(game) }) {
                 Icon(Icons.Rounded.Refresh, contentDescription = "重新体检")
             }
-            IconButton(onClick = { onDelete(game) }) {
+            IconButton(
+                onClick = {
+                    if (group.variants.size > 1) {
+                        showDeleteDialog = true
+                    } else {
+                        onDeleteGroup(group)
+                    }
+                },
+            ) {
                 Icon(
                     Icons.Rounded.DeleteOutline,
                     contentDescription = "从书架移除",
                     tint = MaterialTheme.colorScheme.error,
                 )
+            }
+        }
+
+        // 同目录多启动项切换卡（原版 / 汉化版独立记忆设置）
+        ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (group.variants.size > 1) "启动版本（各自独立记忆设置）" else "启动程序",
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    TextButton(
+                        onClick = { onScanMoreVariants(File(group.gameDirPath)) },
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("添加同目录程序")
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    group.variants.forEach { variant ->
+                        FilterChip(
+                            selected = variant.id == game.id,
+                            onClick = { onSelectVariant(variant) },
+                            label = {
+                                Text(
+                                    text = variant.displayVariantTitle(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
+                    }
+                }
             }
         }
 
@@ -300,6 +418,30 @@ fun GameDetailPanel(
                         )
                     }
                 }
+            }
+        }
+
+        // 小窗自动等比满屏
+        ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("小窗自动等比满屏", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "自动按原始宽高比居中放大 640×480 等老游戏窗口，不拉伸变形；游玩中也可在悬浮胶囊一键切回原窗。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = game.autoFitWindow,
+                    onCheckedChange = onAutoFitWindowChange,
+                )
             }
         }
 
@@ -387,7 +529,7 @@ fun GameDetailPanel(
             }
         }
 
-        // 折叠高级兼容选项（默认隐藏，零干扰主流程）
+        // 折叠高级兼容选项
         ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -432,11 +574,11 @@ fun GameDetailPanel(
                         Text("骁龙 Vulkan 驱动", style = MaterialTheme.typography.labelLarge)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             VulkanDriverMode.entries.forEach { drv ->
-                                val supportedInV01 = drv != VulkanDriverMode.TURNIP
-                                val label = if (supportedInV01) drv.displayNameZh else "${drv.displayNameZh} (后续版本)"
+                                val supportedNow = drv != VulkanDriverMode.TURNIP
+                                val label = if (supportedNow) drv.displayNameZh else "${drv.displayNameZh} (后续版本)"
                                 FilterChip(
                                     selected = game.parsedVulkanDriver() == drv,
-                                    enabled = supportedInV01,
+                                    enabled = supportedNow,
                                     onClick = { onVulkanDriverChange(drv) },
                                     label = { Text(label) },
                                 )
@@ -471,7 +613,7 @@ fun GameDetailPanel(
                             }
                         }
 
-                        Text("分辨率", style = MaterialTheme.typography.labelLarge)
+                        Text("画布分辨率", style = MaterialTheme.typography.labelLarge)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("800x600", "1280x720", "1280x800", "1600x900", "1920x1080").forEach { res ->
                                 FilterChip(
@@ -497,6 +639,41 @@ fun GameDetailPanel(
                 }
             }
         }
+    }
+
+    if (showDeleteDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = { Text("从书架移除《${group.title}》") },
+            text = {
+                Text("当前作品包含 ${group.variants.size} 个启动项。移除仅清除书架记录，不会删除手机上的本地游戏文件。")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteDialog = false
+                        onDeleteVariant(game)
+                    },
+                ) {
+                    Text("仅移除当前启动项")
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TextButton(
+                        onClick = {
+                            showDeleteDialog = false
+                            onDeleteGroup(group)
+                        },
+                    ) {
+                        Text("移除整部作品", color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(onClick = { showDeleteDialog = false }) {
+                        Text("取消")
+                    }
+                }
+            },
+        )
     }
 }
 

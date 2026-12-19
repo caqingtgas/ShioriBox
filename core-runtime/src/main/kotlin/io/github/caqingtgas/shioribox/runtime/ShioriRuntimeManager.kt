@@ -614,22 +614,29 @@ class ShioriRuntimeManager(private val context: Context) {
      */
     fun restoreWineBuiltinDlls(useArm64Ec: Boolean, dllNames: List<String>) {
         val wineRoot = getWineRoot(useArm64Ec)
-        val winePrefix = File(getPrefixDir(), ".wine")
+        val prefixRoot = getPrefixDir()
+        val winePrefix = File(prefixRoot, ".wine")
         val system32Dir = File(winePrefix, "drive_c/windows/system32")
         val syswow64Dir = File(winePrefix, "drive_c/windows/syswow64")
         val nativeArchDir = if (useArm64Ec) "aarch64-windows" else "x86_64-windows"
         val src64 = File(wineRoot, "lib/wine/$nativeArchDir")
         val src32 = File(wineRoot, "lib/wine/i386-windows")
 
+        fun restore(builtin: File, destination: File) {
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, destination)
+            if (Files.isRegularFile(builtin.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                val path = destination.toPath()
+                if (Files.isSymbolicLink(path) && Files.readSymbolicLink(path) == builtin.toPath()) return
+                ensureSymlink(destination, builtin.absolutePath)
+            } else if (Files.isRegularFile(destination.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                // This Wine build has no builtin for the DLL; remove the previous renderer copy.
+                Files.deleteIfExists(destination.toPath())
+            }
+        }
+
         for (dll in dllNames) {
-            val builtin64 = File(src64, dll)
-            if (Files.isRegularFile(builtin64.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                ensureSymlink(File(system32Dir, dll), builtin64.absolutePath)
-            }
-            val builtin32 = File(src32, dll)
-            if (Files.isRegularFile(builtin32.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                ensureSymlink(File(syswow64Dir, dll), builtin32.absolutePath)
-            }
+            restore(File(src64, dll), File(system32Dir, dll))
+            restore(File(src32, dll), File(syswow64Dir, dll))
         }
     }
 

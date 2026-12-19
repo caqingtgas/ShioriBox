@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -21,6 +22,7 @@ import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -46,13 +48,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.ui.library.GameDetailPanel
+import io.github.caqingtgas.shioribox.ui.library.InfoBadge
 import io.github.caqingtgas.shioribox.ui.library.LibraryScreen
 import io.github.caqingtgas.shioribox.ui.library.SaveManagerDialog
 import io.github.caqingtgas.shioribox.ui.runtime.RuntimeScreen
@@ -77,8 +82,8 @@ fun ShioriAppRoot(
     onOpenOfficialVcRedist: () -> Unit,
     onShareFile: (File, String) -> Unit,
 ) {
-    val games by viewModel.games.collectAsState()
-    val selectedId by viewModel.selectedGameId.collectAsState()
+    val workGroups by viewModel.workGroups.collectAsState()
+    val selectedGroupDir by viewModel.selectedGroupDirPath.collectAsState()
     val runtimeStatus by viewModel.runtimeStatus.collectAsState()
     val runtimeProgress by viewModel.runtimeProgress.collectAsState()
     val settings by viewModel.settings.collectAsState()
@@ -90,7 +95,9 @@ fun ShioriAppRoot(
 
     val isTabletLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
     val isExpandedLayout = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded
-    val selectedGame = remember(games, selectedId) { games.find { it.id == selectedId } }
+    val selectedGroup = remember(workGroups, selectedGroupDir) {
+        workGroups.find { it.gameDirPath == selectedGroupDir }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.messages.collect { msg ->
@@ -161,42 +168,47 @@ fun ShioriAppRoot(
                     TopDestination.LIBRARY -> {
                         Row(modifier = Modifier.fillMaxSize()) {
                             LibraryScreen(
-                                games = games,
-                                selectedGameId = selectedId,
+                                workGroups = workGroups,
+                                selectedGroupDirPath = selectedGroupDir,
                                 runtimeReady = runtimeStatus.isReadyToLaunch,
                                 isExpandedWidth = isExpandedLayout,
-                                onSelectGame = { viewModel.selectGame(it.id) },
+                                onSelectGroup = { viewModel.selectWorkGroup(it.gameDirPath) },
                                 onLaunchGame = onLaunchGame,
                                 onImportDirectory = onPickGameDirectory,
                                 onGoToRuntime = { currentTab = TopDestination.RUNTIME },
                                 modifier = Modifier.weight(1f),
                             )
 
-                            // 平板宽屏：右侧常驻详情与零术语快捷配置抽屉
-                            if (isExpandedLayout && selectedGame != null) {
+                            // 平板宽屏：右侧常驻详情与快捷配置抽屉
+                            if (isExpandedLayout && selectedGroup != null) {
+                                val active = selectedGroup.activeEntry
                                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                 Surface(
                                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                                     modifier = Modifier
-                                        .width(380.dp)
+                                        .width(388.dp)
                                         .fillMaxHeight(),
                                 ) {
                                     GameDetailPanel(
-                                        game = selectedGame,
+                                        group = selectedGroup,
                                         runtimeStatus = runtimeStatus,
+                                        onSelectVariant = { viewModel.switchActiveVariant(selectedGroup.gameDirPath, it.id) },
+                                        onScanMoreVariants = viewModel::inspectDirectoryForImport,
                                         onLaunch = onLaunchGame,
-                                        onLocaleChange = { viewModel.updateGameLocale(selectedGame.id, it) },
-                                        onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(selectedGame.id, it) },
-                                        onDisabledHookDllsChange = { viewModel.updateGameDisabledHookDlls(selectedGame.id, it) },
-                                        onRendererChange = { viewModel.updateGameRenderer(selectedGame.id, it) },
-                                        onVulkanDriverChange = { viewModel.updateGameVulkanDriver(selectedGame.id, it) },
-                                        onWineRuntimeChange = { viewModel.updateGameWineRuntime(selectedGame.id, it) },
-                                        onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(selectedGame.id, it) },
-                                        onResolutionChange = { viewModel.updateGameResolution(selectedGame.id, it) },
-                                        onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(selectedGame.id, it) },
+                                        onLocaleChange = { viewModel.updateGameLocale(active.id, it) },
+                                        onAutoFitWindowChange = { viewModel.updateGameAutoFitWindow(active.id, it) },
+                                        onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(active.id, it) },
+                                        onDisabledHookDllsChange = { viewModel.updateGameDisabledHookDlls(active.id, it) },
+                                        onRendererChange = { viewModel.updateGameRenderer(active.id, it) },
+                                        onVulkanDriverChange = { viewModel.updateGameVulkanDriver(active.id, it) },
+                                        onWineRuntimeChange = { viewModel.updateGameWineRuntime(active.id, it) },
+                                        onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(active.id, it) },
+                                        onResolutionChange = { viewModel.updateGameResolution(active.id, it) },
+                                        onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(active.id, it) },
                                         onOpenSaves = viewModel::openSaveManager,
                                         onRescan = viewModel::rescanGame,
-                                        onDelete = viewModel::deleteGame,
+                                        onDeleteVariant = viewModel::deleteVariant,
+                                        onDeleteGroup = viewModel::deleteWorkGroup,
                                         onGoToRuntime = { currentTab = TopDestination.RUNTIME },
                                     )
                                 }
@@ -225,76 +237,108 @@ fun ShioriAppRoot(
                             onGestureConfigChange = viewModel::setGestureConfig,
                             onShowCapsuleChange = viewModel::setShowCapsuleOnLaunch,
                             onVerboseDiagnosticsChange = viewModel::setVerboseDiagnostics,
-                            onExportDiagnosticBundle = { viewModel.exportDiagnosticBundle(selectedGame) },
+                            onExportDiagnosticBundle = { viewModel.exportDiagnosticBundle(selectedGroup?.activeEntry) },
                         )
                     }
                 }
             }
         }
 
-        // 手机端与中等屏：底部优雅弹层展示单游戏详情
-        if (!isExpandedLayout && selectedGame != null && currentTab == TopDestination.LIBRARY) {
+        // 手机端与中等屏：底部优雅弹层展示单作品详情
+        if (!isExpandedLayout && selectedGroup != null && currentTab == TopDestination.LIBRARY) {
+            val active = selectedGroup.activeEntry
             ModalBottomSheet(
-                onDismissRequest = { viewModel.selectGame(null) },
+                onDismissRequest = { viewModel.selectWorkGroup(null) },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             ) {
                 GameDetailPanel(
-                    game = selectedGame,
+                    group = selectedGroup,
                     runtimeStatus = runtimeStatus,
+                    onSelectVariant = { viewModel.switchActiveVariant(selectedGroup.gameDirPath, it.id) },
+                    onScanMoreVariants = viewModel::inspectDirectoryForImport,
                     onLaunch = {
-                        viewModel.selectGame(null)
+                        viewModel.selectWorkGroup(null)
                         onLaunchGame(it)
                     },
-                    onLocaleChange = { viewModel.updateGameLocale(selectedGame.id, it) },
-                    onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(selectedGame.id, it) },
-                    onDisabledHookDllsChange = { viewModel.updateGameDisabledHookDlls(selectedGame.id, it) },
-                    onRendererChange = { viewModel.updateGameRenderer(selectedGame.id, it) },
-                    onVulkanDriverChange = { viewModel.updateGameVulkanDriver(selectedGame.id, it) },
-                    onWineRuntimeChange = { viewModel.updateGameWineRuntime(selectedGame.id, it) },
-                    onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(selectedGame.id, it) },
-                    onResolutionChange = { viewModel.updateGameResolution(selectedGame.id, it) },
-                    onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(selectedGame.id, it) },
+                    onLocaleChange = { viewModel.updateGameLocale(active.id, it) },
+                    onAutoFitWindowChange = { viewModel.updateGameAutoFitWindow(active.id, it) },
+                    onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(active.id, it) },
+                    onDisabledHookDllsChange = { viewModel.updateGameDisabledHookDlls(active.id, it) },
+                    onRendererChange = { viewModel.updateGameRenderer(active.id, it) },
+                    onVulkanDriverChange = { viewModel.updateGameVulkanDriver(active.id, it) },
+                    onWineRuntimeChange = { viewModel.updateGameWineRuntime(active.id, it) },
+                    onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(active.id, it) },
+                    onResolutionChange = { viewModel.updateGameResolution(active.id, it) },
+                    onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(active.id, it) },
                     onOpenSaves = viewModel::openSaveManager,
                     onRescan = viewModel::rescanGame,
-                    onDelete = viewModel::deleteGame,
+                    onDeleteVariant = viewModel::deleteVariant,
+                    onDeleteGroup = viewModel::deleteWorkGroup,
                     onGoToRuntime = {
-                        viewModel.selectGame(null)
+                        viewModel.selectWorkGroup(null)
                         currentTab = TopDestination.RUNTIME
                     },
                 )
             }
         }
 
-        // 多 .exe 目录选择弹窗
+        // 多 .exe 目录导入弹窗（支持一键合并收录全部启动项或点选单个）
         val importChoice = pendingImport
         if (importChoice != null) {
             AlertDialog(
                 onDismissRequest = viewModel::dismissPendingImport,
-                title = { Text("选择主程序") },
+                title = { Text("收录《${importChoice.gameDir.name}》启动程序") },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "在目录「${importChoice.gameDir.name}」中发现多个可执行文件，请选择游戏启动主程序（已将最可能的主程序排在前面）：",
+                            text = "在目录中发现多个可执行文件。您可以一键将全部主程序合并收录为同一张作品卡片（点开卡片随时切换原版/汉化版），或只点选其中单个：",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(importChoice.executables) { exe ->
+                        if (importChoice.primaryCandidates.size > 1) {
+                            Button(
+                                onClick = {
+                                    viewModel.finalizeImportAll(
+                                        importChoice.gameDir,
+                                        importChoice.primaryCandidates.map { it.file },
+                                    )
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("一键收录全部 ${importChoice.primaryCandidates.size} 个启动项（合并为同一卡片）")
+                            }
+                        }
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.heightIn(max = 260.dp),
+                        ) {
+                            items(importChoice.allCandidates, key = { it.relativePath }) { candidate ->
                                 Surface(
                                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     shape = RoundedCornerShape(12.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { viewModel.finalizeImport(importChoice.gameDir, exe) },
+                                        .clickable {
+                                            viewModel.finalizeImport(importChoice.gameDir, candidate.file)
+                                        },
                                 ) {
-                                    val relLabel = runCatching {
-                                        exe.relativeTo(importChoice.gameDir).invariantSeparatorsPath
-                                    }.getOrElse { exe.name }
-                                    Text(
-                                        text = relLabel,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        modifier = Modifier.padding(14.dp),
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = candidate.relativePath,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                        )
+                                        InfoBadge(candidate.labelZh)
+                                    }
                                 }
                             }
                         }

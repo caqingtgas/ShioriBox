@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -17,6 +18,9 @@ interface GameEntryDao {
 
     @Query("SELECT * FROM games WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): GameEntryEntity?
+
+    @Query("SELECT * FROM games WHERE gameDirPath = :gameDirPath ORDER BY isPrimaryLaunch DESC, lastPlayedEpochMs DESC, executableName ASC")
+    suspend fun findByDirPath(gameDirPath: String): List<GameEntryEntity>
 
     @Query("SELECT * FROM games WHERE gameDirPath = :gameDirPath AND executableName = :executableName LIMIT 1")
     suspend fun findByPath(gameDirPath: String, executableName: String): GameEntryEntity?
@@ -54,11 +58,57 @@ interface GameEntryDao {
     @Query("UPDATE games SET virtualDesktop = :virtualDesktop WHERE id = :id")
     suspend fun updateVirtualDesktop(id: String, virtualDesktop: Boolean)
 
+    @Query("UPDATE games SET autoFitWindow = :autoFitWindow WHERE id = :id")
+    suspend fun updateAutoFitWindow(id: String, autoFitWindow: Boolean)
+
+    @Query("UPDATE games SET isPrimaryLaunch = 0 WHERE gameDirPath = :gameDirPath")
+    suspend fun clearPrimaryInDir(gameDirPath: String)
+
+    @Query("UPDATE games SET isPrimaryLaunch = 1 WHERE id = :id")
+    suspend fun markPrimary(id: String)
+
+    @Transaction
+    suspend fun setPrimaryVariant(gameDirPath: String, entryId: String) {
+        clearPrimaryInDir(gameDirPath)
+        markPrimary(entryId)
+    }
+
+    @Transaction
+    suspend fun upsertBatch(
+        gameDirPath: String,
+        entries: List<GameEntryEntity>,
+        replacePrimaryId: String?,
+    ) {
+        if (replacePrimaryId != null) {
+            clearPrimaryInDir(gameDirPath)
+        }
+        for (entry in entries) {
+            upsert(entry)
+        }
+        if (replacePrimaryId != null) {
+            markPrimary(replacePrimaryId)
+        }
+    }
+
+    @Transaction
+    suspend fun deleteAndPromotePrimary(id: String) {
+        val target = getById(id) ?: return
+        deleteById(id)
+        if (target.isPrimaryLaunch) {
+            findByDirPath(target.gameDirPath).firstOrNull()?.let { next ->
+                markPrimary(next.id)
+            }
+        }
+    }
+
     @Query(
         "UPDATE games SET engineId = :engineId, engineDisplayName = :engineDisplayName, " +
             "peArchitecture = :peArchitecture, requiresVcRedist = :requiresVcRedist, " +
             "recommendedLocale = :recommendedLocale, detectedHookDllsJson = :detectedHookDllsJson, " +
-            "coverRelativePath = COALESCE(:coverRelativePath, coverRelativePath) WHERE id = :id"
+            "coverRelativePath = COALESCE(:coverRelativePath, coverRelativePath), " +
+            "extractedIconPath = COALESCE(:extractedIconPath, extractedIconPath), " +
+            "variantLabel = CASE WHEN :variantLabel != '' THEN :variantLabel ELSE variantLabel END " +
+            "WHERE id = :id"
     )
     suspend fun updateScanMetadata(
         id: String,
@@ -69,10 +119,28 @@ interface GameEntryDao {
         recommendedLocale: String,
         detectedHookDllsJson: String,
         coverRelativePath: String?,
+        extractedIconPath: String?,
+        variantLabel: String,
+    )
+
+    @Query(
+        "UPDATE games SET extractedIconPath = COALESCE(:extractedIconPath, extractedIconPath), " +
+            "recommendedLocale = :recommendedLocale, " +
+            "variantLabel = CASE WHEN :variantLabel != '' THEN :variantLabel ELSE variantLabel END " +
+            "WHERE id = :id"
+    )
+    suspend fun updateEnrichedMetadata(
+        id: String,
+        extractedIconPath: String?,
+        recommendedLocale: String,
+        variantLabel: String,
     )
 
     @Query("DELETE FROM games WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM games WHERE gameDirPath = :gameDirPath")
+    suspend fun deleteByDirPath(gameDirPath: String)
 
     @Query(
         "UPDATE games SET playTimeSeconds = playTimeSeconds + :deltaSeconds, " +

@@ -79,7 +79,22 @@ object EngineFingerprinter {
             renderer = RendererBackend.CNC_DDRAW)
     )
 
+    private val chromiumEngineIds = setOf("tyrano", "rpg-maker-mv", "rpg-maker-mz")
+    private val chromiumMarkers = listOf(
+        "chrome_elf.dll", "nw.dll", "electron.asar", "v8_context_snapshot.bin",
+        "resources/app.asar", "resources/electron.asar", "resources/app/tyrano/tyrano.js"
+    )
+
     fun listSupportedEngineIds(): List<String> = fingerprints.map { it.id }
+
+    fun isChromiumBasedEngine(engineId: String, gameDir: File, pe: PeInspectionResult? = null): Boolean {
+        if (engineId in chromiumEngineIds) return true
+        if (!Files.isDirectory(gameDir.toPath(), NOFOLLOW_LINKS)) return false
+        val inventory = Inventory(gameDir, pe)
+        return chromiumMarkers.any { marker ->
+            inventory.walk(gameDir, marker)?.let { Files.isRegularFile(it.toPath(), NOFOLLOW_LINKS) } == true
+        }
+    }
 
     fun identify(gameDir: File, pe: PeInspectionResult): EngineMatch {
         val inventory = Inventory(gameDir, pe)
@@ -112,14 +127,14 @@ object EngineFingerprinter {
         rootFiles { name -> suffixes.any(name::endsWith) }
     }
 
-    private class Inventory(val gameDir: File, pe: PeInspectionResult) {
+    private class Inventory(val gameDir: File, pe: PeInspectionResult?) {
         private val children = mutableMapOf<File, List<File>>()
         private fun entries(dir: File): List<File> = children.getOrPut(dir) {
             dir.listFiles().orEmpty().filterNot { Files.isSymbolicLink(it.toPath()) }
                 .sortedWith(compareBy({ it.name.lowercase(Locale.ROOT) }, { it.name }))
         }
         val roots = entries(gameDir)
-        val imports = pe.importedDlls.map { it.lowercase(Locale.ROOT) }.distinct()
+        val imports = pe?.importedDlls.orEmpty().map { it.lowercase(Locale.ROOT) }.distinct()
         fun relative(file: File) = file.relativeTo(gameDir).invariantSeparatorsPath
         fun child(dir: File, name: String) = entries(dir).firstOrNull { it.name.equals(name, true) }
         fun walk(root: File, path: String) = path.split('/').fold(root as File?) { parent, name ->

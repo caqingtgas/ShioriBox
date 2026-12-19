@@ -39,12 +39,21 @@ data class GameEntryEntity(
     val addedAtEpochMs: Long = System.currentTimeMillis(),
     val lastExitCode: Int? = null,
     val lastDiagnosisTitle: String? = null,
+    val autoFitWindow: Boolean = true,
+    val extractedIconPath: String? = null,
+    val variantLabel: String = "",
+    val isPrimaryLaunch: Boolean = false,
 ) {
     fun parsedLocale(): GameLocale =
         runCatching { GameLocale.valueOf(selectedLocale) }.getOrDefault(GameLocale.AUTO)
 
     fun parsedRecommendedLocale(): GameLocale =
         runCatching { GameLocale.valueOf(recommendedLocale) }.getOrDefault(GameLocale.JA_JP)
+
+    fun effectiveLocale(): GameLocale {
+        val selected = parsedLocale()
+        return if (selected == GameLocale.AUTO) parsedRecommendedLocale() else selected
+    }
 
     fun parsedArchitecture(): PeArchitecture =
         runCatching { PeArchitecture.valueOf(peArchitecture) }.getOrDefault(PeArchitecture.UNKNOWN)
@@ -69,4 +78,60 @@ data class GameEntryEntity(
 
     fun withDisabledHookDlls(disabled: Set<String>): GameEntryEntity =
         copy(disabledHookDllsJson = Json.encodeToString(disabled))
+
+    fun displayVariantTitle(): String {
+        val base = executableName.substringAfterLast('/')
+        return if (variantLabel.isNotBlank()) "$variantLabel · $base" else base
+    }
+}
+
+/**
+ * 书架单张作品卡片的聚合模型：将同一游戏目录下的多个 `.exe` 启动项（如原版 / 汉化版）
+ * 归并展示为一张作品卡片，同时为每个启动项独立保留区域、补丁、渲染与满屏配置。
+ */
+data class GameWorkGroup(
+    val gameDirPath: String,
+    val title: String,
+    val activeEntry: GameEntryEntity,
+    val variants: List<GameEntryEntity>,
+    val totalPlayTimeSeconds: Long,
+    val latestPlayedEpochMs: Long,
+    val latestAddedEpochMs: Long,
+    val coverRelativePath: String?,
+    val extractedIconPath: String?,
+) {
+    companion object {
+        fun groupEntries(entries: List<GameEntryEntity>): List<GameWorkGroup> {
+            if (entries.isEmpty()) return emptyList()
+            return entries.groupBy { it.gameDirPath }
+                .values
+                .map { dirEntries ->
+                    val sortedVariants = dirEntries.sortedWith(
+                        compareByDescending<GameEntryEntity> { it.isPrimaryLaunch }
+                            .thenByDescending { it.lastPlayedEpochMs }
+                            .thenBy { it.executableName.lowercase() },
+                    )
+                    val active = sortedVariants.first()
+                    val bestCover = active.coverRelativePath
+                        ?: sortedVariants.firstNotNullOfOrNull { it.coverRelativePath }
+                    val bestIcon = active.extractedIconPath
+                        ?: sortedVariants.firstNotNullOfOrNull { it.extractedIconPath }
+                    GameWorkGroup(
+                        gameDirPath = active.gameDirPath,
+                        title = active.title,
+                        activeEntry = active,
+                        variants = sortedVariants,
+                        totalPlayTimeSeconds = sortedVariants.sumOf { it.playTimeSeconds },
+                        latestPlayedEpochMs = sortedVariants.maxOf { it.lastPlayedEpochMs },
+                        latestAddedEpochMs = sortedVariants.maxOf { it.addedAtEpochMs },
+                        coverRelativePath = bestCover,
+                        extractedIconPath = bestIcon,
+                    )
+                }
+                .sortedWith(
+                    compareByDescending<GameWorkGroup> { it.latestPlayedEpochMs }
+                        .thenByDescending { it.latestAddedEpochMs },
+                )
+        }
+    }
 }

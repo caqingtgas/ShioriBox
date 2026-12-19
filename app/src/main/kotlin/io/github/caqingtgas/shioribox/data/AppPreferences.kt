@@ -33,6 +33,7 @@ class AppPreferences(context: Context) {
             longPressCtrlSkip = prefs.getBoolean("long_press_ctrl", true),
             longPressThresholdMs = prefs.getLong("long_press_ms", 450L),
             precisionTrackpadMode = prefs.getBoolean("precision_trackpad", false),
+            autoFitActiveWindow = prefs.getBoolean("auto_fit_window", true),
         )
         return UserSettings(
             themeMode = theme,
@@ -55,6 +56,7 @@ class AppPreferences(context: Context) {
             .putBoolean("long_press_ctrl", config.longPressCtrlSkip)
             .putLong("long_press_ms", config.longPressThresholdMs)
             .putBoolean("precision_trackpad", config.precisionTrackpadMode)
+            .putBoolean("auto_fit_window", config.autoFitActiveWindow)
             .apply()
         _settings.value = readSettings()
     }

@@ -17,10 +17,12 @@ import com.winlator.cmod.renderer.material.CursorMaterial;
 import com.winlator.cmod.renderer.material.ShaderMaterial;
 import com.winlator.cmod.renderer.material.WindowMaterial;
 import com.winlator.cmod.widget.XServerView;
+import com.winlator.cmod.xserver.Atom;
 import com.winlator.cmod.xserver.Bitmask;
 import com.winlator.cmod.xserver.Cursor;
 import com.winlator.cmod.xserver.Drawable;
 import com.winlator.cmod.xserver.Pointer;
+import com.winlator.cmod.xserver.Property;
 import com.winlator.cmod.xserver.Window;
 import com.winlator.cmod.xserver.WindowAttributes;
 import com.winlator.cmod.xserver.WindowManager;
@@ -29,6 +31,8 @@ import com.winlator.cmod.xserver.XServer;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -44,8 +48,11 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     public final ViewTransformation viewTransformation = new ViewTransformation();
     private final Drawable rootCursorDrawable;
     private final ArrayList<RenderableWindow> renderableWindows = new ArrayList<>();
-    private boolean fullscreen = false;
-    private boolean toggleFullscreen = false;
+    private volatile boolean fullscreen = false;
+    private volatile boolean toggleFullscreen = false;
+    private volatile boolean autoFitActiveWindow = true;
+    private ActiveRegion activeRegion;
+    private volatile ActiveViewportSnapshot activeViewportSnapshot;
     public boolean viewportNeedsUpdate = true;
     private boolean cursorVisible = true;
     private boolean screenOffsetYRelativeToCursor = false;
@@ -59,6 +66,171 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     private int lastLoggedWindowCount = -1;
     private int updateContentCount = 0;
     private volatile boolean surfaceActive = false;
+
+    public static final class WindowRect {
+        public final int x, y, width, height;
+        public final String className;
+
+        public WindowRect(int x, int y, int width, int height, String className) {
+            this.x = x;
+            this.y = y;
+            this.width = width;
+            this.height = height;
+            this.className = className;
+        }
+
+        private boolean isCandidate() {
+            return width >= 200 && height >= 150;
+        }
+
+        private boolean isDesktopShell() {
+            if (className == null) return false;
+            String normalized = className.toLowerCase(Locale.ROOT);
+            return normalized.contains("explorer.exe") || normalized.contains("desktop");
+        }
+    }
+
+    public static final class ActiveRegion {
+        public final int x, y, width, height;
+        public final boolean fitted;
+
+        public ActiveRegion(int x, int y, int width, int height, boolean fitted) {
+            this.x = x;
+            this.y = y;
+            this.width = width;
+            this.height = height;
+            this.fitted = fitted;
+        }
+
+        private boolean sameAs(ActiveRegion other) {
+            return other != null && x == other.x && y == other.y
+                && width == other.width && height == other.height && fitted == other.fitted;
+        }
+    }
+
+    public static final class ActiveViewportSnapshot {
+        public final int surfaceWidth, surfaceHeight;
+        public final int viewOffsetX, viewOffsetY, viewWidth, viewHeight;
+        public final int regionX, regionY, regionWidth, regionHeight;
+        public final boolean autoFitActive, fullscreen;
+        private final int screenWidth, screenHeight;
+
+        private ActiveViewportSnapshot(int surfaceWidth, int surfaceHeight, int screenWidth, int screenHeight,
+                ViewTransformation transform, ActiveRegion region, boolean fullscreen) {
+            this.surfaceWidth = surfaceWidth;
+            this.surfaceHeight = surfaceHeight;
+            this.screenWidth = screenWidth;
+            this.screenHeight = screenHeight;
+            this.fullscreen = fullscreen;
+            viewOffsetX = fullscreen ? 0 : transform.viewOffsetX;
+            viewOffsetY = fullscreen ? 0 : transform.viewOffsetY;
+            viewWidth = fullscreen ? surfaceWidth : transform.viewWidth;
+            viewHeight = fullscreen ? surfaceHeight : transform.viewHeight;
+            regionX = region.x;
+            regionY = region.y;
+            regionWidth = region.width;
+            regionHeight = region.height;
+            autoFitActive = region.fitted;
+        }
+    }
+
+    public static ActiveRegion computeActiveRegion(List<WindowRect> windows, int screenWidth,
+            int screenHeight, boolean autoFitEnabled) {
+        if (!autoFitEnabled || screenWidth <= 0 || screenHeight <= 0) {
+            return new ActiveRegion(0, 0, screenWidth, screenHeight, false);
+        }
+
+        List<WindowRect> visibleWindows = new ArrayList<>(windows.size());
+        boolean hasGameWindow = false;
+        for (WindowRect window : windows) {
+            int ix1 = Math.max(0, window.x);
+            int iy1 = Math.max(0, window.y);
+            long ix2 = Math.min(screenWidth, (long)window.x + window.width);
+            long iy2 = Math.min(screenHeight, (long)window.y + window.height);
+            if (ix2 <= ix1 || iy2 <= iy1) continue;
+
+            WindowRect visible = new WindowRect(ix1, iy1, (int)ix2 - ix1, (int)iy2 - iy1, window.className);
+            visibleWindows.add(visible);
+            if (visible.isCandidate() && !visible.isDesktopShell()) hasGameWindow = true;
+        }
+
+        int minX = screenWidth, minY = screenHeight, maxX = 0, maxY = 0;
+        for (WindowRect window : visibleWindows) {
+            if (hasGameWindow) {
+                // Include visible dialogs, but not the desktop shell or Wine's tiny probes.
+                if (window.isDesktopShell() || window.width < 48 || window.height < 32) continue;
+            }
+            else if (!window.isCandidate()) continue;
+
+            minX = Math.min(minX, window.x);
+            minY = Math.min(minY, window.y);
+            maxX = Math.max(maxX, window.x + window.width);
+            maxY = Math.max(maxY, window.y + window.height);
+        }
+
+        int width = maxX - minX, height = maxY - minY;
+        return width >= 200 && height >= 150
+            ? new ActiveRegion(minX, minY, width, height, true)
+            : new ActiveRegion(0, 0, screenWidth, screenHeight, false);
+    }
+
+    public static ActiveViewportSnapshot computeViewportSnapshot(int surfaceWidth, int surfaceHeight,
+            int screenWidth, int screenHeight, ActiveRegion region, boolean fullscreen) {
+        return computeViewportSnapshot(surfaceWidth, surfaceHeight, screenWidth, screenHeight, region,
+            fullscreen, new ViewTransformation());
+    }
+
+    private static ActiveViewportSnapshot computeViewportSnapshot(int surfaceWidth, int surfaceHeight,
+            int screenWidth, int screenHeight, ActiveRegion region, boolean fullscreen, ViewTransformation transform) {
+        if (surfaceWidth > 0 && surfaceHeight > 0 && region.width > 0 && region.height > 0) {
+            transform.update(surfaceWidth, surfaceHeight, region.width, region.height);
+        }
+        return new ActiveViewportSnapshot(surfaceWidth, surfaceHeight, screenWidth, screenHeight,
+            transform, region, fullscreen);
+    }
+
+    public static int[] mapViewPointToX(ActiveViewportSnapshot snap, float viewX, float viewY) {
+        if (snap == null || snap.viewWidth <= 0 || snap.viewHeight <= 0
+                || snap.regionWidth <= 0 || snap.regionHeight <= 0
+                || snap.screenWidth <= 0 || snap.screenHeight <= 0
+                || !Float.isFinite(viewX) || !Float.isFinite(viewY)) return null;
+
+        float relativeX = viewX - snap.viewOffsetX;
+        float relativeY = viewY - snap.viewOffsetY;
+        if (relativeX < 0 || relativeY < 0 || relativeX > snap.viewWidth || relativeY > snap.viewHeight) {
+            return null;
+        }
+
+        int minX = Math.max(0, snap.regionX), minY = Math.max(0, snap.regionY);
+        long maxX = Math.min(snap.screenWidth - 1L, (long)snap.regionX + snap.regionWidth - 1);
+        long maxY = Math.min(snap.screenHeight - 1L, (long)snap.regionY + snap.regionHeight - 1);
+        if (maxX < minX || maxY < minY) return null;
+
+        long x = (long)snap.regionX + Math.round((relativeX / snap.viewWidth) * snap.regionWidth);
+        long y = (long)snap.regionY + Math.round((relativeY / snap.viewHeight) * snap.regionHeight);
+        return new int[]{(int)Math.max(minX, Math.min(maxX, x)), (int)Math.max(minY, Math.min(maxY, y))};
+    }
+
+    public void setAutoFitActiveWindow(boolean enabled) {
+        if (autoFitActiveWindow == enabled) return;
+        autoFitActiveWindow = enabled;
+        xServerView.queueEvent(this::updateScene);
+        xServerView.requestRender();
+    }
+
+    public boolean isAutoFitActiveWindow() {
+        return autoFitActiveWindow;
+    }
+
+    public ActiveViewportSnapshot getActiveViewportSnapshot() {
+        return activeViewportSnapshot;
+    }
+
+    private void updateActiveViewportSnapshot() {
+        activeViewportSnapshot = computeViewportSnapshot(surfaceWidth, surfaceHeight, xServer.screenInfo.width,
+            xServer.screenInfo.height, activeRegion, fullscreen, viewTransformation);
+        viewportNeedsUpdate = true;
+    }
 
     public GLRenderer(XServerView xServerView, XServer xServer) {
         this.xServerView = xServerView;
@@ -105,12 +277,13 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         surfaceWidth = width;
         surfaceHeight = height;
         surfaceActive = true;
-        viewTransformation.update(width, height, xServer.screenInfo.width, xServer.screenInfo.height);
-        viewportNeedsUpdate = true;
+        if (activeRegion == null) updateScene();
+        else updateActiveViewportSnapshot();
+        ActiveViewportSnapshot snap = activeViewportSnapshot;
         XServerTelemetry.log("GL", "onSurfaceChanged surface=" + width + "x" + height +
             " screen=" + xServer.screenInfo.width + "x" + xServer.screenInfo.height +
-            " viewport=(" + viewTransformation.viewOffsetX + "," + viewTransformation.viewOffsetY + "," +
-            viewTransformation.viewWidth + "x" + viewTransformation.viewHeight + ") aspect=" + viewTransformation.aspect);
+            " viewport=(" + snap.viewOffsetX + "," + snap.viewOffsetY + "," +
+            snap.viewWidth + "x" + snap.viewHeight + ") aspect=" + viewTransformation.aspect);
     }
 
     public boolean isSurfaceActive() {
@@ -128,79 +301,46 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         if (toggleFullscreen) {
             fullscreen = !fullscreen;
             toggleFullscreen = false;
-            viewportNeedsUpdate = true;
-
+            updateActiveViewportSnapshot();
         }
 
         drawFrame();
     }
 
     public void drawFrame() {
-        // Update the viewport if necessary
-        if (viewportNeedsUpdate && magnifierEnabled) {
-            if (fullscreen) {
-                GLES20.glViewport(0, 0, surfaceWidth, surfaceHeight);
-            }
-            else {
-                GLES20.glViewport(viewTransformation.viewOffsetX, viewTransformation.viewOffsetY, viewTransformation.viewWidth, viewTransformation.viewHeight);
-            }
+        ActiveViewportSnapshot snap = activeViewportSnapshot;
+        if (snap == null || snap.viewWidth <= 0 || snap.viewHeight <= 0
+                || snap.regionWidth <= 0 || snap.regionHeight <= 0) return;
+
+        if (viewportNeedsUpdate) {
+            // The shared snapshot is top-left based; OpenGL's viewport origin is bottom-left.
+            int glY = snap.surfaceHeight - snap.viewOffsetY - snap.viewHeight;
+            GLES20.glViewport(snap.viewOffsetX, glY, snap.viewWidth, snap.viewHeight);
             viewportNeedsUpdate = false;
         }
-
-        // Clear the screen before drawing
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
-        // Apply basic transformations and draw windows
-        if (magnifierEnabled) {
-            // Apply magnifier transformations if enabled
-            float pointerX = 0;
-            float pointerY = 0;
-            float magnifierZoom = !screenOffsetYRelativeToCursor ? this.magnifierZoom : 1.0f;
-
-            if (magnifierZoom != 1.0f) {
-                pointerX = Mathf.clamp(xServer.pointer.getX() * magnifierZoom - xServer.screenInfo.width * 0.5f, 0, xServer.screenInfo.width * Math.abs(1.0f - magnifierZoom));
-            }
-
-            if (screenOffsetYRelativeToCursor || magnifierZoom != 1.0f) {
-                float scaleY = magnifierZoom != 1.0f ? Math.abs(1.0f - magnifierZoom) : 0.5f;
-                float offsetY = xServer.screenInfo.height * (screenOffsetYRelativeToCursor ? 0.25f : 0.5f);
-                pointerY = Mathf.clamp(xServer.pointer.getY() * magnifierZoom - offsetY, 0, xServer.screenInfo.height * scaleY);
-            }
-
-            XForm.makeTransform(tmpXForm2, -pointerX, -pointerY, magnifierZoom, magnifierZoom, 0);
-        } else {
-            if (!fullscreen) {
-                int pointerY = 0;
-                if (screenOffsetYRelativeToCursor) {
-                    short halfScreenHeight = (short)(xServer.screenInfo.height / 2);
-                    pointerY = Mathf.clamp(xServer.pointer.getY() - halfScreenHeight / 2, 0, halfScreenHeight);
-                }
-
-                XForm.makeTransform(tmpXForm2, viewTransformation.sceneOffsetX, viewTransformation.sceneOffsetY - pointerY, viewTransformation.sceneScaleX, viewTransformation.sceneScaleY, 0);
-
-                GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
-                GLES20.glScissor(viewTransformation.viewOffsetX, viewTransformation.viewOffsetY, viewTransformation.viewWidth, viewTransformation.viewHeight);
-            } else {
-                XForm.identity(tmpXForm2);
-            }
+        float zoom = magnifierEnabled && !screenOffsetYRelativeToCursor ? magnifierZoom : 1.0f;
+        float panX = 0, panY = 0;
+        if (zoom != 1.0f) {
+            float cursorX = xServer.pointer.getX() - snap.regionX;
+            panX = Mathf.clamp(cursorX * zoom - snap.regionWidth * 0.5f, 0,
+                snap.regionWidth * Math.abs(1.0f - zoom));
         }
-
-        renderWindows();
-
-        // Render cursor if enabled
-        if (cursorVisible) renderCursor();
-
-        // Disable scissor test if magnifier is disabled and not in fullscreen mode
-        if (!magnifierEnabled && !fullscreen) {
-            GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+        if (screenOffsetYRelativeToCursor || zoom != 1.0f) {
+            float cursorY = xServer.pointer.getY() - snap.regionY;
+            float scaleY = zoom != 1.0f ? Math.abs(1.0f - zoom) : 0.5f;
+            float offsetY = snap.regionHeight * (screenOffsetYRelativeToCursor ? 0.25f : 0.5f);
+            panY = Mathf.clamp(cursorY * zoom - offsetY, 0, snap.regionHeight * scaleY);
         }
+        // Shift into active-region coordinates first, then apply the legacy magnifier.
+        XForm.makeTransform(tmpXForm2, -snap.regionX * zoom - panX, -snap.regionY * zoom - panY,
+            zoom, zoom, 0);
 
-        // Apply all the effects using EffectComposer
-        if (effectComposer.hasEffects()) {
-            effectComposer.render();
-        }
+        renderWindows(snap);
+        if (cursorVisible) renderCursor(snap);
+        if (effectComposer.hasEffects()) effectComposer.render();
     }
-
 
     @Override
     public void onMapWindow(Window window) {
@@ -255,19 +395,21 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     @Override
     public void onUpdateWindowGeometry(final Window window, boolean resized) {
-        if (resized) {
-            xServerView.queueEvent(this::updateScene);
-        }
-        else {
-        	xServerView.queueEvent(() -> updateWindowPosition(window));
-        	xServerView.queueEvent(this::updateScene);
-        }
+        xServerView.queueEvent(this::updateScene);
         if (surfaceActive) xServerView.requestRender();
     }
 
     @Override
     public void onUpdateWindowAttributes(Window window, Bitmask mask) {
         if (mask.isSet(WindowAttributes.FLAG_CURSOR) && surfaceActive) xServerView.requestRender();
+    }
+
+    @Override
+    public void onModifyWindowProperty(Window window, Property property) {
+        if (autoFitActiveWindow && property.name == Atom.getId("WM_CLASS") && window.attributes.isMapped()) {
+            xServerView.queueEvent(this::updateScene);
+            if (surfaceActive) xServerView.requestRender();
+        }
     }
 
     @Override
@@ -329,9 +471,9 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
     }
 
-    private void renderWindows() {
+    private void renderWindows(ActiveViewportSnapshot snap) {
         windowMaterial.use();
-        GLES20.glUniform2f(windowMaterial.getUniformLocation("viewSize"), xServer.screenInfo.width, xServer.screenInfo.height);
+        GLES20.glUniform2f(windowMaterial.getUniformLocation("viewSize"), snap.regionWidth, snap.regionHeight);
         quadVertices.bind(windowMaterial.programId);
 
         int nextFrameNum = drawnFrameCount + 1;
@@ -367,9 +509,9 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     }
 
-    private void renderCursor() {
+    private void renderCursor(ActiveViewportSnapshot snap) {
         cursorMaterial.use();
-        GLES20.glUniform2f(cursorMaterial.getUniformLocation("viewSize"), xServer.screenInfo.width, xServer.screenInfo.height);
+        GLES20.glUniform2f(cursorMaterial.getUniformLocation("viewSize"), snap.regionWidth, snap.regionHeight);
         quadVertices.bind(cursorMaterial.programId);
 
         try (XLock lock = xServer.lock(XServer.Lockable.DRAWABLE_MANAGER)) {
@@ -417,21 +559,29 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     }
 
     private void updateScene() {
+        List<WindowRect> windows = new ArrayList<>();
         try (XLock lock = xServer.lock(XServer.Lockable.WINDOW_MANAGER, XServer.Lockable.DRAWABLE_MANAGER)) {
             renderableWindows.clear();
             StringBuilder sb = new StringBuilder();
-            collectRenderableWindows(xServer.windowManager.rootWindow, xServer.windowManager.rootWindow.getX(), xServer.windowManager.rootWindow.getY(), sb);
+            Window root = xServer.windowManager.rootWindow;
+            collectRenderableWindows(root, root.getX(), root.getY(), windows, sb);
             XServerTelemetry.log("GL", "updateScene count=" + renderableWindows.size() + " [" + sb + "]");
+        }
+        ActiveRegion next = computeActiveRegion(windows, xServer.screenInfo.width, xServer.screenInfo.height,
+            autoFitActiveWindow);
+        if (!next.sameAs(activeRegion)) {
+            activeRegion = next;
+            updateActiveViewportSnapshot();
         }
     }
 
-    private void collectRenderableWindows(Window window, int x, int y, StringBuilder sb) {
+    private void collectRenderableWindows(Window window, int x, int y, List<WindowRect> windows, StringBuilder sb) {
         if (!window.attributes.isMapped()) return;
         if (window != xServer.windowManager.rootWindow) {
             boolean viewable = true;
 
-            if (unviewableWMClasses != null) {
-                String wmClass = window.getClassName();
+            String wmClass = window.getClassName();
+            if (unviewableWMClasses != null && wmClass != null) {
                 for (String unviewableWMClass : unviewableWMClasses) {
                     if (wmClass.contains(unviewableWMClass)) {
                         if (window.attributes.isEnabled()) window.disableAllDescendants();
@@ -444,6 +594,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             if (viewable) {
                 Drawable content = window.getContent();
                 renderableWindows.add(new RenderableWindow(content, x, y));
+                if (content != null) windows.add(new WindowRect(x, y, content.width, content.height, wmClass));
                 if (sb.length() > 0) sb.append("; ");
                 sb.append("id=").append(window.id)
                     .append(" name=").append(window.getName())
@@ -461,7 +612,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
 
         for (Window child : window.getChildren()) {
-            collectRenderableWindows(child, child.getX() + x, child.getY() + y, sb);
+            collectRenderableWindows(child, child.getX() + x, child.getY() + y, windows, sb);
         }
     }
 
@@ -469,16 +620,6 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         for (int i = 0; i < renderableWindows.size(); i++) {
             if (renderableWindows.get(i).content == window.getContent()) {
                 renderableWindows.remove(i);
-                break;
-            }
-        }
-    }
-
-    private void updateWindowPosition(Window window) {
-        for (RenderableWindow renderableWindow : renderableWindows) {
-            if (renderableWindow.content == window.getContent()) {
-                renderableWindow.rootX = window.getRootX();
-                renderableWindow.rootY = window.getRootY();
                 break;
             }
         }

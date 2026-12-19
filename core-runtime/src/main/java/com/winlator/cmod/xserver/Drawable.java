@@ -20,12 +20,17 @@ public class Drawable extends XResource {
     private Callback<Drawable> onDestroyListener;
     public final Object renderLock = new Object();
 
-    static {
-        System.loadLibrary("winlator");
+    private static final class NativeLibrary {
+        static {
+            System.loadLibrary("winlator");
+        }
+
+        private static void ensureLoaded() {}
     }
 
     public Drawable(int id, int width, int height, Visual visual) {
         super(id);
+        NativeLibrary.ensureLoaded();
         this.width = (short)width;
         this.height = (short)height;
         this.visual = visual;
@@ -120,11 +125,29 @@ public class Drawable extends XResource {
         copyArea(srcX, srcY, dstX, dstY, width, height, drawable, GraphicsContext.Function.COPY);
     }
 
+    /** Intersects the same pixel offsets in both drawables, keeping source and destination aligned. */
+    public static int[] clipCopyArea(int srcX, int srcY, int dstX, int dstY, int width, int height,
+                                     int srcWidth, int srcHeight, int dstWidth, int dstHeight) {
+        long left = Math.max(0L, Math.max(-(long)srcX, -(long)dstX));
+        long top = Math.max(0L, Math.max(-(long)srcY, -(long)dstY));
+        long right = Math.min(width, Math.min((long)srcWidth - srcX, (long)dstWidth - dstX));
+        long bottom = Math.min(height, Math.min((long)srcHeight - srcY, (long)dstHeight - dstY));
+        if (right <= left || bottom <= top) return null;
+
+        return new int[] {(int)(srcX + left), (int)(srcY + top), (int)(dstX + left), (int)(dstY + top),
+                          (int)(right - left), (int)(bottom - top)};
+    }
+
     public void copyArea(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable, GraphicsContext.Function gcFunction) {
-        dstX = (short)Mathf.clamp(dstX, 0, this.width-1);
-        dstY = (short)Mathf.clamp(dstY, 0, this.height-1);
-        if ((dstX + width) > this.width) width = (short)(this.width - dstX);
-        if ((dstY + height) > this.height) height = (short)(this.height - dstY);
+        int[] area = clipCopyArea(srcX, srcY, dstX, dstY, width, height,
+                                 drawable.width, drawable.height, this.width, this.height);
+        if (area == null) return;
+        srcX = (short)area[0];
+        srcY = (short)area[1];
+        dstX = (short)area[2];
+        dstY = (short)area[3];
+        width = (short)area[4];
+        height = (short)area[5];
 
         if (gcFunction == GraphicsContext.Function.COPY) {
             copyArea(srcX, srcY, dstX, dstY, width, height, drawable.getStride(), this.getStride(), drawable.data, this.data);
