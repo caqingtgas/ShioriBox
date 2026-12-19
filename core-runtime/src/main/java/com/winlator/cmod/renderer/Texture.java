@@ -1,5 +1,7 @@
 package com.winlator.cmod.renderer;
 
+import android.opengl.EGL14;
+import android.opengl.EGLContext;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
 
@@ -121,11 +123,18 @@ public class Texture {
     }
 
     public void destroy() {
-        if (textureId > 0) {
-            int[] textureIds = new int[]{textureId};
-            GLES20.glDeleteTextures(textureIds.length, textureIds, 0);
-            textureId = 0;
+        int id = textureId;
+        textureId = 0;
+        if (id == 0) return;
+
+        EGLContext context = EGL14.eglGetCurrentContext();
+        if (context != null && context != EGL14.EGL_NO_CONTEXT) {
+            deleteTexture(id);
         }
+    }
+
+    protected void deleteTexture(int id) {
+        GLES20.glDeleteTextures(1, new int[]{id}, 0);
     }
 
     protected void generateTextureId() {

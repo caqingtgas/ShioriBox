@@ -27,6 +27,7 @@ public class WindowAttributes {
     private BackingStore backingStore = BackingStore.NOT_USEFUL;
     private BitGravity bitGravity = BitGravity.CENTER;
     private Cursor cursor;
+    private int colormap = 0; // CopyFromParent
     private Bitmask doNotPropagateMask = new Bitmask(0);
     private Bitmask eventMask = new Bitmask(0);
     private boolean mapped = false;
@@ -60,6 +61,15 @@ public class WindowAttributes {
     public Cursor getCursor() {
         Window parent = window.getParent();
         return cursor == null && parent != null ? parent.attributes.getCursor() : cursor;
+    }
+
+    public void setColormap(int colormap) {
+        this.colormap = colormap;
+    }
+
+    public int getColormap() {
+        Window parent = window.getParent();
+        return colormap != 0 ? colormap : (parent != null ? parent.attributes.getColormap() : 0);
     }
 
     public Bitmask getEventMask() {
@@ -146,10 +156,12 @@ public class WindowAttributes {
                 case FLAG_CURSOR:
                     cursor = client.xServer.cursorManager.getCursor(inputStream.readInt());
                     break;
+                case FLAG_COLORMAP:
+                    colormap = inputStream.readInt();
+                    break;
                 case FLAG_BACKGROUND_PIXMAP:
                 case FLAG_BORDER_PIXMAP:
                 case FLAG_BORDER_PIXEL:
-                case FLAG_COLORMAP:
                     inputStream.skip(4);
                     break;
             }

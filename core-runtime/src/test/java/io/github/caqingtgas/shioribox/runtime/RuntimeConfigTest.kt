@@ -1,8 +1,10 @@
 package io.github.caqingtgas.shioribox.runtime
 
 import com.winlator.cmod.core.XServerTelemetry
+import com.winlator.cmod.renderer.Texture
 import com.winlator.cmod.xconnector.XOutputStream
 import com.winlator.cmod.xserver.PixmapManager
+import com.winlator.cmod.xserver.Window
 import com.winlator.cmod.xserver.events.ShmCompletion
 import com.winlator.cmod.xserver.extensions.MITSHMExtension
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
@@ -339,6 +341,43 @@ class RuntimeConfigTest {
         assertNotNull(v24)
         assertNotNull(v32)
         assertEquals(v32!!.id, v24!!.id)
+    }
+
+    @Test
+    fun windowColormapInheritsDefaultAndChildCanOverrideIt() {
+        val root = Window(1, null, 0, 0, 640, 480, null)
+        val child = Window(2, null, 0, 0, 320, 240, null)
+        val defaultColormap = 3
+        root.attributes.colormap = defaultColormap
+        root.addChild(child)
+
+        assertEquals(defaultColormap, child.attributes.colormap)
+
+        child.attributes.colormap = 4
+        assertEquals(4, child.attributes.colormap)
+        assertEquals(defaultColormap, root.attributes.colormap)
+
+        child.attributes.colormap = 0
+        assertEquals(defaultColormap, child.attributes.colormap)
+    }
+
+    @Test
+    fun textureDestroyWithoutCurrentEglContextClearsIdWithoutDeleting() {
+        val texture = object : Texture() {
+            init {
+                textureId = 42
+            }
+
+            override fun deleteTexture(id: Int) {
+                fail("Attempted to delete GL texture $id without a current EGL context")
+            }
+        }
+
+        assertTrue(texture.isAllocated)
+        texture.destroy()
+
+        assertEquals(0, texture.textureId)
+        assertFalse(texture.isAllocated)
     }
 
     @Test

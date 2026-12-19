@@ -42,10 +42,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -145,6 +148,7 @@ class VnGameActivity : ComponentActivity() {
                         touchView?.updateGestureConfig(updated)
                     },
                     onToggleSoftKeyboard = { showSoftKeyboard() },
+                    onDismissLaunchBanner = { isLaunchingState.value = false },
                     onSafeExit = { stopAndFinish() },
                     onApplyRepairAndRetry = { action -> handleRepairAction(gameId, action) },
                     onExportDiagnostic = { exportDiagnostic(crashOutcomeState.value?.sessionId ?: "launch-err") },
@@ -181,8 +185,30 @@ class VnGameActivity : ComponentActivity() {
                             request = request,
                             surfaceHost = view,
                             onLogLine = { line ->
-                                if (line.contains("wineboot", ignoreCase = true)) {
-                                    runOnUiThread { launchBannerState.value = "正在初始化容器配置…" }
+                                val nextStage = when {
+                                    line.contains("wineboot", ignoreCase = true) ->
+                                        "正在初始化 Wine 容器…"
+                                    line.contains("DXVK:", ignoreCase = true) ||
+                                        line.contains("winevulkan", ignoreCase = true) ->
+                                        "正在初始化图形驱动（DXVK / Vulkan）…"
+                                    line.contains("UnityMemory", ignoreCase = true) ||
+                                        line.contains("UnityPlayer", ignoreCase = true) ->
+                                        "正在加载 Unity 引擎与脚本（首次加载约需 15–25 秒）…"
+                                    line.contains("Assembly-CSharp", ignoreCase = true) ->
+                                        "即将进入游戏画面…"
+                                    line.contains("zink", ignoreCase = true) ->
+                                        "正在初始化 Mesa Zink 图形层…"
+                                    line.contains("--type=renderer", ignoreCase = true) ||
+                                        line.contains("--type=gpu-process", ignoreCase = true) ->
+                                        "正在拉起前端渲染进程，请稍候…"
+                                    else -> null
+                                }
+                                if (nextStage != null) {
+                                    runOnUiThread {
+                                        if (isLaunchingState.value) {
+                                            launchBannerState.value = nextStage
+                                        }
+                                    }
                                 }
                             },
                             onStage = { stage ->
@@ -239,7 +265,9 @@ class VnGameActivity : ComponentActivity() {
                 }
 
                 view.attachSession(session)
-                view.postDelayed({ isLaunchingState.value = false }, 6000L)
+                // Keep the non-blocking loading pill alive until a real viewable game window maps
+                // (Unity/Electron often take 15-25s on first boot); only auto-hide as a 45s safety fallback.
+                view.postDelayed({ isLaunchingState.value = false }, 45_000L)
             } finally {
                 launchInProgress.set(false)
             }
@@ -363,6 +391,7 @@ private fun VnGameScreen(
     onSendSpace: () -> Unit,
     onTogglePrecision: () -> Unit,
     onToggleSoftKeyboard: () -> Unit,
+    onDismissLaunchBanner: () -> Unit,
     onSafeExit: () -> Unit,
     onApplyRepairAndRetry: (RepairActionType) -> Unit,
     onExportDiagnostic: () -> Unit,
@@ -382,7 +411,17 @@ private fun VnGameScreen(
             modifier = Modifier.fillMaxSize(),
         )
 
-        // 启动过渡轻遮罩
+        // 启动过渡轻遮罩（不阻挡游戏画面交互，实时显示耗时并随真实窗口映射自动收起，也可点按手动收起）
+        var elapsedSec by remember(isLaunching) { mutableIntStateOf(0) }
+        LaunchedEffect(isLaunching) {
+            if (isLaunching) {
+                elapsedSec = 0
+                while (true) {
+                    delay(1_000L)
+                    elapsedSec++
+                }
+            }
+        }
         AnimatedVisibility(
             visible = isLaunching,
             enter = fadeIn(),
@@ -390,6 +429,7 @@ private fun VnGameScreen(
             modifier = Modifier.align(Alignment.Center),
         ) {
             Surface(
+                onClick = onDismissLaunchBanner,
                 color = Color(0xCC161820),
                 shape = RoundedCornerShape(20.dp),
             ) {
@@ -403,11 +443,20 @@ private fun VnGameScreen(
                         strokeWidth = 2.5.dp,
                         color = MaterialTheme.colorScheme.primary,
                     )
-                    Text(
-                        text = launchBanner,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = Color(0xFFF1EDE6),
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = launchBanner,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = Color(0xFFF1EDE6),
+                        )
+                        if (elapsedSec >= 2) {
+                            Text(
+                                text = "仍在后台加载中 · 已耗时 ${elapsedSec}s（点此可隐藏提示）",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFFA9A39A),
+                            )
+                        }
+                    }
                 }
             }
         }

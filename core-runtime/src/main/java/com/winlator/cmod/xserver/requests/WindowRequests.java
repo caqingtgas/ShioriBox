@@ -2,9 +2,11 @@ package com.winlator.cmod.xserver.requests;
 
 import static com.winlator.cmod.xserver.XClientRequestHandler.RESPONSE_CODE_SUCCESS;
 
+import com.winlator.cmod.core.XServerTelemetry;
 import com.winlator.cmod.xconnector.XInputStream;
 import com.winlator.cmod.xconnector.XOutputStream;
 import com.winlator.cmod.xconnector.XStreamLock;
+import com.winlator.cmod.xserver.Atom;
 import com.winlator.cmod.xserver.Drawable;
 import com.winlator.cmod.xserver.Bitmask;
 import com.winlator.cmod.xserver.WindowAttributes;
@@ -26,6 +28,7 @@ import com.winlator.cmod.xserver.events.RawEvent;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public abstract class WindowRequests {
     public static void createWindow(XClient client, XInputStream inputStream, XOutputStream outputStream) throws XRequestError {
@@ -75,7 +78,7 @@ public abstract class WindowRequests {
             outputStream.writeByte((byte)1);
             outputStream.writeByte((byte)window.getMapState().ordinal());
             outputStream.writeByte((byte)(window.attributes.isOverrideRedirect() ? 1 : 0));
-            outputStream.writeInt(0);
+            outputStream.writeInt(window.isInputOutput() ? window.attributes.getColormap() : 0);
             outputStream.writeInt(window.getAllEventMasks().getBits());
             outputStream.writeInt(client.getEventMaskForWindow(window).getBits());
             outputStream.writeShort((short)window.attributes.getDoNotPropagateMask().getBits());
@@ -159,11 +162,25 @@ public abstract class WindowRequests {
         client.xServer.windowManager.unmapWindow(window);
     }
 
-    public static void changeProperty(XClient client, XInputStream inputStream, XOutputStream outputStream) throws XRequestError {
+    public static void changeProperty(XClient client, XInputStream inputStream, XOutputStream outputStream,
+                                      AtomicInteger badWindowCount) throws XRequestError {
         Property.Mode mode = Property.Mode.values()[client.getRequestData()];
         int windowId = inputStream.readInt();
         Window window = client.xServer.windowManager.getWindow(windowId);
-        if (window == null) throw new BadWindow(windowId);
+        if (window == null) {
+            // The input buffer can also hold the start of the next request.
+            if (client.getRemainingRequestLength() >= Integer.BYTES && inputStream.available() >= Integer.BYTES) {
+                int atom = inputStream.readInt();
+                int count = badWindowCount.incrementAndGet();
+                if (count <= 30 || count % 50 == 0) {
+                    String atomName = Atom.isValid(atom) ? Atom.getName(atom) : "unknown";
+                    XServerTelemetry.log("X11-ERR", "changeProperty BadWindow winId=0x" + Integer.toHexString(windowId) +
+                        " atom=" + atom + "(" + atomName + ") clientBase=0x" + Integer.toHexString(client.resourceIDBase) +
+                        " seq=" + (client.getSequenceNumber() & 0xFFFF));
+                }
+            }
+            throw new BadWindow(windowId);
+        }
 
         int atom = inputStream.readInt();
         int type = inputStream.readInt();

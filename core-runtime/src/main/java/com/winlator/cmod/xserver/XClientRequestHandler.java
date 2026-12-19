@@ -30,7 +30,9 @@ public class XClientRequestHandler implements RequestHandler {
     public static final byte RESPONSE_CODE_ERROR = 0;
     public static final byte RESPONSE_CODE_SUCCESS = 1;
     public static final int MAX_REQUEST_LENGTH = 65535;
-    private static final AtomicInteger xRequestErrorCount = new AtomicInteger(0);
+    private final AtomicInteger xRequestErrorCount = new AtomicInteger();
+    private final AtomicInteger changePropertyBadWindowCount = new AtomicInteger();
+    private final AtomicInteger extensionQueryCount = new AtomicInteger();
 
     @Override
     public boolean handleRequest(Client client) throws IOException {
@@ -82,7 +84,7 @@ public class XClientRequestHandler implements RequestHandler {
             Visual rootVisual = client.xServer.windowManager.rootWindow.getContent().visual;
 
             outputStream.writeInt(client.xServer.windowManager.rootWindow.id);
-            outputStream.writeInt(0);
+            outputStream.writeInt(client.xServer.windowManager.defaultColormap);
             outputStream.writeInt(0xffffff);
             outputStream.writeInt(0x000000);
             outputStream.writeInt(client.xServer.windowManager.rootWindow.getAllEventMasks().getBits());
@@ -245,7 +247,7 @@ public class XClientRequestHandler implements RequestHandler {
                     break;
                 case ClientOpcodes.CHANGE_PROPERTY:
                     try (XLock lock = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER)) {
-                        WindowRequests.changeProperty(client, inputStream, outputStream);
+                        WindowRequests.changeProperty(client, inputStream, outputStream, changePropertyBadWindowCount);
                     }
                     break;
                 case ClientOpcodes.DELETE_PROPERTY:
@@ -407,7 +409,7 @@ public class XClientRequestHandler implements RequestHandler {
                     }
                     break;
                 case ClientOpcodes.QUERY_EXTENSION:
-                    ExtensionRequests.queryExtension(client, inputStream, outputStream);
+                    ExtensionRequests.queryExtension(client, inputStream, outputStream, extensionQueryCount.incrementAndGet());
                     break;
                 case ClientOpcodes.GET_KEYBOARD_MAPPING:
                     try (XLock lock = client.xServer.lock(XServer.Lockable.INPUT_DEVICE)) {
@@ -475,7 +477,9 @@ public class XClientRequestHandler implements RequestHandler {
             if (errCount <= 30 || errCount % 50 == 0) {
                 XServerTelemetry.log("X11-ERR", "XRequestError " + e.getClass().getSimpleName() +
                     " opcode=" + (opcode & 0xFF) + " data=" + (requestData & 0xFF) +
-                    " (#" + errCount + ")");
+                    " badData=0x" + Integer.toHexString(e.getData()) +
+                    " clientBase=0x" + Integer.toHexString(client.resourceIDBase) +
+                    " seq=" + (client.getSequenceNumber() & 0xFFFF) + " (#" + errCount + ")");
             }
             client.skipRequest();
             e.sendError(client, opcode);

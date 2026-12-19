@@ -93,6 +93,16 @@ class CrashDoctorTest {
     }
 
     @Test
+    fun detectsEnigmaVirtualBoxPackerSignatureInLogs() {
+        val log = """
+            0024:warn:module:LdrGetProcedureAddress "ZwExtendSection" (ordinal 0) not found in L"C:\windows\system32\ntdll.dll"
+            0024:warn:module:LdrGetProcedureAddress "ZwQueryDirectoryFileEx" (ordinal 0) not found in L"C:\windows\system32\ntdll.dll"
+        """.trimIndent()
+        val findings = CrashDoctorEngine.diagnose(log, context.copy(detectedDisabledHookDlls = emptyList()))
+        assertTrue(findings.any { it.ruleId == "enigma-virtual-box" })
+    }
+
+    @Test
     fun diagnosticZipKeepsUsefulMetadataButScrubsPrivatePathsAndUnapprovedFields() {
         val game = "/storage/emulated/0/My Private Folder/SecretGame"
         val log = """

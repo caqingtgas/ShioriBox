@@ -31,6 +31,7 @@ import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import io.github.caqingtgas.shioribox.core.pe.PeInspector
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -345,15 +346,17 @@ class ShioriLaunchOrchestrator(
         env["ALSA_PLUGIN_DIR"] = File(imageFsRoot, "usr/lib/alsa-lib").absolutePath
 
         if (request.verboseDiagnostics) {
-            // Full X-Ray diagnostics: capture X11/GLX/Vulkan/D3D/module/loaddll/media/font warnings + per-session Vulkan wrapper & Mesa logs
-            env["WINEDEBUG"] = "err+all,warn+x11drv,warn+wgl,warn+d3d,warn+vulkan,warn+module,warn+loaddll,warn+dshow,warn+quartz,warn+font,fixme-all"
+            // Balanced X-Ray diagnostics: keep all error channels + X11/WGL/D3D/Vulkan/loaddll/media/font
+            // while omitting ultra-spammy `warn+module` (1000+ Unity AOT probes) and `BOX64_LOG=1` (40 lines/spawn)
+            // that previously added several seconds of boot latency.
+            env["WINEDEBUG"] = "err+all,warn+x11drv,warn+wgl,warn+d3d,warn+vulkan,warn+loaddll,warn+dshow,warn+quartz,warn+font,fixme-all"
             val shortId = sessionId.take(8).replace(Regex("[^a-zA-Z0-9_-]"), "_")
             val wrapperLogFile = File(logsDir, "vulkan_wrapper_$shortId.log")
             env["WRAPPER_LOG_LEVEL"] = "info"
             env["WRAPPER_LOG_FILE"] = wrapperLogFile.absolutePath
             env["MESA_DEBUG"] = "1"
             env["LIBGL_DEBUG"] = "verbose"
-            env["BOX64_LOG"] = "1"
+            env["BOX64_LOG"] = "0"
             env["BOX64_DYNAREC_MISSING"] = "1"
         } else {
             env["WINEDEBUG"] = "err+module,err+dshow,err+seh,fixme-all"
@@ -584,7 +587,17 @@ class ShioriLaunchOrchestrator(
             logFile = File(logsDir, "session_${sessionId.take(8)}.log")
             startedAtMs = System.currentTimeMillis()
 
-            onStage("正在拉起 Wine 与《${request.gameTitle}》…")
+            val isEvb = PeInspector.isEnigmaVirtualBox(request.executableFile.canonicalFile)
+            if (isEvb) {
+                LauncherLogger.info(
+                    logsDir,
+                    "Launch",
+                    "Detected Enigma Virtual Box section in ${request.executableFile.name}; may hang under Wine WoW64",
+                )
+                onStage("检测到 Enigma 单文件封包（WoW64 下可能黑屏，建议用原版主程序或 evbunpack 解包）…")
+            } else {
+                onStage("正在拉起 Wine 与《${request.gameTitle}》…")
+            }
             val pb = ProcessBuilder(plan.command)
                 .directory(plan.workingDir)
                 .redirectErrorStream(true)
@@ -650,27 +663,39 @@ class ShioriLaunchOrchestrator(
                     writer.flush()
 
                     val lineTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
+                    var lastFlushMs = System.currentTimeMillis()
+                    var linesSinceFlush = 0
                     BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                         while (true) {
                             val line = reader.readLine() ?: break
-                            val ts = lineTimeFmt.format(Date())
+                            val nowMs = System.currentTimeMillis()
+                            val ts = lineTimeFmt.format(Date(nowMs))
                             writer.write("[")
                             writer.write(ts)
                             writer.write("] ")
                             writer.write(line)
                             writer.newLine()
-                            writer.flush()
+                            linesSinceFlush++
+                            val urgent = line.contains(":err:") ||
+                                line.contains("DXVK", ignoreCase = true) ||
+                                line.contains("Vulkan", ignoreCase = true)
+                            if (urgent || linesSinceFlush >= 16 || nowMs - lastFlushMs >= 250L) {
+                                writer.flush()
+                                lastFlushMs = nowMs
+                                linesSinceFlush = 0
+                            }
                             if (logSnippet.length < 65_536) {
                                 logSnippet.append(line).append('\n')
                             }
                             onLogLine(line)
                         }
                     }
+                    LauncherLogger.info(logsDir, "Monitor", "Session $shortId stdout EOF (alive=${process.isAlive})")
                 }
             } catch (t: Throwable) {
-                if (!stopped.get()) {
+                if (!stopped.get() && terminalReason.get() == null) {
                     logSnippet.append("ShioriBox launcher error: ").append(t.message).append('\n')
-                    LauncherLogger.error(logsDir, "Monitor", "Session ${sessionId.take(8)} stream error: ${t.message}", t)
+                    LauncherLogger.error(logsDir, "Monitor", "Session $shortId stream error: ${t.message}", t)
                 } else {
                     LauncherLogger.info(
                         logsDir,
@@ -685,8 +710,14 @@ class ShioriLaunchOrchestrator(
                 val userStopped = finalReason != "PROCESS_EXITED"
 
                 exitCode = runCatching {
-                    if (!process.waitFor(2, TimeUnit.SECONDS)) {
-                        terminateProcessBounded(process)
+                    val exitedInTime = process.waitFor(2, TimeUnit.SECONDS)
+                    if (!exitedInTime) {
+                        LauncherLogger.info(
+                            logsDir,
+                            "Monitor",
+                            "Session $shortId still alive 2s after EOF (reason=$finalReason); escalating termination",
+                        )
+                        terminateProcessBounded(process, logsDir, "monitor-eof-timeout:$shortId")
                     }
                     process.exitValue()
                 }.getOrDefault(-1)
@@ -770,7 +801,7 @@ class ShioriLaunchOrchestrator(
                 terminalReason.compareAndSet(null, reason)
                 LauncherLogger.info(logsDir, "Session", "stopGracefully session=$shortId reason=$reason")
                 XServerTelemetry.logForSession(shortId, "Session", "stopGracefully session=$shortId reason=$reason")
-                terminateProcessBounded(process)
+                terminateProcessBounded(process, logsDir, "stopGracefully:$reason:$shortId")
                 cleanupServicesOnce()
             }
         }
@@ -809,11 +840,17 @@ class ShioriLaunchOrchestrator(
         }
     }
 
-    private fun terminateProcessBounded(process: Process) {
+    private fun terminateProcessBounded(
+        process: Process,
+        logsDir: File? = null,
+        caller: String = "rollback",
+    ) {
         runCatching {
             if (process.isAlive) {
+                logsDir?.let { LauncherLogger.info(it, "Terminate", "Sending SIGTERM ($caller)") }
                 process.destroy()
                 if (!process.waitFor(1000, TimeUnit.MILLISECONDS)) {
+                    logsDir?.let { LauncherLogger.info(it, "Terminate", "SIGTERM timed out after 1000ms; escalating to SIGKILL ($caller)") }
                     process.destroyForcibly()
                     process.waitFor(600, TimeUnit.MILLISECONDS)
                 }

@@ -2,6 +2,7 @@ package com.winlator.cmod.xserver;
 
 import android.util.SparseArray;
 
+import com.winlator.cmod.core.XServerTelemetry;
 import com.winlator.cmod.xconnector.XInputStream;
 import com.winlator.cmod.xserver.errors.BadIdChoice;
 import com.winlator.cmod.xserver.errors.BadMatch;
@@ -22,6 +23,7 @@ import java.util.List;
 public class WindowManager extends XResourceManager {
     public enum FocusRevertTo {NONE, POINTER_ROOT, PARENT}
     public final Window rootWindow;
+    public final int defaultColormap;
     private final SparseArray<Window> windows = new SparseArray<>();
     public final DrawableManager drawableManager;
     private Window focusedWindow;
@@ -49,8 +51,10 @@ public class WindowManager extends XResourceManager {
     public WindowManager(ScreenInfo screenInfo, DrawableManager drawableManager) {
         this.drawableManager = drawableManager;
         int id = IDGenerator.generate();
+        defaultColormap = IDGenerator.generate();
         Drawable drawable = drawableManager.createDrawable(id, screenInfo.width, screenInfo.height, drawableManager.getVisual());
         rootWindow = new Window(id, drawable, 0, 0, screenInfo.width, screenInfo.height, null);
+        rootWindow.attributes.setColormap(defaultColormap);
         rootWindow.attributes.setMapped(true);
         windows.put(id, rootWindow);
     }
@@ -100,7 +104,11 @@ public class WindowManager extends XResourceManager {
                 window.sendEvent(Event.EXPOSURE, new Expose(window));
                 triggerOnMapWindow(window);
             }
-            else parent.sendEvent(Event.SUBSTRUCTURE_REDIRECT, new MapRequest(parent, window));
+            else {
+                XServerTelemetry.log("X11-WM", "mapWindow -> MapRequest winId=" + window.id + " parentId=" + parent.id +
+                    " geom=(" + window.getX() + "," + window.getY() + "," + window.getWidth() + "x" + window.getHeight() + ")");
+                parent.sendEvent(Event.SUBSTRUCTURE_REDIRECT, new MapRequest(parent, window));
+            }
         }
     }
 

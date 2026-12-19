@@ -106,6 +106,9 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
                 val listener = object : WindowManager.OnWindowModificationListener {
                     private fun isRealGameWindow(window: Window): Boolean {
                         if (window == xServer.windowManager.rootWindow) return false
+                        if (!window.attributes.isMapped() || window.getMapState() != Window.MapState.VIEWABLE) {
+                            return false
+                        }
                         if (window.width <= 16 || window.height <= 16) return false
                         val cls = window.className.orEmpty()
                         if (cls.contains("explorer.exe", ignoreCase = true)) return false

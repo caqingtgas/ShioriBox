@@ -3,6 +3,7 @@ package com.winlator.cmod.xserver;
 import android.util.SparseArray;
 
 import com.winlator.cmod.core.Callback;
+import com.winlator.cmod.renderer.GLRenderer;
 import com.winlator.cmod.renderer.Texture;
 
 public class DrawableManager extends XResourceManager implements XResourceManager.OnResourceLifecycleListener {
@@ -54,8 +55,13 @@ public class DrawableManager extends XResourceManager implements XResourceManage
         }
 
         final Texture texture = drawable.getTexture();
-        if (texture != null && xServer.getRenderer() != null && xServer.getRenderer().xServerView != null) {
-            xServer.getRenderer().xServerView.queueEvent(texture::destroy);
+        GLRenderer renderer = xServer.getRenderer();
+        if (texture != null) {
+            if (renderer != null && renderer.isSurfaceActive() && renderer.xServerView != null) {
+                renderer.xServerView.queueEvent(texture::destroy);
+            } else {
+                texture.destroy();
+            }
         }
 
         Callback<Drawable> onDestroyListener = drawable.getOnDestroyListener();

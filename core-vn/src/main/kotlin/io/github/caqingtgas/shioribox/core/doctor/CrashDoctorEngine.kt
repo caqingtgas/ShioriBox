@@ -19,6 +19,7 @@ object CrashDoctorEngine {
     private val x86 = Regex("""(?i)\b(?:i[3-6]86|x86(?![_-]?64)|32[- ]?bit|win32|wow64|PE32(?!\+))\b""")
     private val translator = Regex("""(?i)\b(?:ARM64EC|FEX(?:Core)?|WOWBox64|STATUS_INVALID_IMAGE_FORMAT|c000007b)\b""")
     private val prefixCoreMissing = Regex("""(?i)(?:could not load kernel32\.dll|init_wow64 could not load)""")
+    private val enigmaVirtualBox = Regex("""(?i)\b(?:ZwExtendSection|ZwQueryDirectoryFileEx|Enigma Virtual Box)\b""")
 
     fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
         if (context.terminatedByUser) return emptyList()
@@ -40,6 +41,16 @@ object CrashDoctorEngine {
             find("wine-prefix-incomplete", DiagnosisSeverity.HIGH, "Wine 容器系统目录尚未完整初始化",
                 "缺少核心系统 DLL（如 kernel32 / wow64）。请回到「底座」页点击初始化容器或重装 Proton 引擎后再试。",
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+        }
+        if (context.exitCode != 0 &&
+            logText.contains("ZwExtendSection", ignoreCase = true) &&
+            (logText.contains("ZwQueryDirectoryFileEx", ignoreCase = true) || logText.contains("ZwCreateProcessEx", ignoreCase = true))
+        ) {
+            firstEvidence { enigmaVirtualBox.containsMatchIn(it) }?.let { line ->
+                find("enigma-virtual-box", DiagnosisSeverity.HIGH, "检测到 Enigma Virtual Box 单文件封包",
+                    "此类单文件整合汉化补丁通过底层 NT 钩子虚拟化文件，在 Wine WoW64 下极易卡死黑屏。建议改用同目录未封包的原版主程序，或在电脑上用开源工具 evbunpack 解出补丁文件后运行。",
+                    "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+            }
         }
         firstEvidence { vc.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
             val dll = vc.find(abbreviateMiddle(line, LINE_SCAN_LIMIT))?.value.orEmpty()

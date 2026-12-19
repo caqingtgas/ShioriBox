@@ -113,6 +113,10 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             viewTransformation.viewWidth + "x" + viewTransformation.viewHeight + ") aspect=" + viewTransformation.aspect);
     }
 
+    public boolean isSurfaceActive() {
+        return surfaceActive;
+    }
+
     public void onSurfaceDetached() {
         surfaceActive = false;
         XServerTelemetry.log("GL", "onSurfaceDetached");

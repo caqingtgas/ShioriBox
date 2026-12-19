@@ -19,6 +19,44 @@ object PeInspector {
 
     fun inspect(bytes: ByteArray): PeInspectionResult = guarded { parse(ByteSource(bytes)) }
 
+    /**
+     * Lightweight COFF section-name check for Enigma Virtual Box single-file containers (`.enigma1` / `.enigma2`),
+     * tolerating the overlapping virtual RVA ranges that cause strict PE import validation to reject EVB executables.
+     */
+    fun isEnigmaVirtualBox(file: File): Boolean = runCatching {
+        if (!file.isFile || file.length() < 128L) return false
+        RandomAccessFile(file, "r").use { raf ->
+            val dos = ByteArray(64)
+            raf.readFully(dos)
+            if (dos.u16(0) != 0x5a4d) return false
+            val peOffset = dos.u32(0x3c)
+            if (peOffset < 64L || peOffset + 24L > raf.length()) return false
+            raf.seek(peOffset)
+            val coff = ByteArray(24)
+            raf.readFully(coff)
+            if (coff.u32(0) != 0x4550L) return false
+            val sectionCount = coff.u16(6)
+            val optionalSize = coff.u16(20)
+            if (sectionCount !in 1..96 || optionalSize < 2) return false
+            val tableOffset = peOffset + 24L + optionalSize.toLong()
+            val tableSize = sectionCount * 40
+            if (tableOffset + tableSize > raf.length()) return false
+            raf.seek(tableOffset)
+            val table = ByteArray(tableSize)
+            raf.readFully(table)
+            for (i in 0 until sectionCount) {
+                val base = i * 40
+                var len = 0
+                while (len < 8 && table[base + len].toInt() != 0) len++
+                val name = String(table, base, len, Charsets.US_ASCII).lowercase(Locale.ROOT)
+                if (name.startsWith(".enigma") || name == "enigma1" || name == "enigma2") {
+                    return true
+                }
+            }
+            false
+        }
+    }.getOrDefault(false)
+
     private inline fun guarded(block: () -> PeInspectionResult): PeInspectionResult = try {
         block()
     } catch (e: MalformedPe) {
