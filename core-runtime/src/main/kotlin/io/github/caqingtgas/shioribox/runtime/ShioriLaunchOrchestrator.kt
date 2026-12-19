@@ -29,6 +29,7 @@ import io.github.caqingtgas.shioribox.core.locale.FontConfigGenerator
 import io.github.caqingtgas.shioribox.core.locale.RegValueType
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
+import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
@@ -107,6 +108,7 @@ internal class LauncherHandoff(private val quietNanos: Long = TimeUnit.MILLISECO
 private data class PreparedRuntimeLaunch(
     val plan: PreparedLaunchPlan,
     val signature: WarmServerSignature,
+    val safeResolution: String,
     val reusedIdentity: WineProcessIdentity?,
     val windowsExePath: String,
 )
@@ -133,6 +135,16 @@ class ShioriLaunchOrchestrator(
         private var warmExpiry: ScheduledFuture<*>? = null
         private const val WARM_IDLE_SECONDS = 180L
         private const val WARM_READY_TIMEOUT_MS = 600L
+        private val BOX64_COMPATIBILITY_DYNAREC_ENV = mapOf(
+            "BOX64_DYNAREC_SAFEFLAGS" to "2",
+            "BOX64_DYNAREC_STRONGMEM" to "1",
+            "BOX64_DYNAREC_BIGBLOCK" to "1",
+            "BOX64_DYNAREC_FASTNAN" to "1",
+            "BOX64_DYNAREC_FASTROUND" to "0",
+            "BOX64_DYNAREC_X87DOUBLE" to "1",
+            "BOX64_DYNAREC_CALLRET" to "1",
+            "BOX64_DYNAREC_WAIT" to "1",
+        )
         private val warmExpiryExecutor = ScheduledThreadPoolExecutor(1) { work ->
             Thread(work, "shioribox-wine-expiry").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
@@ -336,9 +348,38 @@ class ShioriLaunchOrchestrator(
             if (isDxvk(renderer)) {
                 env["DXVK_ASYNC"] = "1"
                 env["DXVK_GPLASYNCCACHE"] = "1"
+                // Keep both names in a single token: the wrapper splits the live environment value on commas.
+                env["WRAPPER_EXTENSION_BLACKLIST"] = "VK_EXT_swapchain_maintenance1;VK_KHR_present_id"
             }
-            if (verboseDiagnostics) env["WRAPPER_LOG_LEVEL"] = "debug"
+            if (verboseDiagnostics) env["WRAPPER_LOG_LEVEL"] = "info,error"
         }
+
+        internal fun safeLaunchResolution(resolution: String): String =
+            resolution.takeIf { Regex("^\\d{3,4}x\\d{3,4}$").matches(it) } ?: "1280x720"
+
+        internal fun buildWarmServerSignature(
+            request: VnLaunchRequest,
+            useArm64Ec: Boolean,
+            effectiveLocale: GameLocale,
+            effectiveRenderer: RendererBackend,
+            safeResolution: String,
+            cdRomDir: File?,
+            rendererRegistryPatches: List<WineRegistryEntry>,
+            runtimeRevision: List<String>,
+        ): WarmServerSignature = WarmServerSignature(
+            useArm64Ec = useArm64Ec,
+            locale = effectiveLocale,
+            effectiveRenderer = effectiveRenderer,
+            virtualDesktop = request.virtualDesktop,
+            virtualDesktopResolution = safeResolution.takeIf { request.virtualDesktop },
+            mountVirtualCdRom = request.mountVirtualCdRom,
+            cdRomDirPath = cdRomDir?.path,
+            rendererRegistryPatches = rendererRegistryPatches,
+            runtimeRevision = runtimeRevision,
+        )
+
+        internal fun wineServerPrestartEnvironment(gameEnvironment: Map<String, String>): Map<String, String> =
+            gameEnvironment + BOX64_COMPATIBILITY_DYNAREC_ENV
 
         internal fun chromiumSoftwareLaunchArgs(
             request: VnLaunchRequest,
@@ -510,7 +551,7 @@ class ShioriLaunchOrchestrator(
         val fontCacheDir = File(imageFsRoot, "usr/var/cache/fontconfig")
         val wrapperCacheDir = File(imageFsRoot, "usr/var/cache")
         val effectiveLocale = CjkProfileGenerator.resolveEffectiveLocale(request.locale)
-        val safeResolution = request.resolution.takeIf { Regex("^\\d{3,4}x\\d{3,4}$").matches(it) } ?: "1280x720"
+        val safeResolution = safeLaunchResolution(request.resolution)
         val cdRomDir = gameDirCanon.takeIf { request.mountVirtualCdRom }
 
         onStage("校验容器与 Wine 系统运行库…")
@@ -575,10 +616,8 @@ class ShioriLaunchOrchestrator(
             effectiveRenderer, dxvkFiles.summary, request.hookDllCandidates,
             request.disabledHookDlls, request.videoSafeMode,
         )
-        val signature = WarmServerSignature(
-            useArm64Ec, effectiveLocale, effectiveRenderer, request.virtualDesktop, safeResolution,
-            request.mountVirtualCdRom, cdRomDir?.path, request.videoSafeMode,
-            translatorPreset = request.translatorPreset,
+        val signature = buildWarmServerSignature(
+            request, useArm64Ec, effectiveLocale, effectiveRenderer, safeResolution, cdRomDir,
             rendererRegistryPatches = rendererOverrides.registryPatches,
             runtimeRevision = buildList {
                 add(warmRevision(wineBin))
@@ -593,14 +632,27 @@ class ShioriLaunchOrchestrator(
             },
         )
         val saved = synchronized(sessionStateLock) { warmServer.takeUnless { resetWarmOnExit } }
-        val live = if (saved != null && saved.container == container && saved.expiresAtNanos > System.nanoTime() &&
+        val expired = saved != null && saved.expiresAtNanos <= System.nanoTime()
+        val live = if (saved != null && saved.container == container && !expired &&
             signature == saved.signature
         ) currentWineScope(container).findServer() else null
-        val warmHit = signature.canReuse(saved?.signature, live != null && live == saved?.identity) &&
+        val registryReady = signature.canReuse(saved?.signature, live != null && live == saved?.identity) &&
             Files.isRegularFile(userReg.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-            Files.isRegularFile(systemReg.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-            cdRomMappingMatches(winePrefix, cdRomDir)
+            Files.isRegularFile(systemReg.toPath(), LinkOption.NOFOLLOW_LINKS)
+        val warmHit = registryReady && cdRomMappingMatches(winePrefix, cdRomDir)
         if (!warmHit) {
+            if (saved != null) {
+                val changedFields = signature.changedFields(saved.signature)
+                val reason = when {
+                    changedFields.isNotEmpty() -> "signature changed: ${changedFields.joinToString()}"
+                    saved.container != container -> "container changed"
+                    expired -> "expired"
+                    live != saved.identity -> "process exited or changed"
+                    !registryReady -> "prefix registry missing or invalid"
+                    else -> "cdrom mismatch"
+                }
+                LauncherLogger.info(logsDir, "WarmServer", "Warm miss: $reason")
+            }
             check(discardWarmServer(container, logsDir)) { CLEANUP_NOT_CONFIRMED }
             runtimeManager.ensurePrefixBootstrappedBlocking(preferArm64Ec = useArm64Ec, patchDefaultLocale = false)
             onStage("写入 CJK 字体映射与区域注册表…")
@@ -792,16 +844,7 @@ class ShioriLaunchOrchestrator(
                 env["BOX64_DYNAREC_WAIT"] = "0"
             }
 
-            TranslatorPreset.COMPATIBILITY -> {
-                env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
-                env["BOX64_DYNAREC_STRONGMEM"] = "1"
-                env["BOX64_DYNAREC_BIGBLOCK"] = "1"
-                env["BOX64_DYNAREC_FASTNAN"] = "1"
-                env["BOX64_DYNAREC_FASTROUND"] = "0"
-                env["BOX64_DYNAREC_X87DOUBLE"] = "1"
-                env["BOX64_DYNAREC_CALLRET"] = "1"
-                env["BOX64_DYNAREC_WAIT"] = "1"
-            }
+            TranslatorPreset.COMPATIBILITY -> env.putAll(BOX64_COMPATIBILITY_DYNAREC_ENV)
 
             TranslatorPreset.PERFORMANCE -> {
                 env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
@@ -851,6 +894,7 @@ class ShioriLaunchOrchestrator(
                 warmServerReused = warmHit,
             ),
             signature = signature,
+            safeResolution = safeResolution,
             reusedIdentity = live.takeIf { warmHit },
             windowsExePath = windowsExePath,
         )
@@ -984,7 +1028,7 @@ class ShioriLaunchOrchestrator(
                 shortSessionId,
                 request.gameTitle,
             )
-            val screenInfo = runCatching { ScreenInfo(prepared.signature.resolution) }.getOrDefault(ScreenInfo(1280, 720))
+            val screenInfo = runCatching { ScreenInfo(prepared.safeResolution) }.getOrDefault(ScreenInfo(1280, 720))
             xServer = XServer(screenInfo)
             xServer.windowManager.addOnWindowModificationListener(object : WindowManager.OnWindowModificationListener {
                 override fun onMapWindow(window: Window) {
@@ -1571,7 +1615,7 @@ class ShioriLaunchOrchestrator(
                 .directory(plan.workingDir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(output))
-                .apply { environment().putAll(plan.environment) }
+                .apply { environment().putAll(wineServerPrestartEnvironment(plan.environment)) }
                 .start()
             if (process.waitFor(WARM_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS) && process.exitValue() == 0) {
                 LauncherLogger.info(logsDir, "WarmServer", "Prestarted wineserver (persistence ${WARM_IDLE_SECONDS}s)")

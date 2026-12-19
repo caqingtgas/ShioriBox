@@ -208,6 +208,24 @@ class CrashDoctorTest {
     }
 
     @Test
+    fun diagnosticZipKeepsTheFirstSixtyFourLogsInCallerOrder() {
+        val zipFile = temp.resolve("diag-order.zip").toFile()
+        val names = listOf("zz-pinned.log") + (69 downTo 1).map { "session_$it.log" }
+        val logs = names.associateWith { "contents of $it" }
+        DiagnosticBundleBuilder.createSanitizedZip(zipFile, "recent", "{}", logs, null)
+        ZipFile(zipFile).use { zip ->
+            val entries = zip.entries().toList()
+            assertEquals("metadata.json", entries.first().name)
+            val contents = entries.drop(1).map { entry ->
+                assertTrue(entry.name.startsWith("logs/"))
+                zip.getInputStream(entry).bufferedReader().use { it.readText() }
+            }
+            // The default export may anonymize the labels; verify the actual payload sequence and limit.
+            assertEquals(names.take(64).map(logs::getValue), contents)
+        }
+    }
+
+    @Test
     fun diagnosticZipRawDebugModePreservesExactPathsAndFilenames() {
         val zipFile = temp.resolve("diag-raw.zip").toFile()
         DiagnosticBundleBuilder.createSanitizedZip(

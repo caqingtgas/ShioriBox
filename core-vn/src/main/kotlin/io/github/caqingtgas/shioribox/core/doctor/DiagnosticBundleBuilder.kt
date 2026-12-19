@@ -20,7 +20,7 @@ object DiagnosticBundleBuilder {
     const val MAX_TOTAL_LOG_BYTES: Long = 32L * 1024L * 1024L
     const val MAX_RETENTION_DAYS: Int = 7
     private const val DAY_MS = 24L * 60 * 60 * 1000
-    private const val MAX_EXPORTED_LOGS = 32
+    private const val MAX_EXPORTED_LOGS = 64
     private const val MAX_LOG_CHARS = 4 * 1024 * 1024
     private const val MAX_METADATA_CHARS = 128 * 1024
     private val fileName = Regex("[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}")
@@ -70,7 +70,7 @@ object DiagnosticBundleBuilder {
                 add("metadata.json", metadata)
                 var remaining = (MAX_TOTAL_LOG_BYTES - metadata.size).toInt()
                 val seenNames = hashSetOf<String>()
-                for ((i, log) in rawLogs.entries.sortedBy { it.key }.take(MAX_EXPORTED_LOGS).withIndex()) {
+                for ((i, log) in rawLogs.entries.take(MAX_EXPORTED_LOGS).withIndex()) {
                     if (remaining == 0) break
                     // Supplied labels are not paths to files; only package the supplied text.
                     val label = if (!sanitizePaths) {

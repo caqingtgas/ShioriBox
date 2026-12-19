@@ -592,18 +592,28 @@ class GameLibraryRepository(
             if (shortReqId.isNotBlank()) {
                 selectedPerSession.addAll(allLogFiles.filter { it.name.contains(shortReqId, ignoreCase = true) })
             }
-            selectedPerSession.addAll(allLogFiles.filter { it.name.startsWith("session_") }.take(8))
-            selectedPerSession.addAll(allLogFiles.filter { it.name.startsWith("xserver_") }.take(8))
-            selectedPerSession.addAll(allLogFiles.filter { it.name.startsWith("vulkan_wrapper_") }.take(8))
-            selectedPerSession.addAll(allLogFiles.filterNot { it in selectedPerSession }.take(2))
+            // Keep main session logs separate from *_wineserver.log so tiny wineserver startup logs never crowd out game sessions.
+            selectedPerSession.addAll(
+                allLogFiles.filter { it.name.startsWith("session_") && !it.name.endsWith("_wineserver.log") }.take(10),
+            )
+            selectedPerSession.addAll(allLogFiles.filter { it.name.startsWith("xserver_") }.take(10))
+            selectedPerSession.addAll(allLogFiles.filter { it.name.startsWith("vulkan_wrapper_") }.take(10))
+            selectedPerSession.addAll(
+                allLogFiles.filter { it.name.startsWith("session_") && it.name.endsWith("_wineserver.log") }.take(4),
+            )
+            selectedPerSession.addAll(allLogFiles.filterNot { it in selectedPerSession }.take(4))
+
+            if (rawDebugMode) {
+                // Insert snapshot and logcat early so they always stay pinned ahead of older per-session logs.
+                collected["env_snapshot.txt"] = buildEnvironmentSnapshot()
+                collected["logcat.log"] = captureProcessLogcat()
+                collectLatestUnityPlayerLog()?.let { (label, content) ->
+                    collected[label] = content
+                }
+            }
 
             for (f in selectedPerSession) {
                 collected[f.name] = runCatching { f.readText() }.getOrDefault("")
-            }
-
-            if (rawDebugMode) {
-                collected["logcat.log"] = captureProcessLogcat()
-                collected["env_snapshot.txt"] = buildEnvironmentSnapshot()
             }
 
             val status = runtimeManager.getStatus()
@@ -742,5 +752,53 @@ class GameLibraryRepository(
                 }
             }
         }
+
+        appendLine("=== system.reg [Software\\\\Wine\\\\Drives] ===")
+        val systemReg = File(winePrefix, "system.reg")
+        if (systemReg.isFile) {
+            runCatching {
+                var capture = false
+                systemReg.useLines { seq ->
+                    for (line in seq) {
+                        if (line.startsWith("[")) {
+                            capture = line.contains("Software\\\\Wine\\\\Drives]", ignoreCase = true)
+                        }
+                        if (capture) appendLine("  $line")
+                    }
+                }
+            }
+        }
     }
+
+    private fun collectLatestUnityPlayerLog(): Pair<String, String>? = runCatching {
+        val usersDir = File(runtimeManager.getPrefixDir(), ".wine/drive_c/users")
+        if (!usersDir.isDirectory) return@runCatching null
+        val candidates = mutableListOf<File>()
+        usersDir.listFiles()?.forEach { userDir ->
+            val localLow = File(userDir, "AppData/LocalLow")
+            if (!localLow.isDirectory) return@forEach
+            localLow.listFiles()?.forEach { vendorDir ->
+                if (!vendorDir.isDirectory) return@forEach
+                vendorDir.listFiles()?.forEach { productDir ->
+                    if (!productDir.isDirectory) return@forEach
+                    val playerLog = File(productDir, "Player.log")
+                    if (Files.isRegularFile(playerLog.toPath(), LinkOption.NOFOLLOW_LINKS) && playerLog.length() > 0L) {
+                        candidates.add(playerLog)
+                    }
+                }
+            }
+        }
+        val latest = candidates.maxByOrNull { it.lastModified() } ?: return@runCatching null
+        val maxBytes = 256 * 1024
+        val content = java.io.RandomAccessFile(latest, "r").use { raf ->
+            val len = raf.length()
+            val toRead = minOf(len, maxBytes.toLong()).toInt()
+            if (len > toRead) raf.seek(len - toRead)
+            val buf = ByteArray(toRead)
+            raf.readFully(buf)
+            val prefix = "# Unity Player.log: ${latest.parentFile?.parentFile?.name}/${latest.parentFile?.name}/Player.log (${len}B)\n"
+            prefix + buf.toString(Charsets.UTF_8)
+        }
+        "unity_player.log" to content
+    }.getOrNull()
 }

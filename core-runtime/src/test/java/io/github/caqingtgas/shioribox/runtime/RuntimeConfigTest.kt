@@ -6,6 +6,7 @@ import com.winlator.cmod.renderer.Texture
 import com.winlator.cmod.xconnector.XOutputStream
 import com.winlator.cmod.xserver.Drawable
 import com.winlator.cmod.xserver.PixmapManager
+import com.winlator.cmod.xserver.ScreenInfo
 import com.winlator.cmod.xserver.Visual
 import com.winlator.cmod.xserver.Window
 import com.winlator.cmod.xserver.errors.BadMatch
@@ -820,7 +821,7 @@ class RuntimeConfigTest {
     @Test
     fun warmServerRequiresALiveServerAndAnUnchangedSignature() {
         val sig = WarmServerSignature(false, GameLocale.JA_JP, RendererBackend.DXVK_SAREK, false,
-            "1280x720", false, null, false)
+            null, false, null)
         assertTrue(sig.canReuse(sig.copy(), true))
         assertFalse(sig.canReuse(sig, false))
         assertFalse(sig.canReuse(null, true))
@@ -829,11 +830,65 @@ class RuntimeConfigTest {
         for (changed in listOf(
             sig.copy(useArm64Ec = true), sig.copy(locale = GameLocale.ZH_CN),
             sig.copy(effectiveRenderer = RendererBackend.WINED3D),
-            sig.copy(virtualDesktop = true), sig.copy(resolution = "1920x1080"),
-            mounted, sig.copy(videoSafeMode = true), sig.copy(translatorPreset = TranslatorPreset.CONSERVATIVE),
+            sig.copy(virtualDesktop = true, virtualDesktopResolution = "1920x1080"), mounted,
             sig.copy(runtimeRevision = listOf("new component")),
         )) assertFalse(changed.canReuse(sig, true))
         assertFalse(mounted.copy(cdRomDirPath = "/games/b").canReuse(mounted, true))
+        assertEquals(listOf("mountVirtualCdRom", "cdRomDirPath"), mounted.changedFields(sig))
+    }
+
+    @Test
+    fun warmServerIgnoresPerGameSettingsButKeepsTheNonDesktopScreenSize() {
+        val gameDir = tempFolder.newFolder("warm-signature")
+        val original = VnLaunchRequest(
+            "warm", "Warm", gameDir, File(gameDir, "game.exe"), GameLocale.JA_JP, WineRuntimeMode.WOW64_BOX64,
+            RendererBackend.DXVK_MODERN, VulkanDriverMode.SYSTEM, TranslatorPreset.COMPATIBILITY,
+            emptyList(), emptySet(), false,
+        ).copy(virtualDesktop = false, resolution = "1280x720")
+        val staged = setOf("d3d11.dll", "dxgi.dll")
+        fun signature(request: VnLaunchRequest): WarmServerSignature {
+            val overrides = ShioriLaunchOrchestrator.buildRendererDllOverrides(
+                request.renderer, DxvkStageSummary(staged, staged), request.hookDllCandidates,
+                request.disabledHookDlls, request.videoSafeMode,
+            )
+            return ShioriLaunchOrchestrator.buildWarmServerSignature(
+                request, false, request.locale, request.renderer,
+                ShioriLaunchOrchestrator.safeLaunchResolution(request.resolution), null, overrides.registryPatches, emptyList(),
+            )
+        }
+        val originalSignature = signature(original)
+        val smaller = original.copy(resolution = "800x600")
+        assertNull(originalSignature.virtualDesktopResolution)
+        for (request in listOf(
+            smaller, original.copy(videoSafeMode = !original.videoSafeMode),
+            original.copy(translatorPreset = TranslatorPreset.PERFORMANCE),
+        )) assertTrue(signature(request).canReuse(originalSignature, true))
+
+        val safeResolution = ShioriLaunchOrchestrator.safeLaunchResolution(smaller.resolution)
+        assertEquals("800x600", safeResolution)
+        val screen = ScreenInfo(safeResolution)
+        assertEquals(800, screen.width.toInt())
+        assertEquals(600, screen.height.toInt())
+        val desktop = signature(original.copy(virtualDesktop = true))
+        val smallerDesktop = signature(smaller.copy(virtualDesktop = true))
+        assertEquals("800x600", smallerDesktop.virtualDesktopResolution)
+        assertFalse(smallerDesktop.canReuse(desktop, true))
+        assertEquals(listOf("virtualDesktopResolution"), smallerDesktop.changedFields(desktop))
+    }
+
+    @Test
+    fun prestartedWineServerUsesFixedBox64SettingsWithoutChangingTheGameEnvironment() {
+        val gameEnv = mapOf("WINEPREFIX" to "/prefix", "BOX64_DYNAREC_STRONGMEM" to "0", "BOX64_DYNAREC_FASTROUND" to "1")
+        assertEquals(
+            mapOf(
+                "WINEPREFIX" to "/prefix", "BOX64_DYNAREC_SAFEFLAGS" to "2", "BOX64_DYNAREC_STRONGMEM" to "1",
+                "BOX64_DYNAREC_BIGBLOCK" to "1", "BOX64_DYNAREC_FASTNAN" to "1", "BOX64_DYNAREC_FASTROUND" to "0",
+                "BOX64_DYNAREC_X87DOUBLE" to "1", "BOX64_DYNAREC_CALLRET" to "1", "BOX64_DYNAREC_WAIT" to "1",
+            ),
+            ShioriLaunchOrchestrator.wineServerPrestartEnvironment(gameEnv),
+        )
+        assertEquals("0", gameEnv["BOX64_DYNAREC_STRONGMEM"])
+        assertEquals("1", gameEnv["BOX64_DYNAREC_FASTROUND"])
     }
 
     @Test
@@ -945,12 +1000,22 @@ class RuntimeConfigTest {
         val explicit = "$overrides;winemenubuilder.exe=b"
         assertEquals(explicit, ShioriLaunchOrchestrator.withMenuBuilderDisabled(explicit))
 
-        val env = mutableMapOf("KEEP" to "1")
-        ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(env, request.renderer, true)
-        assertEquals(mapOf("KEEP" to "1", "DXVK_ASYNC" to "1", "DXVK_GPLASYNCCACHE" to "1", "WRAPPER_LOG_LEVEL" to "debug"), env)
+        val expectedDxvkEnv = mapOf(
+            "KEEP" to "1", "DXVK_ASYNC" to "1", "DXVK_GPLASYNCCACHE" to "1",
+            "WRAPPER_EXTENSION_BLACKLIST" to "VK_EXT_swapchain_maintenance1;VK_KHR_present_id",
+        )
+        for (renderer in listOf(RendererBackend.DXVK_MODERN, RendererBackend.DXVK_SAREK)) {
+            val env = mutableMapOf("KEEP" to "1")
+            ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(env, renderer, false)
+            assertEquals(expectedDxvkEnv, env)
+            ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(env, renderer, true)
+            assertEquals(expectedDxvkEnv + ("WRAPPER_LOG_LEVEL" to "info,error"), env)
+        }
         val nativeEnv = mutableMapOf<String, String>()
         ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(nativeEnv, RendererBackend.WINED3D, false)
         assertTrue(nativeEnv.isEmpty())
+        ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(nativeEnv, RendererBackend.WINED3D, true)
+        assertEquals(mapOf("WRAPPER_LOG_LEVEL" to "info,error"), nativeEnv)
     }
 
     private fun assertRegion(region: GLRenderer.ActiveRegion, rect: List<Int>, fitted: Boolean) {

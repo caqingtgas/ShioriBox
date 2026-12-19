@@ -8,8 +8,8 @@ import android.system.OsConstants
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
-import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import java.io.File
+import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
@@ -20,21 +20,32 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 internal data class WarmServerSignature(
     val useArm64Ec: Boolean,
     val locale: GameLocale,
     val effectiveRenderer: RendererBackend,
     val virtualDesktop: Boolean,
-    val resolution: String,
+    val virtualDesktopResolution: String?,
     val mountVirtualCdRom: Boolean,
     val cdRomDirPath: String?,
-    val videoSafeMode: Boolean,
-    val translatorPreset: TranslatorPreset = TranslatorPreset.COMPATIBILITY,
     val rendererRegistryPatches: List<WineRegistryEntry> = emptyList(),
     val runtimeRevision: List<String> = emptyList(),
 ) {
     fun canReuse(previous: WarmServerSignature?, serverAlive: Boolean): Boolean = serverAlive && this == previous
+
+    fun changedFields(previous: WarmServerSignature): List<String> = buildList {
+        if (useArm64Ec != previous.useArm64Ec) add("useArm64Ec")
+        if (locale != previous.locale) add("locale")
+        if (effectiveRenderer != previous.effectiveRenderer) add("effectiveRenderer")
+        if (virtualDesktop != previous.virtualDesktop) add("virtualDesktop")
+        if (virtualDesktopResolution != previous.virtualDesktopResolution) add("virtualDesktopResolution")
+        if (mountVirtualCdRom != previous.mountVirtualCdRom) add("mountVirtualCdRom")
+        if (cdRomDirPath != previous.cdRomDirPath) add("cdRomDirPath")
+        if (rendererRegistryPatches != previous.rendererRegistryPatches) add("rendererRegistryPatches")
+        if (runtimeRevision != previous.runtimeRevision) add("runtimeRevision")
+    }
 }
 
 internal data class WineContainer(
@@ -64,6 +75,7 @@ internal class WineProcessScope(
     private val myPid: Int = AndroidProcess.myPid(),
     private val myUid: Int = AndroidProcess.myUid(),
     private val uidOf: (File) -> Int = { Os.stat(it.absolutePath).st_uid },
+    private val signalProcess: (Int, Int) -> Unit = { pid, signal -> Os.kill(pid, signal) },
 ) {
     private data class WineProcess(
         val identity: WineProcessIdentity,
@@ -148,7 +160,7 @@ internal class WineProcessScope(
             val process = observed.stateOf { true }
             result = when {
                 process == WineStopState.RUNNING || lock == WineStopState.RUNNING -> WineStopState.RUNNING
-                process == WineStopState.STOPPED && lock == WineStopState.STOPPED && commandChecked -> WineStopState.STOPPED
+                process == WineStopState.STOPPED && lock == WineStopState.STOPPED -> WineStopState.STOPPED
                 else -> WineStopState.UNCONFIRMED
             }
             // In particular this requires findServer()'s snapshot to have no live server PID
@@ -169,12 +181,11 @@ internal class WineProcessScope(
 
     private fun runKill(candidate: WineContainer, deadline: Long, logsDir: File): Int? {
         if (!candidate.wineServerBin.isFile || (!candidate.useArm64Ec && !candidate.box64Bin.isFile)) return null
-        val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtMost(900L)
+        val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtMost(1_200L)
         if (remaining <= 0) return null
         return try {
             val process = ProcessBuilder(candidate.serverCommand("-k"))
                 .redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.to(File("/dev/null")))
                 .apply {
                     environment()["HOME"] = candidate.prefixRoot.absolutePath
                     environment()["WINEPREFIX"] = candidate.winePrefix.absolutePath
@@ -183,21 +194,41 @@ internal class WineProcessScope(
                     environment()["BOX64_NOBANNER"] = "1"
                     environment()["BOX64_NORCFILES"] = "1"
                 }.start()
-            try {
-                if (!process.waitFor(remaining, TimeUnit.MILLISECONDS)) {
-                    LauncherLogger.info(logsDir, "Cleanup", "wineserver -k timed out (ARM64EC=${candidate.useArm64Ec})")
-                    null
-                } else {
-                    process.exitValue().also {
-                        LauncherLogger.info(logsDir, "Cleanup", "wineserver -k exit=$it (ARM64EC=${candidate.useArm64Ec})")
+            val output = StringBuilder(KILL_OUTPUT_CHARS)
+            // Drain stdout/stderr even after the capture is full so a noisy child cannot fill its pipe and stall.
+            val drain = thread(isDaemon = true, name = "wineserver-k-output") {
+                try {
+                    process.inputStream.reader(Charsets.UTF_8).use { stream ->
+                        val buffer = CharArray(1024)
+                        while (true) {
+                            val count = stream.read(buffer)
+                            if (count < 0) break
+                            synchronized(output) {
+                                val keep = minOf(count, KILL_OUTPUT_CHARS - output.length)
+                                if (keep > 0) output.append(buffer, 0, keep)
+                            }
+                        }
                     }
+                } catch (_: IOException) {
+                    // Forcing the command to exit may close its pipe while it is being read.
                 }
+            }
+            val exit = try {
+                if (process.waitFor(remaining, TimeUnit.MILLISECONDS)) process.exitValue() else null
             } finally {
                 if (process.isAlive) {
                     process.destroyForcibly()
                     process.waitFor(100, TimeUnit.MILLISECONDS)
                 }
+                drain.join(100)
             }
+            val status = exit?.let { "exit=$it" } ?: "timed out"
+            val detail = if (exit != 0) {
+                synchronized(output) { output.toString() }.replace(Regex("[\\r\\n]+"), " ").trim()
+                    .takeIf { it.isNotEmpty() }?.let { ": $it" }.orEmpty()
+            } else ""
+            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k $status (ARM64EC=${candidate.useArm64Ec})$detail")
+            exit
         } catch (interrupted: InterruptedException) {
             throw interrupted
         } catch (failure: Exception) {
@@ -253,7 +284,7 @@ internal class WineProcessScope(
     }
 
     private fun sendSignal(target: WineProcessIdentity, signal: Int) {
-        if (runCatching { readIdentity(target.pid) }.getOrNull() == target) runCatching { Os.kill(target.pid, signal) }
+        if (runCatching { readIdentity(target.pid) }.getOrNull() == target) runCatching { signalProcess(target.pid, signal) }
     }
 
     private fun waitForExit(targets: List<WineProcessIdentity>, timeoutMs: Long) {
@@ -354,6 +385,8 @@ internal class WineProcessScope(
         setOf(absolutePath, runCatching { canonicalPath }.getOrDefault(absolutePath))
 
     internal companion object {
+        private const val KILL_OUTPUT_CHARS = 512
+
         fun sessionStartTicks(): Long? = runCatching {
             val ticksPerSecond = Os.sysconf(OsConstants._SC_CLK_TCK).takeIf { it > 0 } ?: return null
             SystemClock.elapsedRealtime() * ticksPerSecond / 1000L

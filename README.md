@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/Release-v0.2.1-5B8DEF.svg?style=flat-square" alt="Release: v0.2.1" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/Release-v0.2.2-5B8DEF.svg?style=flat-square" alt="Release: v0.2.2" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.1`（启动提速、Unity/X11 加固、虚拟光驱与全量前端精修 · 待真机覆盖升级验真；稳定真机验真基线：`v0.1.5` / `v0.2.0`）**  
-> 本版在保留并进一步强化全链路诊断能力的前提下，完成四大专项落地：智能温热 `wineserver`（`--persistent=180`）签名复用与零损冷启提速、X11 `SyncExtension` 单客户端异步 `AwaitFence` + `Present` `QUERY_CAPABILITIES` + Unity 非独占窗口与 `DXVK_ASYNC`/`WRAPPER_LOG_LEVEL=debug` 排障加固、合规标准 Wine 虚拟光驱（`E:`，`Room v2→v3` 无损迁移与归属保护）、以及全量前端 UI/UX 对比度与窄屏单行排版精修（根治暗色主题顶栏字几乎看不见与按钮换行挤压）。服务端全量单元测试 **109/109 通过**、9 个 ARM64 `.so` 全部满足 16 KiB 页对齐与 `GNU_RELRO` 隔离，已通过跨三模块独立只读复核闭环。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.2`（`v0.2.1` 真机实测根因热修版 · 待真机覆写验真；稳定真机验真基线：`v0.1.5` / `v0.2.0`）**  
+> 本版基于 `v0.2.1` 真机诊断包与底座 `libvulkan_wrapper.so` 实测反汇编结果，一举解决三项关键问题：消除跨游戏切换时 `WarmWineServer.stopAll` 的 `UNCONFIRMED` 误报并扩大温热 `wineserver` 复用命中面、通过单令牌分号黑名单 `VK_EXT_swapchain_maintenance1;VK_KHR_present_id` 根治 Adreno 735 `vkCreateDevice` `NULL pNext` 回退（攻克 Unity + DXVK 2.4.1 黑屏）、将 `WRAPPER_LOG_LEVEL` 修正为包装器真实识别的 `info,error` 并把诊断 ZIP 扩容至 64 份保序导出（自动附带 Unity `Player.log` 与 `Drives` 快照）。服务端全量单元测试 **115/115 通过**、9 个 ARM64 `.so` 全部满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 
