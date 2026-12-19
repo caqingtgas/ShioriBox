@@ -41,7 +41,7 @@
    - 自动扫描游戏目录与 Windows 标准用户目录 5 类存档落点，一键打包标准 `.vnsave.zip`（含 SHA-256 清单、防 Zip Slip 路径穿越与导入前自动回滚备份），手机与安卓平板间无缝同步进度。
 5. **典雅藏书阁双端界面与视觉小说原生触控**
    - 基于 Kotlin + Jetpack Compose + Material 3 `WindowSizeClass`，手机端流畅书架 + 底部抽屉，正常日用安卓平板自动切换 `NavigationRail` + 多列藏书网格 + 右侧常驻详情配置面板；
-   - 默认 **Direct Touch（指哪点哪）**、双指轻点右键菜单、双指上下滑动滚轮翻回想、空白区长按 `Ctrl` 快进、边缘可折叠极简悬浮胶囊，并原生透传平板外接蓝牙键盘、鼠标与触控笔。
+   - 默认 **Direct Touch（指哪点哪）**、双指轻点右键菜单、双指上下滑动滚轮翻回想、空白区长按 `Ctrl` 快进、边缘可折叠低干扰悬浮胶囊，并原生透传平板外接蓝牙键盘、鼠标与触控笔。
 
 ---
 
@@ -52,7 +52,7 @@ flowchart TB
     subgraph App[":app · Kotlin + Jetpack Compose + Material 3 + Room"]
         Bookshelf["双端藏书阁书架（手机 / 安卓平板自适应）"]
         Detail["零术语单游戏配置 & 跨设备存档管家"]
-        GameUI["全屏沉浸游玩页 · 极简悬浮胶囊 · 闪退诊断卡"]
+        GameUI["全屏沉浸游玩页 · 低干扰悬浮胶囊 · 闪退诊断卡"]
     end
 
     subgraph CoreVN[":core-vn · 纯 JVM 智能核心（100% 服务端 JUnit 单测）"]
