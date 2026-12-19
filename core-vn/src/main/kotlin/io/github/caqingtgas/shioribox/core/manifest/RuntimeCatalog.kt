@@ -35,6 +35,18 @@ object RuntimeCatalog {
             "2114616740833aebe8cf36a8406a3086db973b2fd389a25102f6ff5c4281d653", 3_653_712L, "MIT", "wcp"
         ),
         RuntimeComponentSpec(
+            id = "fexcore-2605",
+            type = RuntimeComponentType.FEXCORE,
+            displayNameZh = "FEXCore 2605 ARM64EC 转译库",
+            version = "2605",
+            requiredForMvp = false,
+            urls = listOf("https://raw.githubusercontent.com/utkarshdalal/GameNative/2ff40e1829e9002b90af8fc2a211ec580a62446d/app/src/main/assets/fexcore/fexcore-2605.tzst"),
+            expectedSha256 = "2de0a0502190bfc96e62f1f9a252dec9cd81b59c3fbda763dfc5bea812afd437",
+            approxSizeBytes = 1_544_380L,
+            licenseSpdx = "MIT",
+            archiveFormat = "tar-zst",
+        ),
+        RuntimeComponentSpec(
             "noto-sans-cjk", RuntimeComponentType.FONT_CJK, "Noto Sans CJK 全字形字体", "Sans 2.004", true,
             listOf(
                 "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTC/NotoSansCJK-Regular.ttc",

@@ -16,6 +16,38 @@ class CjkRegistryTest {
     @TempDir lateinit var temp: Path
 
     @Test
+    fun arm64EcFexPatchesSetAndReplaceBothWow64DefaultValues() {
+        val amd64 = """[Software\\Microsoft\\Wow64\\amd64]"""
+        val x86 = """[Software\\Microsoft\\Wow64\\x86]"""
+        val armValue = "@=\"libarm64ecfex.dll\""
+        val wowValue = "@=\"libwow64fex.dll\""
+        val existing = """
+            WINE REGISTRY Version 2
+
+            $amd64 123
+            @="old-amd64.dll"
+            "untouched"="keep"
+
+            $x86 123
+            @="old-x86.dll"
+        """.trimIndent() + "\n"
+        val patches = CjkProfileGenerator.buildArm64EcFexPatches()
+        for (input in listOf("", existing)) {
+            val patched = WineRegistryPatcher.patchContent(input, patches)
+            val lines = patched.lineSequence().toList()
+            fun sectionDefault(section: String): String {
+                val header = lines.indexOfFirst { it == section || it.startsWith("$section ") }
+                assertTrue(header >= 0, "Missing $section")
+                return lines.drop(header + 1).takeWhile { !it.startsWith("[") }.single { it.startsWith("@=") }
+            }
+            assertEquals(armValue, sectionDefault(amd64))
+            assertEquals(wowValue, sectionDefault(x86))
+            if (input.isNotEmpty()) assertTrue("\"untouched\"=\"keep\"" in lines)
+            assertEquals(patched, WineRegistryPatcher.patchContent(patched, patches))
+        }
+    }
+
+    @Test
     fun virtualCdRomPatchAddsAndRemovesOnlyTheEEntry() {
         val enabled = CjkProfileGenerator.buildVirtualCdRomPatches(true)
         val disabled = CjkProfileGenerator.buildVirtualCdRomPatches(false)

@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/Release-v0.2.3-5B8DEF.svg?style=flat-square" alt="Release: v0.2.3" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.4"><img src="https://img.shields.io/badge/Release-v0.2.4-5B8DEF.svg?style=flat-square" alt="Release: v0.2.4" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.3`（Unity Mono 渲染线程破局与快速切换热修版 · 待真机覆写验真；稳定真机验真基线：`v0.1.5` / `v0.2.0` / `v0.2.2`）**  
-> 本版基于 `v0.2.2` 真机实测（已验证跨游戏一次点进零报错与 Adreno 735 零 `NULL pNext` 错误）新采集的 Unity `Player.log`：针对 Unity 2021+ Mono 在 Box64 多线程渲染下停在 `Initialized touch support` 的卡点，自动注入 `-force-gfx-direct -force-d3d11-singlethread` 并应用 Unity/Mono 安全 Box64 参数（`BIGBLOCK=0`、`CALLRET=0`、`STRONGMEM=1`、`WEAKBARRIER=1`）；同时将切配置停机命令改为 `wineserver -k9` 以免除 1.2 秒无头服务等待超时。服务端全量单元测试 **115/115 通过**、9 个 ARM64 `.so` 全部满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.4`（完整打通 Proton Wine 11.0-7 ARM64EC + FEXCore 2605 版 · 待真机覆写验真；稳定真机验真基线：`v0.1.5` / `v0.2.0` / `v0.2.3`）**  
+> 本版基于 `v0.2.3` 真机实测（已验证 `wineserver -k9` 108ms 秒切、经典游戏 4.8–5.1s 秒进，并经 WineD3D 对照确认 64 位 Unity Mono 卡点位于 64 位 Box64 转译层）：修复 `Proton Wine 11.0-7 ARM64EC` 中 `bin/wine -> ../lib/wine/aarch64-unix/wine` 相对软链被误拒的安装校验问题；在组件目录新增 MIT 开源、SHA-256 校验的 **`FEXCore 2605`**（`libarm64ecfex.dll` + `libwow64fex.dll`，1.54 MB）；完整打通 `system32` 展开、`system.reg` `[Software\Microsoft\Wow64\amd64|x86]` 注册、`HODLL`/`FEX_MONOHACKS=1`/`FEX_SMC_CHECKS=mtrack` 注入以及 Proton 10.0-4 ↔ 11.0-7 互切时的软链自清理。服务端全量单元测试 **120/120 通过**、9 个 ARM64 `.so` 全部满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

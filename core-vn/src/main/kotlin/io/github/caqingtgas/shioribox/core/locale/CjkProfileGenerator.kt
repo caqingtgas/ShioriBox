@@ -66,6 +66,11 @@ object CjkProfileGenerator {
         }
     }
 
+    fun buildArm64EcFexPatches(): List<WineRegistryEntry> = listOf(
+        WineRegistryEntry("Software\\Microsoft\\Wow64\\amd64", "", "libarm64ecfex.dll"),
+        WineRegistryEntry("Software\\Microsoft\\Wow64\\x86", "", "libwow64fex.dll"),
+    )
+
     fun buildVirtualCdRomPatches(mountCdRom: Boolean): List<WineRegistryEntry> = listOf(
         if (mountCdRom) WineRegistryEntry("Software\\Wine\\Drives", "e:", "cdrom")
         else WineRegistryEntry("Software\\Wine\\Drives", "e:", "", RegValueType.DELETE),

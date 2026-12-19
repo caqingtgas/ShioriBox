@@ -365,6 +365,22 @@ class ShioriLaunchOrchestrator(
             return true
         }
 
+        internal fun applyFexCoreEnv(env: MutableMap<String, String>, request: VnLaunchRequest) {
+            val performance = request.translatorPreset == TranslatorPreset.PERFORMANCE
+            val tso = if (performance) "0" else "1"
+            env["HODLL"] = "libwow64fex.dll"
+            env["FEX_MONOHACKS"] = "1"
+            env["FEX_SMC_CHECKS"] = "mtrack"
+            env["FEX_VOLATILEMETADATA"] = "1"
+            env["FEX_SMALLTSCSCALE"] = "1"
+            env["FEX_TSOENABLED"] = tso
+            env["FEX_VECTORTSOENABLED"] = tso
+            env["FEX_MEMCPYSETTSOENABLED"] = tso
+            env["FEX_HALFBARRIERTSOENABLED"] = tso
+            env["FEX_X87REDUCEDPRECISION"] = if (performance) "1" else "0"
+            env["FEX_MULTIBLOCK"] = if (request.translatorPreset == TranslatorPreset.CONSERVATIVE) "0" else "1"
+        }
+
         internal fun applyGraphicsDiagnosticsEnv(
             env: MutableMap<String, String>,
             renderer: RendererBackend,
@@ -403,8 +419,11 @@ class ShioriLaunchOrchestrator(
             runtimeRevision = runtimeRevision,
         )
 
-        internal fun wineServerPrestartEnvironment(gameEnvironment: Map<String, String>): Map<String, String> =
-            gameEnvironment + BOX64_COMPATIBILITY_DYNAREC_ENV
+        internal fun wineServerPrestartEnvironment(
+            gameEnvironment: Map<String, String>,
+            useArm64Ec: Boolean = false,
+        ): Map<String, String> =
+            if (useArm64Ec) gameEnvironment else gameEnvironment + BOX64_COMPATIBILITY_DYNAREC_ENV
 
         internal fun chromiumSoftwareLaunchArgs(
             request: VnLaunchRequest,
@@ -521,7 +540,7 @@ class ShioriLaunchOrchestrator(
 
     private fun resolveWineContainer(request: VnLaunchRequest): WineContainer {
         val useArm64Ec = request.wineRuntime == WineRuntimeMode.ARM64EC_FEX &&
-            File(runtimeManager.getWineRoot(true), "bin/wine").isFile
+            runtimeManager.hasArm64EcWine() && runtimeManager.findFexCoreDlls() != null
         return wineContainer(useArm64Ec)
     }
 
@@ -558,11 +577,15 @@ class ShioriLaunchOrchestrator(
         val imageFsRoot = container.imageFsRoot
         val box64Bin = container.box64Bin
         if (request.wineRuntime == WineRuntimeMode.ARM64EC_FEX && !useArm64Ec) {
-            fallbackNotes.add("ARM64EC_FEX -> WOW64_BOX64 (Proton ARM64EC not installed)")
-            LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: ARM64EC not installed, falling back to WOW64_BOX64")
+            val reason = if (!runtimeManager.hasArm64EcWine()) "Proton ARM64EC not installed" else "FEXCore not installed"
+            fallbackNotes.add("ARM64EC_FEX -> WOW64_BOX64 ($reason)")
+            LauncherLogger.info(logsDir, "Fallback", "${request.gameTitle}: $reason, falling back to WOW64_BOX64")
         }
         require(wineBin.isFile) { "缺少 Proton 引擎二进制：${wineBin.absolutePath}" }
         if (!useArm64Ec) require(box64Bin.isFile) { "缺少 Box64 转译器二进制：${box64Bin.absolutePath}" }
+        val fexDlls = if (useArm64Ec) {
+            checkNotNull(runtimeManager.findFexCoreDlls()) { "FEXCore not installed" }
+        } else null
 
         val prefixRoot = container.prefixRoot
         val winePrefix = container.winePrefix
@@ -648,6 +671,10 @@ class ShioriLaunchOrchestrator(
                 add(warmRevision(wineBin))
                 add(warmRevision(container.wineServerBin))
                 if (!useArm64Ec) add(warmRevision(box64Bin))
+                fexDlls?.let { (arm64, wow64) ->
+                    add(warmRevision(arm64))
+                    add(warmRevision(wow64))
+                }
                 if (isDxvk(effectiveRenderer)) {
                     addAll(dxvkFiles.x64.toSortedMap().values.map(::warmRevision))
                     addAll(dxvkFiles.x32.toSortedMap().values.map(::warmRevision))
@@ -689,13 +716,20 @@ class ShioriLaunchOrchestrator(
             }
             cncDll?.let { ArchiveExtractor.safeCopyFileNoFollow(it, prefixRoot, File(syswow64Dir, "ddraw.dll")) }
             cncConfig?.let { ArchiveExtractor.safeCopyFileNoFollow(it, prefixRoot, File(syswow64Dir, "ddraw.ini")) }
+            fexDlls?.let { (arm64, wow64) ->
+                ArchiveExtractor.safeCopyFileNoFollow(arm64, prefixRoot, File(system32Dir, "libarm64ecfex.dll"))
+                ArchiveExtractor.safeCopyFileNoFollow(wow64, prefixRoot, File(system32Dir, "libwow64fex.dll"))
+            }
 
             ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
             ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
             val tReg = System.currentTimeMillis()
             WineRegistryPatcher.patchFile(userReg, userRegPatches + rendererOverrides.registryPatches)
-            val systemPatches = CjkProfileGenerator.buildSystemRegPatches(effectiveLocale) +
-                CjkProfileGenerator.buildOfflineServiceTrimPatches()
+            val systemPatches = buildList {
+                addAll(CjkProfileGenerator.buildSystemRegPatches(effectiveLocale))
+                addAll(CjkProfileGenerator.buildOfflineServiceTrimPatches())
+                if (useArm64Ec) addAll(CjkProfileGenerator.buildArm64EcFexPatches())
+            }
             setVirtualCdRom(prefixRoot, winePrefix, cdRomDir, onExternalMapping = {
                 LauncherLogger.info(logsDir, "PrepareEnv", "保留外部 E: 映射，未覆盖 dosdevices/e: 或光驱注册表")
             }) { mount ->
@@ -822,8 +856,10 @@ class ShioriLaunchOrchestrator(
             env["WRAPPER_LOG_FILE"] = wrapperLogFile.absolutePath
             env["MESA_DEBUG"] = "1"
             env["LIBGL_DEBUG"] = "verbose"
-            env["BOX64_LOG"] = "0"
-            env["BOX64_DYNAREC_MISSING"] = "1"
+            if (!useArm64Ec) {
+                env["BOX64_LOG"] = "0"
+                env["BOX64_DYNAREC_MISSING"] = "1"
+            }
         } else {
             env["WINEDEBUG"] = "err+module,err+dshow,err+seh,fixme-all"
         }
@@ -849,41 +885,45 @@ class ShioriLaunchOrchestrator(
         }
 
         // Box64 AVG-stability tuned presets (aligned with Winlator-CMOD Bionic defaults)
-        env["BOX64_DYNAREC"] = "1"
-        env["BOX64_NOBANNER"] = "1"
-        env["BOX64_NORCFILES"] = "1"
-        env["BOX64_X11GLX"] = "1"
-        env["BOX64_AVX"] = "0"
-        env["BOX64_UNITYPLAYER"] = "1"
-        env["BOX64_MMAP32"] = "0"
-        env["BOX64_DYNAREC_FORWARD"] = "128"
-        when (request.translatorPreset) {
-            TranslatorPreset.CONSERVATIVE -> {
-                env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
-                env["BOX64_DYNAREC_STRONGMEM"] = "2"
-                env["BOX64_DYNAREC_BIGBLOCK"] = "0"
-                env["BOX64_DYNAREC_FASTNAN"] = "0"
-                env["BOX64_DYNAREC_FASTROUND"] = "0"
-                env["BOX64_DYNAREC_X87DOUBLE"] = "1"
-                env["BOX64_DYNAREC_CALLRET"] = "0"
-                env["BOX64_DYNAREC_WAIT"] = "0"
-            }
+        if (useArm64Ec) {
+            applyFexCoreEnv(env, request)
+        } else {
+            env["BOX64_DYNAREC"] = "1"
+            env["BOX64_NOBANNER"] = "1"
+            env["BOX64_NORCFILES"] = "1"
+            env["BOX64_X11GLX"] = "1"
+            env["BOX64_AVX"] = "0"
+            env["BOX64_UNITYPLAYER"] = "1"
+            env["BOX64_MMAP32"] = "0"
+            env["BOX64_DYNAREC_FORWARD"] = "128"
+            when (request.translatorPreset) {
+                TranslatorPreset.CONSERVATIVE -> {
+                    env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
+                    env["BOX64_DYNAREC_STRONGMEM"] = "2"
+                    env["BOX64_DYNAREC_BIGBLOCK"] = "0"
+                    env["BOX64_DYNAREC_FASTNAN"] = "0"
+                    env["BOX64_DYNAREC_FASTROUND"] = "0"
+                    env["BOX64_DYNAREC_X87DOUBLE"] = "1"
+                    env["BOX64_DYNAREC_CALLRET"] = "0"
+                    env["BOX64_DYNAREC_WAIT"] = "0"
+                }
 
-            TranslatorPreset.COMPATIBILITY -> env.putAll(BOX64_COMPATIBILITY_DYNAREC_ENV)
+                TranslatorPreset.COMPATIBILITY -> env.putAll(BOX64_COMPATIBILITY_DYNAREC_ENV)
 
-            TranslatorPreset.PERFORMANCE -> {
-                env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
-                env["BOX64_DYNAREC_STRONGMEM"] = "0"
-                env["BOX64_DYNAREC_BIGBLOCK"] = "2"
-                env["BOX64_DYNAREC_FASTNAN"] = "1"
-                env["BOX64_DYNAREC_FASTROUND"] = "1"
-                env["BOX64_DYNAREC_X87DOUBLE"] = "0"
-                env["BOX64_DYNAREC_CALLRET"] = "1"
-                env["BOX64_DYNAREC_WAIT"] = "1"
+                TranslatorPreset.PERFORMANCE -> {
+                    env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
+                    env["BOX64_DYNAREC_STRONGMEM"] = "0"
+                    env["BOX64_DYNAREC_BIGBLOCK"] = "2"
+                    env["BOX64_DYNAREC_FASTNAN"] = "1"
+                    env["BOX64_DYNAREC_FASTROUND"] = "1"
+                    env["BOX64_DYNAREC_X87DOUBLE"] = "0"
+                    env["BOX64_DYNAREC_CALLRET"] = "1"
+                    env["BOX64_DYNAREC_WAIT"] = "1"
+                }
             }
-        }
-        if (!useArm64Ec && applyUnityBox64Overrides(env, request)) {
-            LauncherLogger.info(logsDir, "Box64", "Applied Unity/Mono-safe DynaRec flags (BIGBLOCK=0, CALLRET=0, WEAKBARRIER=1)")
+            if (applyUnityBox64Overrides(env, request)) {
+                LauncherLogger.info(logsDir, "Box64", "Applied Unity/Mono-safe DynaRec flags (BIGBLOCK=0, CALLRET=0, WEAKBARRIER=1)")
+            }
         }
 
         // Assemble command: invoke `box64 wine <WindowsDOSPath>` directly.
@@ -1206,6 +1246,8 @@ class ShioriLaunchOrchestrator(
         }, "shioribox-output-${sessionId.take(6)}").apply { isDaemon = true }
 
         val healthLine = "# Health: kernel32=${File(winePrefixDir, "drive_c/windows/system32/kernel32.dll").exists()} " +
+            "fexArm64=${File(winePrefixDir, "drive_c/windows/system32/libarm64ecfex.dll").isFile} " +
+            "fexWow=${File(winePrefixDir, "drive_c/windows/system32/libwow64fex.dll").isFile} " +
             "wow64=${File(winePrefixDir, "drive_c/windows/system32/wow64.dll").exists()} " +
             "syswow64K32=${File(winePrefixDir, "drive_c/windows/syswow64/kernel32.dll").exists()} " +
             "sys32Dxgi=${describeDll(File(winePrefixDir, "drive_c/windows/system32/dxgi.dll"))} " +
@@ -1643,7 +1685,7 @@ class ShioriLaunchOrchestrator(
                 .directory(plan.workingDir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(output))
-                .apply { environment().putAll(wineServerPrestartEnvironment(plan.environment)) }
+                .apply { environment().putAll(wineServerPrestartEnvironment(plan.environment, container.useArm64Ec)) }
                 .start()
             if (process.waitFor(WARM_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS) && process.exitValue() == 0) {
                 LauncherLogger.info(logsDir, "WarmServer", "Prestarted wineserver (persistence ${WARM_IDLE_SECONDS}s)")

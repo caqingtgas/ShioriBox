@@ -78,6 +78,88 @@ class RuntimeConfigTest {
     }
 
     @Test
+    fun wineBinaryValidationAcceptsRegularFileAndInTreeRelativeLink() {
+        val root = Files.createTempDirectory("shiori-wine-root").toFile()
+        try {
+            val wineBin = File(root, "bin/wine").apply {
+                parentFile!!.mkdirs()
+                writeText("regular Wine")
+            }
+            assertEquals(wineBin.canonicalFile, validateWineBinaryInRoot(root))
+            Files.delete(wineBin.toPath())
+            val target = File(root, "lib/wine/aarch64-unix/wine").apply {
+                parentFile!!.mkdirs()
+                writeText("ARM64EC Wine")
+            }
+            Files.createSymbolicLink(wineBin.toPath(), java.nio.file.Paths.get("../lib/wine/aarch64-unix/wine"))
+            assertEquals(target.canonicalFile, validateWineBinaryInRoot(root))
+        } finally {
+            ArchiveExtractor.deleteRecursivelyNoFollow(root)
+        }
+    }
+
+    @Test
+    fun wineBinaryValidationRejectsMissingBrokenAndEscapingLinks() {
+        val parent = Files.createTempDirectory("shiori-wine-jvm").toFile()
+        try {
+            val root = File(parent, "proton")
+            val wineBin = File(root, "bin/wine").apply { parentFile!!.mkdirs() }
+            fun assertInvalid() {
+                val failure = runCatching { validateWineBinaryInRoot(root) }.exceptionOrNull()
+                assertTrue(failure is IllegalArgumentException)
+                assertEquals("Wine/Proton 包校验失败：未找到 bin/wine 可执行文件", failure?.message)
+            }
+            assertInvalid()
+            Files.createSymbolicLink(wineBin.toPath(), java.nio.file.Paths.get("../lib/missing"))
+            assertInvalid()
+            Files.delete(wineBin.toPath())
+            val outside = File(parent, "proton-other/wine").apply {
+                parentFile!!.mkdirs()
+                writeText("not part of this Proton")
+            }
+            Files.createSymbolicLink(wineBin.toPath(), outside.toPath())
+            assertInvalid()
+        } finally {
+            ArchiveExtractor.deleteRecursivelyNoFollow(parent)
+        }
+    }
+
+    @Test
+    fun protonRelinkRemovesOnlyLinksUnderImageFsOpt() {
+        val root = Files.createTempDirectory("shiori-proton-relink").toFile()
+        try {
+            val prefix = File(root, "prefix")
+            val system32 = File(prefix, ".wine/drive_c/windows/system32").apply { mkdirs() }
+            val opt = File(root, "imagefs/opt")
+            val present = File(opt, "proton-x86_64/kernel32.dll").apply {
+                parentFile!!.mkdirs()
+                writeText("old builtin")
+            }
+            val builtin = Files.createSymbolicLink(File(system32, "kernel32.dll").toPath(), present.toPath())
+            val missingTarget = File(opt, "proton-x86_64/removed.dll").toPath()
+            val stale = Files.createSymbolicLink(
+                File(system32, "removed.dll").toPath(),
+                system32.toPath().relativize(missingTarget),
+            )
+            val foreign = Files.createSymbolicLink(
+                File(system32, "third-party.dll").toPath(),
+                File(root, "imagefs/opt-extra/third-party.dll").toPath(),
+            )
+            val regular = File(system32, "libarm64ecfex.dll").apply { writeText("staged FEXCore") }
+
+            removeWineBuiltinLinks(prefix, system32, opt)
+
+            assertFalse(Files.exists(builtin, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertFalse(Files.exists(stale, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            assertTrue(Files.isSymbolicLink(foreign))
+            assertEquals("old builtin", present.readText())
+            assertEquals("staged FEXCore", regular.readText())
+        } finally {
+            ArchiveExtractor.deleteRecursivelyNoFollow(root)
+        }
+    }
+
+    @Test
     fun sanitizeDisplayNameStripsPathSeparators() {
         assertEquals("evil.bin", ArchiveExtractor.sanitizeDisplayName("../../data/data/evil.bin"))
         assertEquals("runtime_package.bin", ArchiveExtractor.sanitizeDisplayName(".."))
@@ -874,6 +956,44 @@ class RuntimeConfigTest {
         assertEquals("800x600", smallerDesktop.virtualDesktopResolution)
         assertFalse(smallerDesktop.canReuse(desktop, true))
         assertEquals(listOf("virtualDesktopResolution"), smallerDesktop.changedFields(desktop))
+    }
+
+    @Test
+    fun fexCorePresetsSetTranslatorFlagsWithoutAddingBox64Flags() {
+        val request = VnLaunchRequest(
+            gameId = "fixture", gameTitle = "Test", gameDir = File("/game"), executableFile = File("/game/play.exe"),
+            locale = GameLocale.JA_JP, wineRuntime = WineRuntimeMode.ARM64EC_FEX, renderer = RendererBackend.WINED3D,
+            vulkanDriver = VulkanDriverMode.SYSTEM, translatorPreset = TranslatorPreset.COMPATIBILITY,
+            hookDllCandidates = emptyList(), disabledHookDlls = emptySet(), videoSafeMode = false,
+        )
+        val presets = mapOf(
+            TranslatorPreset.CONSERVATIVE to Triple("1", "0", "0"),
+            TranslatorPreset.COMPATIBILITY to Triple("1", "0", "1"),
+            TranslatorPreset.PERFORMANCE to Triple("0", "1", "1"),
+        )
+        for ((preset, flags) in presets) {
+            val (tso, reducedX87, multiblock) = flags
+            val env = mutableMapOf("WINEPREFIX" to "/prefix")
+            ShioriLaunchOrchestrator.applyFexCoreEnv(env, request.copy(translatorPreset = preset))
+            assertEquals(
+                mapOf(
+                    "WINEPREFIX" to "/prefix",
+                    "HODLL" to "libwow64fex.dll",
+                    "FEX_MONOHACKS" to "1",
+                    "FEX_SMC_CHECKS" to "mtrack",
+                    "FEX_VOLATILEMETADATA" to "1",
+                    "FEX_SMALLTSCSCALE" to "1",
+                    "FEX_TSOENABLED" to tso,
+                    "FEX_VECTORTSOENABLED" to tso,
+                    "FEX_MEMCPYSETTSOENABLED" to tso,
+                    "FEX_HALFBARRIERTSOENABLED" to tso,
+                    "FEX_X87REDUCEDPRECISION" to reducedX87,
+                    "FEX_MULTIBLOCK" to multiblock,
+                ),
+                env,
+            )
+            assertEquals(env, ShioriLaunchOrchestrator.wineServerPrestartEnvironment(env, useArm64Ec = true))
+        }
     }
 
     @Test

@@ -14,8 +14,8 @@ class RuntimeCatalogTest {
     @Test
     fun catalogIdsMatchOfflinePackAndRendererPresets() {
         val catalog = RuntimeCatalog.defaultComponents()
-        assertEquals(12, catalog.size)
-        assertEquals(12, catalog.map { it.id }.toSet().size)
+        assertEquals(13, catalog.size)
+        assertEquals(13, catalog.map { it.id }.toSet().size)
         val required = catalog.filter { it.requiredForMvp }.map { it.id }.toSet()
         assertEquals(
             setOf(
@@ -32,6 +32,10 @@ class RuntimeCatalogTest {
         val imagefs = catalog.single { it.type == RuntimeComponentType.IMAGEFS }
         assertEquals("split-tar-zst", imagefs.archiveFormat)
         assertTrue(imagefs.urls[0].endsWith(".00") && imagefs.urls[1].endsWith(".01"))
+        val fexCore = catalog.single { it.type == RuntimeComponentType.FEXCORE }
+        assertEquals("fexcore-2605", fexCore.id)
+        assertFalse(fexCore.requiredForMvp)
+        assertEquals("box64-0.4.4", catalog[catalog.indexOf(fexCore) - 1].id)
         assertTrue(catalog.all { it.expectedSha256?.matches(Regex("[a-f0-9]{64}")) == true && it.urls.isNotEmpty() })
         assertTrue(catalog.flatMap { it.urls }.all { it.startsWith("https://") && "microsoft.com" !in it })
         assertEquals(setOf("dxvk-1.11.1-sarek", "dxvk-2.4.1"), catalog.filter { it.type == RuntimeComponentType.DXVK }.map { it.id }.toSet())

@@ -34,6 +34,32 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
+internal fun validateWineBinaryInRoot(root: File): File {
+    val wineBin = File(root, "bin/wine")
+    val resolved = runCatching {
+        val rootPrefix = root.canonicalPath.trimEnd(File.separatorChar) + File.separator
+        wineBin.canonicalFile.takeIf { target ->
+            target.path.startsWith(rootPrefix) &&
+                Files.isRegularFile(target.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                (Files.isRegularFile(wineBin.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+                    Files.isSymbolicLink(wineBin.toPath()))
+        }
+    }.getOrNull()
+    return requireNotNull(resolved) { "Wine/Proton 包校验失败：未找到 bin/wine 可执行文件" }
+}
+
+internal fun removeWineBuiltinLinks(prefixRoot: File, directory: File, imageFsOptDir: File) {
+    ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, File(directory, "kernel32.dll"))
+    val opt = imageFsOptDir.toPath().toAbsolutePath().normalize()
+    for (file in directory.listFiles().orEmpty()) {
+        val path = file.toPath().toAbsolutePath()
+        if (!Files.isSymbolicLink(path)) continue
+        // Match even dangling links after a Proton update or switch.
+        val target = path.parent.resolve(Files.readSymbolicLink(path)).normalize()
+        if (target != opt && target.startsWith(opt)) Files.deleteIfExists(path)
+    }
+}
+
 @Serializable
 private data class InstalledRuntimeState(
     val installedVersions: Map<String, String> = emptyMap(),
@@ -74,6 +100,17 @@ class ShioriRuntimeManager(private val context: Context) {
     fun getComponentsDir(): File = File(appContext.filesDir, "components").apply { mkdirs() }
     fun getWineRoot(isArm64Ec: Boolean): File =
         File(getImageFsRoot(), if (isArm64Ec) "opt/proton-arm64ec" else "opt/proton-x86_64")
+
+    internal fun hasArm64EcWine(): Boolean =
+        runCatching { validateWineBinaryInRoot(getWineRoot(true)) }.isSuccess
+
+    fun findFexCoreDlls(): Pair<File, File>? = findFexCoreDlls(File(getComponentsDir(), "fexcore"))
+
+    private fun findFexCoreDlls(dir: File): Pair<File, File>? {
+        val arm64 = findFileInDir(dir, "libarm64ecfex.dll") ?: return null
+        val wow64 = findFileInDir(dir, "libwow64fex.dll") ?: return null
+        return arm64 to wow64
+    }
 
     private fun stateFile(): File = File(appContext.filesDir, "runtime_state.json")
 
@@ -118,6 +155,8 @@ class ShioriRuntimeManager(private val context: Context) {
         val imageFsUsrLib = File(imageFsRoot, "usr/lib")
         val wineX64Bin = File(getWineRoot(false), "bin/wine")
         val wineArm64Bin = File(getWineRoot(true), "bin/wine")
+        val wineArm64Ready = hasArm64EcWine()
+        val fexCoreInstalled = findFexCoreDlls() != null
         val box64Bin = File(imageFsRoot, "usr/bin/box64")
         val vulkanWrapperSo = File(imageFsRoot, "usr/lib/libvulkan_wrapper.so")
         val mesaGlSo = File(imageFsRoot, "usr/lib/libGL.so.1.5.0")
@@ -157,12 +196,15 @@ class ShioriRuntimeManager(private val context: Context) {
             catalog.filter { it.type == RuntimeComponentType.WINE_PROTON && it.id.contains("x86_64") }
                 .forEach { installed.add(it.id) }
         }
-        if (wineArm64Bin.isFile) {
+        if (wineArm64Ready) {
             catalog.filter { it.type == RuntimeComponentType.WINE_PROTON && it.id.contains("arm64ec") }
                 .forEach { installed.add(it.id) }
         }
         if (box64Bin.isFile) {
             catalog.filter { it.type == RuntimeComponentType.BOX64 }.forEach { installed.add(it.id) }
+        }
+        if (fexCoreInstalled) {
+            catalog.filter { it.type == RuntimeComponentType.FEXCORE }.forEach { installed.add(it.id) }
         }
         if (notoFontPrefix.isFile || notoFontSys.isFile) {
             catalog.filter { it.type == RuntimeComponentType.FONT_CJK }.forEach { installed.add(it.id) }
@@ -184,12 +226,12 @@ class ShioriRuntimeManager(private val context: Context) {
         val missingRequired = requiredIds.filter { it !in installed }
         val winePath = when {
             wineX64Bin.isFile -> wineX64Bin.absolutePath
-            wineArm64Bin.isFile -> wineArm64Bin.absolutePath
+            wineArm64Ready -> wineArm64Bin.absolutePath
             else -> null
         }
 
         val hasRunnableX64Stack = wineX64Bin.isFile && box64Bin.isFile
-        val hasRunnableArm64EcStack = wineArm64Bin.isFile
+        val hasRunnableArm64EcStack = wineArm64Ready && fexCoreInstalled
 
         return RuntimeInstallStatus(
             isReadyToLaunch = missingRequired.isEmpty() &&
@@ -204,7 +246,7 @@ class ShioriRuntimeManager(private val context: Context) {
             notoFontInstalled = notoFontPrefix.isFile || notoFontSys.isFile,
             lavFiltersInstalled = lavSplitter.isFile,
             prefixInitialized = prefixReady,
-            arm64EcInstalled = wineArm64Bin.isFile,
+            arm64EcInstalled = wineArm64Ready,
             cncDdrawInstalled = cncDdrawDll != null,
             dxvkSarekInstalled = dxvkSarekDll != null,
             dxvkModernInstalled = dxvkModernDll != null,
@@ -340,6 +382,20 @@ class ShioriRuntimeManager(private val context: Context) {
                             else "Mesa Zink OpenGL ($displayName · 本地自定义包)"
                         }
 
+                        lower.contains("fexcore") -> {
+                            val spec = catalogById.getValue("fexcore-2605")
+                            val matchedOfficial = spec.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                            deployArtifactForSpec(spec, tmpFile)
+                            recordInstalled(
+                                id = spec.id,
+                                version = if (matchedOfficial) spec.version else "local-custom",
+                                verifiedOfficial = matchedOfficial,
+                            )
+                            onProgress(RuntimeProgress(spec.id, "FEXCore 转译库导入完成", 100))
+                            if (matchedOfficial) "FEXCore ($displayName · 官方校验通过)"
+                            else "FEXCore ($displayName · 本地自定义包)"
+                        }
+
                         lower.contains("box64") -> {
                             val spec = catalogById["box64-0.4.4"]
                             val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
@@ -456,8 +512,8 @@ class ShioriRuntimeManager(private val context: Context) {
             val preferredRoot = getWineRoot(preferArm64Ec)
             val fallbackRoot = getWineRoot(!preferArm64Ec)
             val (wineRoot, isArm64Ec) = when {
-                File(preferredRoot, "bin/wine").isFile -> preferredRoot to preferArm64Ec
-                File(fallbackRoot, "bin/wine").isFile -> fallbackRoot to !preferArm64Ec
+                runCatching { validateWineBinaryInRoot(preferredRoot) }.isSuccess -> preferredRoot to preferArm64Ec
+                runCatching { validateWineBinaryInRoot(fallbackRoot) }.isSuccess -> fallbackRoot to !preferArm64Ec
                 else -> preferredRoot to preferArm64Ec
             }
 
@@ -507,7 +563,11 @@ class ShioriRuntimeManager(private val context: Context) {
             // 2. Link all Wine builtin PE binaries into system32 & syswow64 (skip if stamp matches & kernel32 links exist)
             val wineBin = File(wineRoot, "bin/wine")
             val linkStampFile = File(winePrefix, ".shiori_dll_links")
-            val expectedStamp = "${wineRoot.absolutePath}|${wineBin.lastModified()}|$isArm64Ec"
+            val wineTarget = wineBin.canonicalFile
+            val wineLinkMtime = runCatching {
+                Files.getLastModifiedTime(wineBin.toPath(), LinkOption.NOFOLLOW_LINKS).toMillis()
+            }.getOrDefault(0L)
+            val expectedStamp = "${wineRoot.absolutePath}|$wineLinkMtime|${wineTarget.absolutePath}|${wineTarget.lastModified()}|$isArm64Ec"
             val linksUpToDate = linkStampFile.isFile &&
                 runCatching { linkStampFile.readText(Charsets.UTF_8).trim() == expectedStamp }.getOrDefault(false) &&
                 File(system32Dir, "kernel32.dll").exists() &&
@@ -516,6 +576,9 @@ class ShioriRuntimeManager(private val context: Context) {
             if (!linksUpToDate) {
                 val tLink = System.currentTimeMillis()
                 onProgress(RuntimeProgress("prefix", "链接 Wine 核心 DLL（kernel32 / wow64 / DirectX）…", 91))
+                val optDir = File(imageFs, "opt")
+                removeWineBuiltinLinks(prefixRoot, system32Dir, optDir)
+                removeWineBuiltinLinks(prefixRoot, syswow64Dir, optDir)
                 val nativeArchDir = if (isArm64Ec) "aarch64-windows" else "x86_64-windows"
                 val linked64 = linkWineBuiltinBinaries(File(wineRoot, "lib/wine/$nativeArchDir"), system32Dir)
                 val linked32 = linkWineBuiltinBinaries(File(wineRoot, "lib/wine/i386-windows"), syswow64Dir)
@@ -673,17 +736,13 @@ class ShioriRuntimeManager(private val context: Context) {
             if (!Files.isRegularFile(src.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
             val dst = File(dstDir, name)
             val dstPath = dst.toPath()
-            // Preserve non-symlink regular files (e.g. DXVK/cnc-ddraw overrides)
-            if (Files.exists(dstPath, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(dstPath)) {
-                continue
-            }
             val desiredTarget = src.absolutePath
-            if (Files.isSymbolicLink(dstPath)) {
-                val existingTarget = runCatching { Files.readSymbolicLink(dstPath).toString() }.getOrNull()
-                if (existingTarget == desiredTarget) {
+            // Proton links were removed before relinking. Keep third-party files and links.
+            if (Files.exists(dstPath, LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(dstPath) && Files.readSymbolicLink(dstPath).toString() == desiredTarget) {
                     count++
-                    continue
                 }
+                continue
             }
             ensureSymlink(dst, desiredTarget)
             count++
@@ -772,7 +831,11 @@ class ShioriRuntimeManager(private val context: Context) {
             RuntimeComponentType.FEXCORE -> deployStagedDirectory(
                 target = File(getComponentsDir(), "fexcore"),
                 extract = { staging -> ArchiveExtractor.extractTarSafely(file, staging, ::ensureSymlink) },
-                validate = { staging -> require(staging.listFiles()?.isNotEmpty() == true) { "FEXCore 包内容为空" } },
+                validate = { staging ->
+                    require(findFexCoreDlls(staging) != null) {
+                        "FEXCore 包校验失败：需要 libarm64ecfex.dll 和 libwow64fex.dll 两个普通文件"
+                    }
+                },
             )
             RuntimeComponentType.FONT_CJK -> deployCjkFontFile(file)
             RuntimeComponentType.LAV_FILTERS -> deployLavFiltersZip(file)
@@ -872,15 +935,23 @@ class ShioriRuntimeManager(private val context: Context) {
         val target = getWineRoot(isArm64Ec)
         deployStagedDirectory(
             target = target,
-            extract = { staging ->
-                ArchiveExtractor.extractTarSafely(archive, staging, ::ensureSymlink)
-                File(staging, "bin").listFiles()?.forEach { it.setExecutable(true, false) }
-            },
+            extract = { staging -> ArchiveExtractor.extractTarSafely(archive, staging, ::ensureSymlink) },
             validate = { staging ->
-                val wineBin = File(staging, "bin/wine")
-                require(Files.isRegularFile(wineBin.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                    "Wine/Proton 包校验失败：未找到 bin/wine 可执行文件"
+                val wineTarget = validateWineBinaryInRoot(staging)
+                val root = staging.canonicalFile.toPath()
+                for (path in listOf("bin", "lib/wine/aarch64-unix", "lib/wine/x86_64-unix")) {
+                    val dir = File(staging, path).canonicalFile
+                    val dirPath = dir.toPath()
+                    if (dirPath == root || !dirPath.startsWith(root) ||
+                        !Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)
+                    ) continue
+                    dir.listFiles()?.forEach { file ->
+                        if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                            file.setExecutable(true, false)
+                        }
+                    }
                 }
+                wineTarget.setExecutable(true, false)
             },
         )
     }
@@ -1065,11 +1136,13 @@ class ShioriRuntimeManager(private val context: Context) {
     }
 
     private fun findFileInDir(dir: File, exactName: String): File? {
-        if (!dir.isDirectory) return null
-        return dir.walkTopDown().firstOrNull {
-            it.name.equals(exactName, ignoreCase = true) &&
-                Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS)
-        }
+        if (!Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
+        return dir.walkTopDown()
+            .onEnter { Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
+            .firstOrNull {
+                it.name.equals(exactName, ignoreCase = true) &&
+                    Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS)
+            }
     }
 
     private fun ensureSymlink(linkFile: File, target: String) {

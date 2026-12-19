@@ -690,6 +690,8 @@ class GameLibraryRepository(
             File(winePrefix, "drive_c/windows/system32/dxgi.dll"),
             File(winePrefix, "drive_c/windows/system32/d3d11.dll"),
             File(winePrefix, "drive_c/windows/system32/d3d9.dll"),
+            File(winePrefix, "drive_c/windows/system32/libarm64ecfex.dll"),
+            File(winePrefix, "drive_c/windows/system32/libwow64fex.dll"),
             File(winePrefix, "drive_c/windows/syswow64/kernel32.dll"),
             File(winePrefix, "drive_c/windows/syswow64/dxgi.dll"),
             File(winePrefix, "drive_c/windows/syswow64/d3d11.dll"),
@@ -753,7 +755,7 @@ class GameLibraryRepository(
             }
         }
 
-        appendLine("=== system.reg [Software\\\\Wine\\\\Drives] ===")
+        appendLine("=== system.reg [Software\\\\Wine\\\\Drives & Wow64] ===")
         val systemReg = File(winePrefix, "system.reg")
         if (systemReg.isFile) {
             runCatching {
@@ -761,7 +763,9 @@ class GameLibraryRepository(
                 systemReg.useLines { seq ->
                     for (line in seq) {
                         if (line.startsWith("[")) {
-                            capture = line.contains("Software\\\\Wine\\\\Drives]", ignoreCase = true)
+                            capture = line.contains("Software\\\\Wine\\\\Drives]", ignoreCase = true) ||
+                                line.contains("Software\\\\Microsoft\\\\Wow64\\\\amd64]", ignoreCase = true) ||
+                                line.contains("Software\\\\Microsoft\\\\Wow64\\\\x86]", ignoreCase = true)
                         }
                         if (capture) appendLine("  $line")
                     }
