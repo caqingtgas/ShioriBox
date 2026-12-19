@@ -365,6 +365,23 @@ class ShioriLaunchOrchestrator(
             return true
         }
 
+        internal fun applyExplorerDesktopEnv(env: MutableMap<String, String>, virtualDesktop: Boolean) {
+            // Proton 11 ARM64EC's explorer.exe checks WINE_NO_DUPLICATE_EXPLORER whenever desktop height == 0
+            // (rootless mode) and immediately calls ExitProcess(0), leaving the app with nodrv_CreateWindow.
+            if (virtualDesktop) {
+                env["WINE_NO_DUPLICATE_EXPLORER"] = "1"
+            } else {
+                env.remove("WINE_NO_DUPLICATE_EXPLORER")
+            }
+        }
+
+        internal fun applyProcessEnvironment(target: MutableMap<String, String>, planned: Map<String, String>) {
+            target.putAll(planned)
+            if ("WINE_NO_DUPLICATE_EXPLORER" !in planned) {
+                target.remove("WINE_NO_DUPLICATE_EXPLORER")
+            }
+        }
+
         internal fun applyFexCoreEnv(env: MutableMap<String, String>, request: VnLaunchRequest) {
             val performance = request.translatorPreset == TranslatorPreset.PERFORMANCE
             val tso = if (performance) "0" else "1"
@@ -728,7 +745,10 @@ class ShioriLaunchOrchestrator(
             val systemPatches = buildList {
                 addAll(CjkProfileGenerator.buildSystemRegPatches(effectiveLocale))
                 addAll(CjkProfileGenerator.buildOfflineServiceTrimPatches())
-                if (useArm64Ec) addAll(CjkProfileGenerator.buildArm64EcFexPatches())
+                addAll(
+                    if (useArm64Ec) CjkProfileGenerator.buildArm64EcFexPatches()
+                    else CjkProfileGenerator.buildWow64DefaultPatches(),
+                )
             }
             setVirtualCdRom(prefixRoot, winePrefix, cdRomDir, onExternalMapping = {
                 LauncherLogger.info(logsDir, "PrepareEnv", "保留外部 E: 映射，未覆盖 dosdevices/e: 或光驱注册表")
@@ -832,7 +852,7 @@ class ShioriLaunchOrchestrator(
         env["GST_PLUGIN_FEATURE_RANK"] = "ximagesink:3000"
         env["WINE_X11FORCEGLX"] = "1"
         env["WINE_GST_NO_GL"] = "1"
-        env["WINE_NO_DUPLICATE_EXPLORER"] = "1"
+        applyExplorerDesktopEnv(env, request.virtualDesktop)
         env["WINE_DISABLE_FULLSCREEN_HACK"] = "1"
         env["WINE_NEW_NDIS"] = "1"
         env["SteamGameId"] = "0"
@@ -1159,7 +1179,7 @@ class ShioriLaunchOrchestrator(
             val pb = ProcessBuilder(plan.command)
                 .directory(plan.workingDir)
                 .redirectErrorStream(true)
-            pb.environment().putAll(plan.environment)
+            applyProcessEnvironment(pb.environment(), plan.environment)
 
             launchStartNanos.set(System.nanoTime())
             startedProcess = pb.start()
@@ -1685,7 +1705,12 @@ class ShioriLaunchOrchestrator(
                 .directory(plan.workingDir)
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(output))
-                .apply { environment().putAll(wineServerPrestartEnvironment(plan.environment, container.useArm64Ec)) }
+                .apply {
+                    applyProcessEnvironment(
+                        environment(),
+                        wineServerPrestartEnvironment(plan.environment, container.useArm64Ec),
+                    )
+                }
                 .start()
             if (process.waitFor(WARM_READY_TIMEOUT_MS, TimeUnit.MILLISECONDS) && process.exitValue() == 0) {
                 LauncherLogger.info(logsDir, "WarmServer", "Prestarted wineserver (persistence ${WARM_IDLE_SECONDS}s)")

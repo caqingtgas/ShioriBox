@@ -35,7 +35,7 @@ class RuntimeCatalogTest {
         val fexCore = catalog.single { it.type == RuntimeComponentType.FEXCORE }
         assertEquals("fexcore-2605", fexCore.id)
         assertFalse(fexCore.requiredForMvp)
-        assertEquals("box64-0.4.4", catalog[catalog.indexOf(fexCore) - 1].id)
+        assertEquals("proton-wine-11.0-7-arm64ec", catalog[catalog.indexOf(fexCore) - 1].id)
         assertTrue(catalog.all { it.expectedSha256?.matches(Regex("[a-f0-9]{64}")) == true && it.urls.isNotEmpty() })
         assertTrue(catalog.flatMap { it.urls }.all { it.startsWith("https://") && "microsoft.com" !in it })
         assertEquals(setOf("dxvk-1.11.1-sarek", "dxvk-2.4.1"), catalog.filter { it.type == RuntimeComponentType.DXVK }.map { it.id }.toSet())

@@ -38,6 +38,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteOrder
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
 import java.util.concurrent.FutureTask
@@ -993,6 +994,66 @@ class RuntimeConfigTest {
                 env,
             )
             assertEquals(env, ShioriLaunchOrchestrator.wineServerPrestartEnvironment(env, useArm64Ec = true))
+        }
+    }
+
+    @Test
+    fun explorerDuplicateGuardOnlyEnabledInVirtualDesktopMode() {
+        val env = mutableMapOf("DISPLAY" to ":0")
+        ShioriLaunchOrchestrator.applyExplorerDesktopEnv(env, virtualDesktop = true)
+        assertEquals("1", env["WINE_NO_DUPLICATE_EXPLORER"])
+        ShioriLaunchOrchestrator.applyExplorerDesktopEnv(env, virtualDesktop = false)
+        assertFalse("WINE_NO_DUPLICATE_EXPLORER" in env)
+
+        val inherited = mutableMapOf("PATH" to "/bin", "WINE_NO_DUPLICATE_EXPLORER" to "1")
+        ShioriLaunchOrchestrator.applyProcessEnvironment(inherited, env)
+        assertFalse("WINE_NO_DUPLICATE_EXPLORER" in inherited)
+        assertEquals(":0", inherited["DISPLAY"])
+    }
+
+    @Test
+    fun linkWineBuiltinDriversReplacesPrefixPackCopiesAndPreservesEtcFiles() {
+        val prefixRoot = tempFolder.newFolder("driver-prefix")
+        val driversDir = File(prefixRoot, ".wine/drive_c/windows/system32/drivers").apply { mkdirs() }
+        val etcHosts = File(driversDir, "etc/hosts").apply { parentFile!!.mkdirs(); writeText("127.0.0.1 localhost") }
+        val thirdParty = File(driversDir, "custom_pad.sys").apply { writeText("user driver") }
+        File(driversDir, "mountmgr.sys").writeText("old x86_64 mountmgr")
+        File(driversDir, "sharedgpures.sys").writeText("old x86_64 sharedgpures")
+
+        val optDir = tempFolder.newFolder("imagefs-opt")
+        val oldSrc = File(optDir, "proton-x86_64/lib/wine/x86_64-windows").apply { mkdirs() }
+        val oldOnly = File(oldSrc, "legacyonly.sys").apply { writeText("old only") }
+        Files.createSymbolicLink(File(driversDir, "legacyonly.sys").toPath(), oldOnly.toPath())
+
+        val newSrc = File(optDir, "proton-arm64ec/lib/wine/aarch64-windows").apply { mkdirs() }
+        val newMountMgr = File(newSrc, "mountmgr.sys").apply { writeText("arm64ec mountmgr") }
+        val newSharedGpu = File(newSrc, "sharedgpures.sys").apply { writeText("arm64ec sharedgpures") }
+        File(newSrc, "kernel32.dll").writeText("not a sys driver")
+
+        val symlink: (File, String) -> Unit = { dst, target ->
+            Files.deleteIfExists(dst.toPath())
+            Files.createSymbolicLink(dst.toPath(), Path.of(target))
+        }
+        val count = linkWineBuiltinDrivers(prefixRoot, newSrc, driversDir, optDir, symlink)
+        assertEquals(2, count)
+        assertTrue(Files.isSymbolicLink(File(driversDir, "mountmgr.sys").toPath()))
+        assertEquals(newMountMgr.absolutePath, Files.readSymbolicLink(File(driversDir, "mountmgr.sys").toPath()).toString())
+        assertEquals(newSharedGpu.absolutePath, Files.readSymbolicLink(File(driversDir, "sharedgpures.sys").toPath()).toString())
+        assertFalse(Files.exists(File(driversDir, "legacyonly.sys").toPath(), LinkOption.NOFOLLOW_LINKS))
+        assertFalse(File(driversDir, "kernel32.dll").exists())
+        assertEquals("127.0.0.1 localhost", etcHosts.readText())
+        assertEquals("user driver", thirdParty.readText())
+
+        val outside = tempFolder.newFolder("outside-drivers")
+        val linkedPrefix = tempFolder.newFolder("linked-driver-prefix")
+        val linkedSys32 = File(linkedPrefix, ".wine/drive_c/windows/system32").apply { mkdirs() }
+        val symlinkedDrivers = File(linkedSys32, "drivers")
+        Files.createSymbolicLink(symlinkedDrivers.toPath(), outside.toPath())
+        try {
+            linkWineBuiltinDrivers(linkedPrefix, newSrc, symlinkedDrivers, optDir, symlink)
+            fail("Must reject symlinked drivers directory before writing links")
+        } catch (_: SecurityException) {
+            assertFalse(File(outside, "mountmgr.sys").exists())
         }
     }
 

@@ -44,6 +44,18 @@ class CjkRegistryTest {
             assertEquals(wowValue, sectionDefault(x86))
             if (input.isNotEmpty()) assertTrue("\"untouched\"=\"keep\"" in lines)
             assertEquals(patched, WineRegistryPatcher.patchContent(patched, patches))
+
+            val restored = WineRegistryPatcher.patchContent(patched, CjkProfileGenerator.buildWow64DefaultPatches())
+            val restoredLines = restored.lineSequence().toList()
+            val amd64Idx = restoredLines.indexOfFirst { it == amd64 || it.startsWith("$amd64 ") }
+            val amd64Defaults = if (amd64Idx >= 0) {
+                restoredLines.drop(amd64Idx + 1).takeWhile { !it.startsWith("[") }.filter { it.startsWith("@=") }
+            } else emptyList()
+            assertTrue(amd64Defaults.isEmpty(), "WoW64 restore must delete amd64 default FEX entry")
+            val x86Idx = restoredLines.indexOfFirst { it == x86 || it.startsWith("$x86 ") }
+            val x86Default = restoredLines.drop(x86Idx + 1).takeWhile { !it.startsWith("[") }.single { it.startsWith("@=") }
+            assertEquals("@=\"wow64cpu.dll\"", x86Default)
+            if (input.isNotEmpty()) assertTrue("\"untouched\"=\"keep\"" in restoredLines)
         }
     }
 

@@ -692,6 +692,8 @@ class GameLibraryRepository(
             File(winePrefix, "drive_c/windows/system32/d3d9.dll"),
             File(winePrefix, "drive_c/windows/system32/libarm64ecfex.dll"),
             File(winePrefix, "drive_c/windows/system32/libwow64fex.dll"),
+            File(winePrefix, "drive_c/windows/system32/drivers/mountmgr.sys"),
+            File(winePrefix, "drive_c/windows/system32/drivers/sharedgpures.sys"),
             File(winePrefix, "drive_c/windows/syswow64/kernel32.dll"),
             File(winePrefix, "drive_c/windows/syswow64/dxgi.dll"),
             File(winePrefix, "drive_c/windows/syswow64/d3d11.dll"),

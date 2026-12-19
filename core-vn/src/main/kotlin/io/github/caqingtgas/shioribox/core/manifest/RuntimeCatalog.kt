@@ -28,13 +28,6 @@ object RuntimeCatalog {
             "0f53fcbc0517a106b37c243eae68648c292932b5c540611ac02dcc0fff4673fb", 108_041_859L, "LGPL-2.1-or-later", "tar-zst"
         ),
         RuntimeComponentSpec(
-            "box64-0.4.4", RuntimeComponentType.BOX64, "Box64 0.4.4 Bionic", "0.4.4", true,
-            listOf(
-                "https://downloads.gamenative.app/box64-0.4.4.wcp",
-            ),
-            "2114616740833aebe8cf36a8406a3086db973b2fd389a25102f6ff5c4281d653", 3_653_712L, "MIT", "wcp"
-        ),
-        RuntimeComponentSpec(
             id = "fexcore-2605",
             type = RuntimeComponentType.FEXCORE,
             displayNameZh = "FEXCore 2605 ARM64EC 转译库",
@@ -45,6 +38,13 @@ object RuntimeCatalog {
             approxSizeBytes = 1_544_380L,
             licenseSpdx = "MIT",
             archiveFormat = "tar-zst",
+        ),
+        RuntimeComponentSpec(
+            "box64-0.4.4", RuntimeComponentType.BOX64, "Box64 0.4.4 Bionic", "0.4.4", true,
+            listOf(
+                "https://downloads.gamenative.app/box64-0.4.4.wcp",
+            ),
+            "2114616740833aebe8cf36a8406a3086db973b2fd389a25102f6ff5c4281d653", 3_653_712L, "MIT", "wcp"
         ),
         RuntimeComponentSpec(
             "noto-sans-cjk", RuntimeComponentType.FONT_CJK, "Noto Sans CJK 全字形字体", "Sans 2.004", true,

@@ -23,8 +23,8 @@ android {
         // Sideload container compatibility: targetSdk 28 allows execve() of Bionic Wine/Box64 binaries in app filesDir.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 11
-        versionName = "0.2.4"
+        versionCode = 12
+        versionName = "0.2.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

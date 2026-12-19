@@ -60,6 +60,39 @@ internal fun removeWineBuiltinLinks(prefixRoot: File, directory: File, imageFsOp
     }
 }
 
+internal fun linkWineBuiltinDrivers(
+    prefixRoot: File,
+    srcDir: File,
+    driversDir: File,
+    imageFsOptDir: File,
+    symlinkCreator: (File, String) -> Unit,
+): Int {
+    if (!srcDir.isDirectory) return 0
+    ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, driversDir)
+    driversDir.mkdirs()
+    removeWineBuiltinLinks(prefixRoot, driversDir, imageFsOptDir)
+    ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, File(driversDir, "mountmgr.sys"))
+    var count = 0
+    for (src in srcDir.listFiles().orEmpty()) {
+        val name = src.name
+        if (!name.endsWith(".sys", ignoreCase = true)) continue
+        if (!Files.isRegularFile(src.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+        val dst = File(driversDir, name)
+        val dstPath = dst.toPath()
+        val desiredTarget = src.absolutePath
+        if (Files.isSymbolicLink(dstPath) && Files.readSymbolicLink(dstPath).toString() == desiredTarget) {
+            count++
+            continue
+        }
+        // prefixPack extracts regular-file copies of Wine's kernel drivers (mountmgr.sys,
+        // sharedgpures.sys, nsiproxy.sys, ndis.sys, winebus.sys); switching Proton x86_64 <-> ARM64EC
+        // must replace those matching builtin .sys files so winedevice.exe doesn't fail with c0000142.
+        symlinkCreator(dst, desiredTarget)
+        count++
+    }
+    return count
+}
+
 @Serializable
 private data class InstalledRuntimeState(
     val installedVersions: Map<String, String> = emptyMap(),
@@ -497,8 +530,15 @@ class ShioriRuntimeManager(private val context: Context) {
             val prefixRoot = getPrefixDir().apply { mkdirs() }
             val winePrefix = File(prefixRoot, ".wine")
             val driveC = File(winePrefix, "drive_c")
-            val system32Dir = File(driveC, "windows/system32").apply { mkdirs() }
-            val syswow64Dir = File(driveC, "windows/syswow64").apply { mkdirs() }
+            val system32Dir = File(driveC, "windows/system32")
+            val syswow64Dir = File(driveC, "windows/syswow64")
+            val driversDir = File(system32Dir, "drivers")
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, system32Dir)
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, syswow64Dir)
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, driversDir)
+            system32Dir.mkdirs()
+            syswow64Dir.mkdirs()
+            driversDir.mkdirs()
             val fontsDir = File(driveC, "windows/Fonts").apply { mkdirs() }
             val userDir = File(driveC, "users/xuser")
             File(userDir, "AppData/Roaming").mkdirs()
@@ -549,6 +589,8 @@ class ShioriRuntimeManager(private val context: Context) {
                             },
                             symlinkCreator = ::ensureSymlink,
                         )
+                        // Re-extracting prefixPack overwrites drivers/*.sys with regular files; invalidate stamp.
+                        Files.deleteIfExists(File(winePrefix, ".shiori_dll_links").toPath())
                         LauncherLogger.info(
                             logsDir,
                             "PrefixInit",
@@ -560,35 +602,44 @@ class ShioriRuntimeManager(private val context: Context) {
                 }
             }
 
-            // 2. Link all Wine builtin PE binaries into system32 & syswow64 (skip if stamp matches & kernel32 links exist)
+            // 2. Link all Wine builtin PE binaries into system32, syswow64 & system32/drivers
+            // (cached via versioned stamp file so subsequent launches take < 1 ms)
             val wineBin = File(wineRoot, "bin/wine")
             val linkStampFile = File(winePrefix, ".shiori_dll_links")
+            val nativeArchDir = if (isArm64Ec) "aarch64-windows" else "x86_64-windows"
+            val nativeSrcDir = File(wineRoot, "lib/wine/$nativeArchDir")
             val wineTarget = wineBin.canonicalFile
             val wineLinkMtime = runCatching {
                 Files.getLastModifiedTime(wineBin.toPath(), LinkOption.NOFOLLOW_LINKS).toMillis()
             }.getOrDefault(0L)
-            val expectedStamp = "${wineRoot.absolutePath}|$wineLinkMtime|${wineTarget.absolutePath}|${wineTarget.lastModified()}|$isArm64Ec"
+            val expectedStamp = "v2|${wineRoot.absolutePath}|$wineLinkMtime|${wineTarget.absolutePath}|${wineTarget.lastModified()}|$isArm64Ec"
+            fun driversProbeReady(): Boolean {
+                if (!File(nativeSrcDir, "mountmgr.sys").isFile) return true
+                val dst = File(driversDir, "mountmgr.sys")
+                return Files.isSymbolicLink(dst.toPath()) && dst.exists()
+            }
             val linksUpToDate = linkStampFile.isFile &&
                 runCatching { linkStampFile.readText(Charsets.UTF_8).trim() == expectedStamp }.getOrDefault(false) &&
                 File(system32Dir, "kernel32.dll").exists() &&
-                File(syswow64Dir, "kernel32.dll").exists()
+                File(syswow64Dir, "kernel32.dll").exists() &&
+                driversProbeReady()
 
             if (!linksUpToDate) {
                 val tLink = System.currentTimeMillis()
-                onProgress(RuntimeProgress("prefix", "链接 Wine 核心 DLL（kernel32 / wow64 / DirectX）…", 91))
+                onProgress(RuntimeProgress("prefix", "链接 Wine 核心 DLL 与驱动（kernel32 / wow64 / drivers）…", 91))
                 val optDir = File(imageFs, "opt")
                 removeWineBuiltinLinks(prefixRoot, system32Dir, optDir)
                 removeWineBuiltinLinks(prefixRoot, syswow64Dir, optDir)
-                val nativeArchDir = if (isArm64Ec) "aarch64-windows" else "x86_64-windows"
-                val linked64 = linkWineBuiltinBinaries(File(wineRoot, "lib/wine/$nativeArchDir"), system32Dir)
+                val linked64 = linkWineBuiltinBinaries(nativeSrcDir, system32Dir)
                 val linked32 = linkWineBuiltinBinaries(File(wineRoot, "lib/wine/i386-windows"), syswow64Dir)
-                if (File(system32Dir, "kernel32.dll").exists() && File(syswow64Dir, "kernel32.dll").exists()) {
+                val linkedDrivers = linkWineBuiltinDrivers(prefixRoot, nativeSrcDir, driversDir, optDir, ::ensureSymlink)
+                if (File(system32Dir, "kernel32.dll").exists() && File(syswow64Dir, "kernel32.dll").exists() && driversProbeReady()) {
                     ArchiveExtractor.safeWriteTextNoFollow(prefixRoot, linkStampFile, expectedStamp)
                 }
                 LauncherLogger.info(
                     logsDir,
                     "PrefixInit",
-                    "Linked Wine builtins (64=$linked64, 32=$linked32) in ${System.currentTimeMillis() - tLink}ms",
+                    "Linked Wine builtins (64=$linked64, 32=$linked32, drivers=$linkedDrivers) in ${System.currentTimeMillis() - tLink}ms",
                 )
             }
 
