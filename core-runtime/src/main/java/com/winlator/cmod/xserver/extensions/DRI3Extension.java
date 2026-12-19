@@ -1,11 +1,11 @@
 package com.winlator.cmod.xserver.extensions;
 
-import android.util.Log;
+import com.winlator.cmod.core.Callback;
+import com.winlator.cmod.core.XServerTelemetry;
 import com.winlator.cmod.renderer.GPUImage;
 
 import static com.winlator.cmod.xserver.XClientRequestHandler.RESPONSE_CODE_SUCCESS;
 
-import com.winlator.cmod.core.Callback;
 import com.winlator.cmod.sysvshm.SysVSharedMemory;
 import com.winlator.cmod.xconnector.XConnectorEpoll;
 import com.winlator.cmod.xconnector.XInputStream;
@@ -13,6 +13,7 @@ import com.winlator.cmod.xconnector.XOutputStream;
 import com.winlator.cmod.xconnector.XStreamLock;
 import com.winlator.cmod.xserver.Drawable;
 import com.winlator.cmod.xserver.Pixmap;
+import com.winlator.cmod.xserver.Visual;
 import com.winlator.cmod.xserver.Window;
 import com.winlator.cmod.xserver.XClient;
 import com.winlator.cmod.xserver.XLock;
@@ -31,7 +32,7 @@ public class DRI3Extension implements Extension {
     public static final byte MAJOR_OPCODE = -102;
     private final Callback<Drawable> onDestroyDrawableListener = (drawable) -> {
         ByteBuffer data = drawable.getData();
-        SysVSharedMemory.unmapSHMSegment(data, data.capacity());
+        if (data != null) SysVSharedMemory.unmapSHMSegment(data, data.capacity());
     };
 
     private static abstract class ClientOpcodes {
@@ -63,6 +64,7 @@ public class DRI3Extension implements Extension {
 
     private void queryVersion(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
         inputStream.skip(8);
+        XServerTelemetry.log("DRI3", "queryVersion seq=" + (client.getSequenceNumber() & 0xFFFF) + " -> 1.0");
 
         try (XStreamLock lock = outputStream.lock()) {
             outputStream.writeByte(RESPONSE_CODE_SUCCESS);
@@ -78,6 +80,7 @@ public class DRI3Extension implements Extension {
     private void open(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
         int drawableId = inputStream.readInt();
         inputStream.skip(4);
+        XServerTelemetry.log("DRI3", "open drawableId=" + drawableId);
 
         Drawable drawable = client.xServer.drawableManager.getDrawable(drawableId);
         if (drawable == null) throw new BadDrawable(drawableId);
@@ -100,83 +103,155 @@ public class DRI3Extension implements Extension {
         short stride = inputStream.readShort();
         byte depth = inputStream.readByte();
         inputStream.skip(1);
+        int fd = inputStream.getAncillaryFd();
+
+        XServerTelemetry.log("DRI3", "pixmapFromBuffer pixmapId=" + pixmapId + " winId=" + windowId +
+            " size=" + width + "x" + height + " stride=" + stride + " offset=0" +
+            " depth=" + depth + " modifiers=0 fd=" + fd + " bufSize=" + size);
 
         Window window = client.xServer.windowManager.getWindow(windowId);
-        if (window == null) throw new BadWindow(windowId);
+        if (window == null) {
+            if (fd >= 0) XConnectorEpoll.closeFd(fd);
+            throw new BadWindow(windowId);
+        }
 
         Pixmap pixmap = client.xServer.pixmapManager.getPixmap(pixmapId);
-        if (pixmap != null) throw new BadIdChoice(pixmapId);
+        if (pixmap != null) {
+            if (fd >= 0) XConnectorEpoll.closeFd(fd);
+            throw new BadIdChoice(pixmapId);
+        }
 
-        int fd = inputStream.getAncillaryFd();
         pixmapFromFd(client, pixmapId, width, height, stride, 0, depth, fd, size);
     }
 
     private void pixmapFromBuffers(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
-        Log.d("Dri3", "Received pixmap from buffers");
         int pixmapId = inputStream.readInt();
-        Log.d("Dri3", "Read pixmap id " + pixmapId);
         int windowId = inputStream.readInt();
-        Log.d("Dri3", "Read window id " + windowId);
         inputStream.skip(4);
         short width = inputStream.readShort();
-        Log.d("Dri3", "Read width " + width);
         short height = inputStream.readShort();
-        Log.d("Dri3", "Read height " + height);
         int stride = inputStream.readInt();
-        Log.d("Dri3", "Read stride " + stride);
         int offset = inputStream.readInt();
-        Log.d("Dri3", "Read offset " + offset);
         inputStream.skip(24);
         byte depth = inputStream.readByte();
-        Log.d("Dri3", "Read depth " + depth);
         inputStream.skip(3);
         long modifiers = inputStream.readLong();
-        Log.d("Dri3", "Read modifiers " + modifiers);
-        
-        Window window = client.xServer.windowManager.getWindow(windowId);
-        if (window == null) throw new BadWindow(windowId);
-        Pixmap pixmap = client.xServer.pixmapManager.getPixmap(pixmapId);
-        if (pixmap != null) throw new BadIdChoice(pixmapId);
-        
         int fd = inputStream.getAncillaryFd();
+
+        XServerTelemetry.log("DRI3", "pixmapFromBuffers pixmapId=" + pixmapId + " winId=" + windowId +
+            " size=" + width + "x" + height + " stride=" + stride + " offset=" + offset +
+            " depth=" + depth + " modifiers=" + modifiers + " fd=" + fd);
+
+        Window window = client.xServer.windowManager.getWindow(windowId);
+        if (window == null) {
+            if (fd >= 0) XConnectorEpoll.closeFd(fd);
+            throw new BadWindow(windowId);
+        }
+        Pixmap pixmap = client.xServer.pixmapManager.getPixmap(pixmapId);
+        if (pixmap != null) {
+            if (fd >= 0) XConnectorEpoll.closeFd(fd);
+            throw new BadIdChoice(pixmapId);
+        }
+
         long size = (long)stride * height;
 
         if (modifiers == 1255) {
-            Log.d("Dri3", "Creating pixmap from AHardwareBuffer");
             pixmapFromHardwareBuffer(client, pixmapId, width, height, depth, fd);
         }
         else if (modifiers == 1274) {
-            Log.d("Dri3", "Creating pixmap from dmabuf filedescriptor"); 
             pixmapFromFd(client, pixmapId, width, height, stride, offset, depth, fd, size);
-        }    
-    }
-    
-    private void pixmapFromHardwareBuffer(XClient client, int pixmapId, short width, short height, byte depth, int fd) throws IOException, XRequestError {
-        try {
-            GPUImage gpuImage = new GPUImage(fd);
-            Drawable drawable = client.xServer.drawableManager.createDrawable(pixmapId, gpuImage.getStride(), height, depth);
-            drawable.setTexture(gpuImage);
-            client.xServer.pixmapManager.createPixmap(drawable);
         }
-        finally {
-            XConnectorEpoll.closeFd(fd);
-        }   
+        else {
+            XServerTelemetry.log("DRI3", "WARN unknown modifiers=" + modifiers +
+                " pixmapId=" + pixmapId + " winId=" + windowId +
+                " size=" + width + "x" + height + " fd=" + fd + " (closing fd)");
+            if (fd >= 0) XConnectorEpoll.closeFd(fd);
+            throw new BadAlloc();
+        }
     }
 
-    private void pixmapFromFd(XClient client, int pixmapId, short width, short height, int stride, int offset, byte depth, int fd, long size)  throws IOException, XRequestError {
+    private Visual resolveVisual(XClient client, byte depth) {
+        Visual visual = client.xServer.pixmapManager.getVisualForDepth(depth);
+        if (visual == null && (depth == 24 || depth == 32)) {
+            visual = client.xServer.drawableManager.getVisual();
+        }
+        return visual;
+    }
+
+    private void pixmapFromHardwareBuffer(XClient client, int pixmapId, short width, short height, byte depth, int fd) throws IOException, XRequestError {
         try {
+            if (fd < 0 || height <= 0) {
+                XServerTelemetry.log("DRI3", "pixmapFromHardwareBuffer invalid params pixmapId=" + pixmapId +
+                    " size=" + width + "x" + height + " fd=" + fd);
+                throw new BadAlloc();
+            }
+            GPUImage gpuImage = new GPUImage(fd);
+            if (gpuImage.getVirtualData() == null || gpuImage.getStride() <= 0) {
+                XServerTelemetry.log("DRI3", "pixmapFromHardwareBuffer failed pixmapId=" + pixmapId +
+                    " size=" + width + "x" + height + " stride=" + gpuImage.getStride() +
+                    " hasData=" + (gpuImage.getVirtualData() != null) + " fd=" + fd);
+                gpuImage.destroy();
+                throw new BadAlloc();
+            }
+            Visual visual = resolveVisual(client, depth);
+            Drawable drawable = client.xServer.drawableManager.createDrawable(pixmapId, gpuImage.getStride(), height, visual);
+            if (drawable == null) {
+                XServerTelemetry.log("DRI3", "pixmapFromHardwareBuffer createDrawable null pixmapId=" + pixmapId);
+                gpuImage.destroy();
+                throw new BadIdChoice(pixmapId);
+            }
+            drawable.setTexture(gpuImage);
+            Pixmap pixmap = client.xServer.pixmapManager.createPixmap(drawable);
+            if (pixmap != null) {
+                client.registerAsOwnerOfResource(pixmap);
+            } else {
+                client.xServer.drawableManager.removeDrawable(pixmapId);
+                throw new BadIdChoice(pixmapId);
+            }
+        }
+        finally {
+            if (fd >= 0) XConnectorEpoll.closeFd(fd);
+        }
+    }
+
+    private void pixmapFromFd(XClient client, int pixmapId, short width, short height, int stride, int offset, byte depth, int fd, long size) throws IOException, XRequestError {
+        try {
+            if (fd < 0 || size <= 0 || stride < 4 || height <= 0) {
+                XServerTelemetry.log("DRI3", "pixmapFromFd invalid params pixmapId=" + pixmapId +
+                    " size=" + width + "x" + height + " stride=" + stride + " bufSize=" + size + " fd=" + fd);
+                throw new BadAlloc();
+            }
             ByteBuffer buffer = SysVSharedMemory.mapSHMSegment(fd, size, offset, true);
-            if (buffer == null) throw new BadAlloc();
-            
+            if (buffer == null) {
+                XServerTelemetry.log("DRI3", "pixmapFromFd mapSHMSegment failed pixmapId=" + pixmapId +
+                    " bufSize=" + size + " offset=" + offset + " fd=" + fd);
+                throw new BadAlloc();
+            }
+
             short totalWidth = (short)(stride / 4);
-            Drawable drawable = client.xServer.drawableManager.createDrawable(pixmapId, totalWidth, height, depth);
+            if (totalWidth <= 0) {
+                SysVSharedMemory.unmapSHMSegment(buffer, buffer.capacity());
+                throw new BadAlloc();
+            }
+            Visual visual = resolveVisual(client, depth);
+            Drawable drawable = client.xServer.drawableManager.createDrawable(pixmapId, totalWidth, height, visual);
+            if (drawable == null) {
+                SysVSharedMemory.unmapSHMSegment(buffer, buffer.capacity());
+                throw new BadIdChoice(pixmapId);
+            }
             drawable.setData(buffer);
             drawable.setTexture(null);
             drawable.setOnDestroyListener(onDestroyDrawableListener);
-            client.xServer.pixmapManager.createPixmap(drawable);
+            Pixmap pixmap = client.xServer.pixmapManager.createPixmap(drawable);
+            if (pixmap != null) {
+                client.registerAsOwnerOfResource(pixmap);
+            } else {
+                client.xServer.drawableManager.removeDrawable(pixmapId);
+                throw new BadIdChoice(pixmapId);
+            }
         }
         finally {
-            XConnectorEpoll.closeFd(fd);
+            if (fd >= 0) XConnectorEpoll.closeFd(fd);
         }
     }
 

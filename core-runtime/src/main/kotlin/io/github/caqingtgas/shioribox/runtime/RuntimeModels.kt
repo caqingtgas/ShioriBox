@@ -88,5 +88,5 @@ interface ActiveVnSession {
     fun sendMouseScroll(up: Boolean)
     fun setCtrlHeld(held: Boolean)
     fun sendKeyTap(xKeySym: Int)
-    fun stopGracefully()
+    fun stopGracefully(reason: String = "USER_STOP")
 }

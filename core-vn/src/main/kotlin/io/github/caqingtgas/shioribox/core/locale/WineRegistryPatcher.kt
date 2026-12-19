@@ -8,10 +8,10 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.Locale
 
-/** Sections are paths relative to the hive (e.g. Software\Wine), with logical unescaped values. */
+/** Sections are paths relative to the hive (e.g. Software\Wine). DELETE ignores [value]. */
 data class WineRegistryEntry(val section: String, val name: String, val value: String, val type: RegValueType = RegValueType.SZ)
 
-enum class RegValueType { SZ, DWORD, MULTI_SZ }
+enum class RegValueType { SZ, DWORD, MULTI_SZ, DELETE }
 
 /** Patches Wine's prefix files, not the Windows Regedit export format. Run while wineserver is stopped. */
 object WineRegistryPatcher {
@@ -61,18 +61,22 @@ object WineRegistryPatcher {
         }
 
         val addAfter = mutableMapOf<Int, List<String>>()
-        val newSections = mutableListOf<Group>()
+        val newSections = mutableListOf<Pair<String, List<String>>>()
         for ((key, group) in patchesBySection) {
-            val missing = group.entries.filterKeys { (key to it) !in seen }.values.toList()
+            val missing = group.entries.mapNotNull { (name, replacement) ->
+                replacement?.takeIf { (key to name) !in seen }
+            }
+            if (missing.isEmpty()) continue
             val where = lastSection[key]
-            if (where == null) newSections.add(group)
-            else if (missing.isNotEmpty()) {
+            if (where == null) newSections.add(group.section to missing)
+            else {
                 // Preserve key header, #time, #class and other per-key metadata verbatim.
                 var after = where.line
                 while (lines.getOrNull(after + 1)?.text?.trimStart()?.startsWith('#') == true) after++
                 addAfter[after] = missing
             }
         }
+        if (records.isEmpty() && addAfter.isEmpty() && newSections.isEmpty()) return existingContent
 
         return buildString(source.length + 4096) {
             var i = 0
@@ -92,15 +96,16 @@ object WineRegistryPatcher {
                     val key = checkNotNull(sectionKey)
                     val name = record.name.key()
                     if (seen[key to name] == i) {
-                        append(patchesBySection.getValue(key).entries.getValue(name)).append(lines[record.end - 1].eol)
+                        val replacement = patchesBySection.getValue(key).entries.getValue(name)
+                        if (replacement != null) append(replacement).append(lines[record.end - 1].eol)
                     }
                     i = record.end
                 }
             }
-            for (group in newSections) {
+            for ((section, entries) in newSections) {
                 if (isNotEmpty() && last() != '\n' && last() != '\r') append(eol)
-                append(eol).append('[').append(escaped(group.section, section = true)).append(']').append(eol)
-                group.entries.values.forEach { append(it).append(eol) }
+                append(eol).append('[').append(escaped(section, section = true)).append(']').append(eol)
+                entries.forEach { append(it).append(eol) }
             }
         }
     }
@@ -137,7 +142,8 @@ object WineRegistryPatcher {
 
     private data class Line(val text: String, val eol: String)
     private data class Section(val line: Int, val key: String)
-    private data class Group(val section: String, val entries: MutableMap<String, String> = linkedMapOf())
+    // A null replacement removes all matching records and never creates a value.
+    private data class Group(val section: String, val entries: MutableMap<String, String?> = linkedMapOf())
     private data class Value(val name: String, val end: Int)
 
     private fun sectionName(line: String): String? {
@@ -250,9 +256,9 @@ object WineRegistryPatcher {
         return null
     }
 
-    private fun render(patch: WineRegistryEntry): String {
-        val name = if (patch.name.isEmpty()) "@" else "\"${escaped(patch.name)}\""
+    private fun render(patch: WineRegistryEntry): String? {
         val value = when (patch.type) {
+            RegValueType.DELETE -> return null
             RegValueType.SZ -> {
                 require('\u0000' !in patch.value) { "REG_SZ cannot contain a null" }
                 "\"${escaped(patch.value)}\""
@@ -282,6 +288,7 @@ object WineRegistryPatcher {
                 }
             }
         }
+        val name = if (patch.name.isEmpty()) "@" else "\"${escaped(patch.name)}\""
         return "$name=$value"
     }
 

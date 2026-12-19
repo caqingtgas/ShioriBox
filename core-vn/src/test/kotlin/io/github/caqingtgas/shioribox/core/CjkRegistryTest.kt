@@ -9,6 +9,7 @@ import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
+import org.w3c.dom.Document
 import org.xml.sax.InputSource
 
 class CjkRegistryTest {
@@ -78,17 +79,66 @@ class CjkRegistryTest {
     }
 
     @Test
+    fun deletesValuesAndTheirContinuationsWithoutChangingSiblingsOrCreatingKeys() {
+        val head = listOf("WINE REGISTRY Version 2", "", "#arch=win64", "", "[Software\\\\Target] 42",
+            "#time=1dad4f1932", "#class=\"Target class\"")
+        val siblingValues = listOf("\"Keep\"=\"C:\\\\Keep\"", "\"KeepHex\"=hex:de,ad,\\", "  be,ef", "")
+        val duplicateKey = listOf("[software\\\\TARGET] 43", "#time=1dad4f1933", "\"Other\"=dword:00000001")
+        val unrelated = listOf("", "[Software\\\\Unrelated] 99", "\"Obsolete\"=\"unrelated\"", "")
+        val before = (head + listOf(
+            "\"Obsolete\"=\"old\"", "\"OldLink\"=hex(7):4f,00,\\", "  6c,00,\\", "  00,00,00,00",
+        ) + siblingValues + duplicateKey + "\"OBSOLETE\"=\"duplicate\"" + unrelated).joinToString("\r\n")
+        val expected = (head + siblingValues + duplicateKey + unrelated).joinToString("\r\n")
+        val target = "Software\\target"
+        val deletions = listOf(
+            WineRegistryEntry(target, "obsolete", "", RegValueType.DELETE),
+            WineRegistryEntry(target, "OLDLINK", "", RegValueType.DELETE),
+            WineRegistryEntry(target, "MissingValue", "", RegValueType.DELETE),
+            WineRegistryEntry("Software\\MissingKey", "MissingValue", "", RegValueType.DELETE),
+        )
+
+        assertEquals(expected, WineRegistryPatcher.patchContent(before, deletions))
+        assertEquals(expected, WineRegistryPatcher.patchContent(expected, deletions))
+        assertEquals("", WineRegistryPatcher.patchContent("", deletions))
+        val missingFile = temp.resolve("missing.reg").toFile()
+        WineRegistryPatcher.patchFile(missingFile, deletions)
+        assertFalse(missingFile.exists())
+
+        val mixed = deletions + listOf(
+            WineRegistryEntry(target, "Other", "2", RegValueType.DWORD),
+            WineRegistryEntry(target, "NewLink", "A\u0000B", RegValueType.MULTI_SZ),
+            WineRegistryEntry("Software\\NewKey", "NewText", "added"),
+        )
+        val patched = WineRegistryPatcher.patchContent(before, mixed)
+        assertTrue("\"Other\"=dword:00000002" in patched)
+        assertTrue("\"NewLink\"=hex(7):41,00,00,00,42,00,00,00,00,00" in patched)
+        assertTrue("[Software\\\\NewKey]\r\n\"NewText\"=\"added\"" in patched)
+        assertFalse("MissingKey" in patched)
+        assertEquals(patched, WineRegistryPatcher.patchContent(patched, mixed))
+    }
+
+    @Test
     fun buildsValidFontconfigForActualFilesDirAndLocale() {
         val fontDir = "/data/user/0/io.github.caqingtgas.shioribox/files/Drive & Font"
         val cache = "/data/user/0/io.github.caqingtgas.shioribox/files/cache<1>"
-        val text = FontConfigGenerator.generateFontsConf(fontDir, listOf("/custom/font", "/system/fonts"), cache, GameLocale.JA_JP)
+        val extras = listOf("/custom/font", fontDir, "/custom/font", "/system/fonts")
+        val text = FontConfigGenerator.generateFontsConf(fontDir, extras, cache, GameLocale.JA_JP)
         val factory = DocumentBuilderFactory.newInstance().apply {
             setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
             setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
         }
-        val document = factory.newDocumentBuilder().parse(InputSource(StringReader(text)))
-        val dirs = document.getElementsByTagName("dir")
-        assertEquals(listOf(fontDir, "/custom/font", "/system/fonts"), (0 until dirs.length).map { dirs.item(it).textContent })
+        fun parse(config: String) = factory.newDocumentBuilder().parse(InputSource(StringReader(config)))
+        fun dirs(document: Document) = document.getElementsByTagName("dir").let { nodes ->
+            (0 until nodes.length).map { nodes.item(it).textContent }
+        }
+        val document = parse(text)
+        assertEquals(listOf(fontDir, "/custom/font"), dirs(document))
+        for (extraDirs in listOf(extras, extras - "/system/fonts")) {
+            val optedIn = FontConfigGenerator.generateFontsConf(
+                fontDir, extraDirs, cache, GameLocale.JA_JP, includeSystemFonts = true,
+            )
+            assertEquals(listOf(fontDir, "/custom/font", "/system/fonts"), dirs(parse(optedIn)))
+        }
         assertEquals(cache, document.getElementsByTagName("cachedir").item(0).textContent)
         assertEquals("ja", document.getElementsByTagName("test").item(0).textContent.trim())
         assertTrue("Noto Sans CJK JP" in text)

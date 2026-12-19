@@ -24,6 +24,7 @@ import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
 import io.github.caqingtgas.shioribox.core.locale.FontConfigGenerator
+import io.github.caqingtgas.shioribox.core.locale.RegValueType
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
@@ -35,6 +36,9 @@ import java.io.File
 import java.io.InputStreamReader
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -85,6 +89,7 @@ class ShioriLaunchOrchestrator(
     fun prepareEnvironment(
         request: VnLaunchRequest,
         onStage: (String) -> Unit = {},
+        sessionId: String = UUID.randomUUID().toString(),
     ): PreparedLaunchPlan {
         val logsDir = runtimeManager.getLogsDir()
         val t0 = System.currentTimeMillis()
@@ -159,7 +164,6 @@ class ShioriLaunchOrchestrator(
                 wineFontsDir = wineFontsDir.absolutePath,
                 extraFontDirs = listOf(
                     File(imageFsRoot, "usr/share/fonts").absolutePath,
-                    "/system/fonts",
                 ),
                 cacheDir = fontCacheDir.absolutePath,
                 locale = effectiveLocale,
@@ -170,20 +174,29 @@ class ShioriLaunchOrchestrator(
         // 4. Patch user.reg & system.reg ONCE BEFORE launch:
         //    - CJK Replacements + Codepages lock + SystemLink
         //    - Audio driver = alsa (matches our embedded ALSAServer)
-        //    - Native Wine virtual desktop: ALWAYS keep Desktop="Default" (setting Desktop="" crashes
-        //      wineserver with `get_desktop_window failed`!), and toggle Desktops\Default between
-        //      "<WxH>" (virtual desktop) and "" (rootless mode).
+        //    - Native Wine virtual desktop: write Desktop="Default" + Desktops\Default="<WxH>" when
+        //      virtualDesktop=true, and cleanly DELETE both values when virtualDesktop=false (writing
+        //      Desktop="" crashes wineserver with `get_desktop_window failed`).
         val tReg = System.currentTimeMillis()
         val userReg = File(winePrefix, "user.reg")
         val systemReg = File(winePrefix, "system.reg")
         ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, userReg)
         ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
         val safeResolution = request.resolution.takeIf { Regex("^\\d{3,4}x\\d{3,4}$").matches(it) } ?: "1280x720"
+        val desktopPatches = if (request.virtualDesktop) {
+            listOf(
+                WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "Default"),
+                WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", safeResolution),
+            )
+        } else {
+            listOf(
+                WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "", RegValueType.DELETE),
+                WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", "", RegValueType.DELETE),
+            )
+        }
         val userRegPatches = CjkProfileGenerator.buildUserRegPatches(effectiveLocale) + listOf(
             WineRegistryEntry("Software\\Wine\\Drivers", "Audio", "alsa"),
-            WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "Default"),
-            WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", if (request.virtualDesktop) safeResolution else ""),
-        )
+        ) + desktopPatches
         WineRegistryPatcher.patchFile(userReg, userRegPatches)
         WineRegistryPatcher.patchFile(
             systemReg,
@@ -332,10 +345,10 @@ class ShioriLaunchOrchestrator(
         env["ALSA_PLUGIN_DIR"] = File(imageFsRoot, "usr/lib/alsa-lib").absolutePath
 
         if (request.verboseDiagnostics) {
-            // Full X-Ray diagnostics: capture X11/GLX/Vulkan/D3D/module/loaddll/media/font warnings + Vulkan wrapper & Mesa logs
+            // Full X-Ray diagnostics: capture X11/GLX/Vulkan/D3D/module/loaddll/media/font warnings + per-session Vulkan wrapper & Mesa logs
             env["WINEDEBUG"] = "err+all,warn+x11drv,warn+wgl,warn+d3d,warn+vulkan,warn+module,warn+loaddll,warn+dshow,warn+quartz,warn+font,fixme-all"
-            val wrapperLogFile = File(logsDir, "vulkan_wrapper.log")
-            runCatching { wrapperLogFile.delete() }
+            val shortId = sessionId.take(8).replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            val wrapperLogFile = File(logsDir, "vulkan_wrapper_$shortId.log")
             env["WRAPPER_LOG_LEVEL"] = "info"
             env["WRAPPER_LOG_FILE"] = wrapperLogFile.absolutePath
             env["MESA_DEBUG"] = "1"
@@ -485,10 +498,25 @@ class ShioriLaunchOrchestrator(
                 val sc = shmConnector
                 val shm = sysVSharedMemory
                 Thread({
-                    runCatching { xc?.awaitStop(3_000L) }
-                    runCatching { sc?.awaitStop(3_000L) }
-                    runCatching { shm?.deleteAllAfterConsumersStopped() }
-                    releaseSessionSlot()
+                    val xDone = runCatching { xc?.awaitStop(3_000L) ?: true }.getOrDefault(false)
+                    val shmDone = runCatching { sc?.awaitStop(3_000L) ?: true }.getOrDefault(false)
+                    if (xDone && shmDone) {
+                        runCatching { shm?.deleteAllAfterConsumersStopped() }
+                        releaseSessionSlot()
+                    } else {
+                        LauncherLogger.error(
+                            logsDir,
+                            "Cleanup",
+                            "Deferred reap timed out (xDone=$xDone, shmDone=$shmDone); keeping SHM mapped until connectors stop",
+                        )
+                        // Retry briefly before releasing slot; avoid unmapping live SHM under active consumer threads
+                        val xRetry = xDone || runCatching { xc?.awaitStop(4_000L) ?: true }.getOrDefault(false)
+                        val shmRetry = shmDone || runCatching { sc?.awaitStop(4_000L) ?: true }.getOrDefault(false)
+                        if (xRetry && shmRetry) {
+                            runCatching { shm?.deleteAllAfterConsumersStopped() }
+                        }
+                        releaseSessionSlot()
+                    }
                 }, "shioribox-deferred-reap").apply { isDaemon = true }.start()
             }
         }
@@ -506,13 +534,14 @@ class ShioriLaunchOrchestrator(
                 "黄金运行底座尚未就绪（缺少：${status.missingRequiredIds.joinToString(", ")}）"
             }
 
-            plan = prepareEnvironment(request, onStage)
+            plan = prepareEnvironment(request, onStage, sessionId)
             val imageFsRoot = imageFsRootFile.absolutePath
 
             onStage("启动 X11 显示与音频服务…")
+            val shortSessionId = sessionId.take(8)
             XServerTelemetry.startSession(
-                File(logsDir, XServerTelemetry.LOG_FILENAME),
-                sessionId.take(8),
+                File(logsDir, XServerTelemetry.fileNameForSession(shortSessionId)),
+                shortSessionId,
                 request.gameTitle,
             )
             val screenInfo = runCatching { ScreenInfo(request.resolution) }.getOrDefault(ScreenInfo(1280, 720))
@@ -574,7 +603,10 @@ class ShioriLaunchOrchestrator(
         }
 
         val process = startedProcess!!
+        val shortId = sessionId.take(8)
         val stopped = AtomicBoolean(false)
+        // Single atomic terminal state eliminates race between natural crash exit and late onDestroy() stopGracefully().
+        val terminalReason = AtomicReference<String?>(null)
         val logSnippet = StringBuilder()
 
         fun cleanupServicesOnce() {
@@ -617,9 +649,14 @@ class ShioriLaunchOrchestrator(
                     // Flush header immediately so diagnostic bundles NEVER miss a launched session
                     writer.flush()
 
+                    val lineTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
                     BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                         while (true) {
                             val line = reader.readLine() ?: break
+                            val ts = lineTimeFmt.format(Date())
+                            writer.write("[")
+                            writer.write(ts)
+                            writer.write("] ")
                             writer.write(line)
                             writer.newLine()
                             writer.flush()
@@ -635,9 +672,18 @@ class ShioriLaunchOrchestrator(
                     logSnippet.append("ShioriBox launcher error: ").append(t.message).append('\n')
                     LauncherLogger.error(logsDir, "Monitor", "Session ${sessionId.take(8)} stream error: ${t.message}", t)
                 } else {
-                    LauncherLogger.info(logsDir, "Monitor", "Session ${sessionId.take(8)} stream closed after user stop")
+                    LauncherLogger.info(
+                        logsDir,
+                        "Monitor",
+                        "Session $shortId stream closed after stop (reason=${terminalReason.get() ?: "STOPPED"})",
+                    )
                 }
             } finally {
+                // Claim PROCESS_EXITED atomically first so any late teardown call cannot rewrite a natural crash into a user stop.
+                terminalReason.compareAndSet(null, "PROCESS_EXITED")
+                val finalReason = terminalReason.get() ?: "PROCESS_EXITED"
+                val userStopped = finalReason != "PROCESS_EXITED"
+
                 exitCode = runCatching {
                     if (!process.waitFor(2, TimeUnit.SECONDS)) {
                         terminateProcessBounded(process)
@@ -649,8 +695,16 @@ class ShioriLaunchOrchestrator(
                 LauncherLogger.info(
                     logsDir,
                     "Monitor",
-                    "Session ${sessionId.take(8)} ended: exitCode=$exitCode durationMs=$durationMs",
+                    "Session $shortId ended: exitCode=$exitCode durationMs=$durationMs stopReason=$finalReason userStopped=$userStopped",
                 )
+                XServerTelemetry.logForSession(
+                    shortId,
+                    "Session",
+                    "Ended session=$shortId exitCode=$exitCode durationMs=$durationMs stopReason=$finalReason userStopped=$userStopped",
+                )
+                runCatching {
+                    logFile.appendText("# --- Session Ended: stopReason=$finalReason userStopped=$userStopped exitCode=$exitCode durationMs=$durationMs ---\n")
+                }
                 cleanupServicesOnce()
 
                 val findings = CrashDoctorEngine.diagnose(
@@ -663,6 +717,7 @@ class ShioriLaunchOrchestrator(
                         renderer = request.renderer,
                         videoSafeMode = request.videoSafeMode,
                         detectedDisabledHookDlls = request.disabledHookDlls.toList(),
+                        terminatedByUser = userStopped,
                     ),
                 )
                 onFinished(
@@ -711,7 +766,10 @@ class ShioriLaunchOrchestrator(
                 xServer.injectKeyRelease(keycode)
             }
 
-            override fun stopGracefully() {
+            override fun stopGracefully(reason: String) {
+                terminalReason.compareAndSet(null, reason)
+                LauncherLogger.info(logsDir, "Session", "stopGracefully session=$shortId reason=$reason")
+                XServerTelemetry.logForSession(shortId, "Session", "stopGracefully session=$shortId reason=$reason")
                 terminateProcessBounded(process)
                 cleanupServicesOnce()
             }
@@ -732,7 +790,7 @@ class ShioriLaunchOrchestrator(
         if (existingToStop != null) {
             onStage("正在关闭上一场游戏会话…")
             LauncherLogger.info(logsDir, "Session", "Stopping previous session ${existingToStop.sessionId.take(8)} before new launch")
-            Thread({ runCatching { existingToStop.stopGracefully() } }, "shioribox-pre-stop").apply { isDaemon = true }.start()
+            Thread({ runCatching { existingToStop.stopGracefully("PRE_STOP_NEW_SESSION") } }, "shioribox-pre-stop").apply { isDaemon = true }.start()
         } else {
             onStage("等待上一场会话清理完成…")
         }

@@ -15,16 +15,26 @@ import java.util.Locale;
  */
 public final class XServerTelemetry {
     public static final String LOG_FILENAME = "xserver.log";
-    private static final long MAX_BYTES = 256 * 1024L;
+    private static final long MAX_BYTES = 512 * 1024L;
     private static final Object LOCK = new Object();
     private static volatile File logFile = null;
+    private static volatile String activeSessionId = null;
     private static long writtenBytes = 0L;
 
     private XServerTelemetry() {}
 
+    public static String fileNameForSession(String shortSessionId) {
+        if (shortSessionId == null) return LOG_FILENAME;
+        String trimmed = shortSessionId.trim();
+        if (trimmed.isEmpty()) return LOG_FILENAME;
+        String safeId = trimmed.replaceAll("[^A-Za-z0-9]", "_");
+        return "xserver_" + safeId + ".log";
+    }
+
     public static void startSession(File targetFile, String sessionId, String gameTitle) {
         synchronized (LOCK) {
             logFile = targetFile;
+            activeSessionId = sessionId;
             writtenBytes = 0L;
             if (targetFile == null) return;
             try {
@@ -41,21 +51,33 @@ public final class XServerTelemetry {
         }
     }
 
+    public static void logForSession(String expectedSessionId, String tag, String message) {
+        if (expectedSessionId == null) return;
+        synchronized (LOCK) {
+            if (!expectedSessionId.equals(activeSessionId)) return;
+            writeLineLocked(tag, message);
+        }
+    }
+
     public static void log(String tag, String message) {
         File f = logFile;
         if (f == null) return;
         synchronized (LOCK) {
-            if (logFile == null || writtenBytes >= MAX_BYTES) return;
-            try {
-                String ts = new SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(new Date());
-                String line = ts + " [" + tag + "] " + message + "\n";
-                try (OutputStreamWriter w = new OutputStreamWriter(
-                    new FileOutputStream(logFile, true), StandardCharsets.UTF_8
-                )) {
-                    w.write(line);
-                }
-                writtenBytes += line.length();
-            } catch (Throwable ignored) {}
+            writeLineLocked(tag, message);
         }
+    }
+
+    private static void writeLineLocked(String tag, String message) {
+        if (logFile == null || writtenBytes >= MAX_BYTES) return;
+        try {
+            String ts = new SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT).format(new Date());
+            String line = ts + " [" + tag + "] " + message + "\n";
+            try (OutputStreamWriter w = new OutputStreamWriter(
+                new FileOutputStream(logFile, true), StandardCharsets.UTF_8
+            )) {
+                w.write(line);
+            }
+            writtenBytes += line.length();
+        } catch (Throwable ignored) {}
     }
 }

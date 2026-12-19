@@ -24,11 +24,13 @@ import com.winlator.cmod.xserver.requests.WindowRequests;
 
 import java.io.IOException;
 import java.nio.ByteOrder;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class XClientRequestHandler implements RequestHandler {
     public static final byte RESPONSE_CODE_ERROR = 0;
     public static final byte RESPONSE_CODE_SUCCESS = 1;
     public static final int MAX_REQUEST_LENGTH = 65535;
+    private static final AtomicInteger xRequestErrorCount = new AtomicInteger(0);
 
     @Override
     public boolean handleRequest(Client client) throws IOException {
@@ -196,6 +198,7 @@ public class XClientRequestHandler implements RequestHandler {
                     try (XLock lock = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER, XServer.Lockable.DRAWABLE_MANAGER, XServer.Lockable.INPUT_DEVICE)) {
                         WindowRequests.destroySubWindows(client, inputStream, outputStream);
                     }
+                    break;
                 case ClientOpcodes.REPARENT_WINDOW:
                     try (XLock lock = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER)) {
                         WindowRequests.reparentWindow(client, inputStream, outputStream);
@@ -452,13 +455,28 @@ public class XClientRequestHandler implements RequestHandler {
                 default:
                     if (opcode < 0) {
                         Extension extension = client.xServer.extensions.get(opcode);
-                        if (extension != null) extension.handleRequest(client, inputStream, outputStream);
+                        if (extension != null) {
+                            extension.handleRequest(client, inputStream, outputStream);
+                        }
+                        else {
+                            client.skipRequest();
+                            XServerTelemetry.log("X11-WARN", "Unknown extension opcode=" + (opcode & 0xFF));
+                        }
                     }
-                    else Log.d("XClientRequestHandler", "Unsupported opcode " + opcode);
+                    else {
+                        client.skipRequest();
+                        XServerTelemetry.log("X11-WARN", "Unsupported core opcode=" + opcode + " len=" + requestLength);
+                    }
                     break;
             }
         }
         catch (XRequestError e) {
+            int errCount = xRequestErrorCount.incrementAndGet();
+            if (errCount <= 30 || errCount % 50 == 0) {
+                XServerTelemetry.log("X11-ERR", "XRequestError " + e.getClass().getSimpleName() +
+                    " opcode=" + (opcode & 0xFF) + " data=" + (requestData & 0xFF) +
+                    " (#" + errCount + ")");
+            }
             client.skipRequest();
             e.sendError(client, opcode);
         }

@@ -1,6 +1,7 @@
 package com.winlator.cmod.renderer;
 
 import androidx.annotation.Keep;
+import com.winlator.cmod.core.XServerTelemetry;
 import com.winlator.cmod.xserver.Drawable;
 import java.nio.ByteBuffer;
 
@@ -9,6 +10,8 @@ public class GPUImage extends Texture {
     private long imageKHRPtr;
     private ByteBuffer virtualData;
     private short stride;
+    private final short width;
+    private final short height;
     private static boolean supported = false;
 
     static {
@@ -16,30 +19,38 @@ public class GPUImage extends Texture {
     }
 
     public GPUImage(short width, short height) {
+        this.width = width;
+        this.height = height;
         hardwareBufferPtr = createHardwareBuffer(width, height);
         if (hardwareBufferPtr != 0) {
             virtualData = lockHardwareBuffer(hardwareBufferPtr);
             if (virtualData == null) {
                 System.err.println("Error: Failed to lock hardware buffer");
+                XServerTelemetry.log("GPUImage", "lockHardwareBuffer failed size=" + width + "x" + height);
                 destroyHardwareBuffer(hardwareBufferPtr);
                 hardwareBufferPtr = 0;
             }
         } else {
             System.err.println("Error: Failed to create hardware buffer");
+            XServerTelemetry.log("GPUImage", "createHardwareBuffer failed size=" + width + "x" + height);
         }
     }
-    
+
     public GPUImage(int socketFd) {
+        this.width = 0;
+        this.height = 0;
         hardwareBufferPtr = hardwareBufferFromSocket(socketFd);
         if (hardwareBufferPtr != 0) {
             virtualData = lockHardwareBuffer(hardwareBufferPtr);
             if (virtualData == null) {
                 System.err.println("Error: Failed to lock hardware buffer");
+                XServerTelemetry.log("GPUImage", "lockHardwareBuffer(socket) failed fd=" + socketFd);
                 destroyHardwareBuffer(hardwareBufferPtr);
                 hardwareBufferPtr = 0;
             }
         } else {
             System.err.println("Error: Failed to create hardware buffer");
+            XServerTelemetry.log("GPUImage", "hardwareBufferFromSocket failed fd=" + socketFd);
         }
     }
 
@@ -51,9 +62,11 @@ public class GPUImage extends Texture {
             imageKHRPtr = createImageKHR(hardwareBufferPtr, textureId);
             if (imageKHRPtr == 0) {
                 System.err.println("Error: Failed to create EGL image");
-                destroyHardwareBuffer(hardwareBufferPtr);
-                hardwareBufferPtr = 0;
+                XServerTelemetry.log("GPUImage", "createImageKHR failed size=" + width + "x" + height + " textureId=" + textureId);
+                // Keep hardwareBufferPtr alive until destroy() so Drawable.data (virtualData) never dangles.
             }
+        } else {
+            XServerTelemetry.log("GPUImage", "allocateTexture skipped createImageKHR: hardwareBufferPtr==0 size=" + width + "x" + height);
         }
     }
 
@@ -65,6 +78,14 @@ public class GPUImage extends Texture {
 
     public short getStride() {
         return stride;
+    }
+
+    public short getWidth() {
+        return width;
+    }
+
+    public short getHeight() {
+        return height;
     }
 
     @Keep

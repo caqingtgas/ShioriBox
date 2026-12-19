@@ -215,13 +215,13 @@ class VnGameActivity : ComponentActivity() {
                         )
                         // Publish immediately inside IO block before coroutine cancellation can drop the return value
                         if (activityClosed.get()) {
-                            started.stopGracefully()
+                            started.stopGracefully("ACTIVITY_CLOSED_EARLY")
                             return@runCatching null
                         }
                         val previous = activeSessionRef.getAndSet(started)
-                        previous?.let { stopSessionAsync(it) }
+                        previous?.let { stopSessionAsync(it, "SUPERSEDED_BY_NEW_SESSION") }
                         if (activityClosed.get()) {
-                            activeSessionRef.getAndSet(null)?.stopGracefully()
+                            activeSessionRef.getAndSet(null)?.stopGracefully("ACTIVITY_CLOSED_EARLY")
                             return@runCatching null
                         }
                         started
@@ -239,7 +239,7 @@ class VnGameActivity : ComponentActivity() {
                 }
 
                 view.attachSession(session)
-                view.postDelayed({ isLaunchingState.value = false }, 3500L)
+                view.postDelayed({ isLaunchingState.value = false }, 6000L)
             } finally {
                 launchInProgress.set(false)
             }
@@ -281,7 +281,8 @@ class VnGameActivity : ComponentActivity() {
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    startActivity(Intent.createChooser(shareIntent, "分享脱敏诊断包"))
+                    val shareTitle = if (rawDebug) "分享调试诊断包（完整原始日志）" else "分享脱敏诊断包"
+                    startActivity(Intent.createChooser(shareIntent, shareTitle))
                 }
                 .onFailure {
                     Toast.makeText(this@VnGameActivity, "导出失败：${it.message}", Toast.LENGTH_SHORT).show()
@@ -295,10 +296,10 @@ class VnGameActivity : ComponentActivity() {
         WindowInsetsControllerCompat(window, v).show(WindowInsetsCompat.Type.ime())
     }
 
-    private fun stopSessionAsync(sessionToStop: ActiveVnSession?) {
+    private fun stopSessionAsync(sessionToStop: ActiveVnSession?, reason: String = "USER_STOP") {
         if (sessionToStop == null) return
         Thread({
-            runCatching { sessionToStop.stopGracefully() }
+            runCatching { sessionToStop.stopGracefully(reason) }
         }, "shioribox-stop").apply { isDaemon = true }.start()
     }
 
@@ -306,7 +307,7 @@ class VnGameActivity : ComponentActivity() {
         activityClosed.set(true)
         val s = activeSessionRef.getAndSet(null)
         touchView?.attachSession(null)
-        stopSessionAsync(s)
+        stopSessionAsync(s, "USER_SAFE_EXIT")
         finish()
     }
 
@@ -326,7 +327,7 @@ class VnGameActivity : ComponentActivity() {
         val s = activeSessionRef.getAndSet(null)
         touchView?.setOnCtrlStateChangedListener(null)
         touchView?.setOnFirstWindowMappedListener(null)
-        stopSessionAsync(s)
+        stopSessionAsync(s, "ACTIVITY_DESTROY")
         super.onDestroy()
     }
 

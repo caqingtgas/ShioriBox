@@ -151,9 +151,25 @@ public class Window extends XResource {
         return property != null ? property.toString() : "";
     }
 
+    public String getNetWmName() {
+        int atom = Atom.getId("_NET_WM_NAME");
+        Property property = atom > 0 ? getProperty(atom) : null;
+        return property != null ? property.toString() : "";
+    }
+
     public String getClassName() {
         Property property = getProperty(Atom.getId("WM_CLASS"));
         return property != null ? property.toString() : "";
+    }
+
+    public int getTransientFor() {
+        int atom = Atom.getId("WM_TRANSIENT_FOR");
+        Property property = atom > 0 ? getProperty(atom) : null;
+        return property != null && property.data != null && property.data.capacity() >= 4 ? property.getInt(0) : 0;
+    }
+
+    public int getParentId() {
+        return parent != null ? parent.id : 0;
     }
 
     public int getWMHintsValue(WMHints wmHints) {
@@ -163,17 +179,20 @@ public class Window extends XResource {
 
     public int getProcessId() {
         Property property = getProperty(Atom.getId("_NET_WM_PID"));
-        return property != null ? property.getInt(0) : 0;
+        return property != null && property.data != null && property.data.capacity() >= 4 ? property.getInt(0) : 0;
     }
 
     public boolean isWoW64() {
         Property property = getProperty(Atom.getId("_NET_WM_WOW64"));
-        return property != null && property.data.get(0) == 1;
+        return property != null && property.data != null && property.data.capacity() >= 1 && property.data.get(0) == 1;
     }
 
     public long getHandle() {
         Property property = getProperty(Atom.getId("_NET_WM_HWND"));
-        return property != null ? property.getLong(0) : 0;
+        if (property == null || property.data == null) return 0;
+        if (property.data.capacity() >= 8) return property.getLong(0);
+        if (property.data.capacity() >= 4) return Integer.toUnsignedLong(property.getInt(0));
+        return 0;
     }
 
     public boolean isApplicationWindow() {

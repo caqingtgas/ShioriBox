@@ -107,17 +107,30 @@ Java_com_winlator_cmod_xserver_Drawable_copyArea(JNIEnv *env, jclass obj, jshort
         return;
     }
 
+    if (width <= 0 || height <= 0 || srcStride <= 0 || dstStride <= 0 ||
+        srcX < 0 || srcY < 0 || dstX < 0 || dstY < 0) {
+        return;
+    }
+
     jlong srcLength = (*env)->GetDirectBufferCapacity(env, srcData);
     jlong dstLength = (*env)->GetDirectBufferCapacity(env, dstData);
+    jlong frameBytes = (jlong)width * (jlong)height * 4LL;
 
-    if (srcX != 0 || srcY != 0 || dstX != 0 || dstY != 0 || srcLength != dstLength) {
-        int copyAmount = width * 4;
-        for (int16_t y = 0; y < height; y++) {
-            memcpy(dstDataAddr + (dstX + (y + dstY) * dstStride) * 4,
-                   srcDataAddr + (srcX + (y + srcY) * srcStride) * 4, copyAmount);
-        }
+    if (srcX == 0 && srcY == 0 && dstX == 0 && dstY == 0 &&
+        srcStride == width && dstStride == width &&
+        srcLength == dstLength && frameBytes == dstLength) {
+        memcpy(dstDataAddr, srcDataAddr, (size_t)dstLength);
     } else {
-        memcpy(dstDataAddr, srcDataAddr, dstLength);
+        jlong copyAmount = (jlong)width * 4LL;
+        for (int16_t y = 0; y < height; y++) {
+            jlong srcOffset = ((jlong)srcX + (jlong)(y + srcY) * (jlong)srcStride) * 4LL;
+            jlong dstOffset = ((jlong)dstX + (jlong)(y + dstY) * (jlong)dstStride) * 4LL;
+            if (srcOffset < 0 || dstOffset < 0 ||
+                srcOffset + copyAmount > srcLength || dstOffset + copyAmount > dstLength) {
+                break;
+            }
+            memcpy(dstDataAddr + dstOffset, srcDataAddr + srcOffset, (size_t)copyAmount);
+        }
     }
 }
 

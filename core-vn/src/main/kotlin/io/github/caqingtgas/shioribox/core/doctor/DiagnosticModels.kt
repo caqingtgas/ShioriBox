@@ -15,4 +15,13 @@ enum class DiagnosisSeverity { CRITICAL, HIGH, MEDIUM, INFO }
 data class DiagnosticFinding(val ruleId: String, val severity: DiagnosisSeverity, val titleZh: String, val explanationZh: String, val actionLabelZh: String, val actionType: RepairActionType, val matchedEvidence: String)
 
 @Serializable
-data class CrashContext(val exitCode: Int, val runDurationMs: Long, val activeLocale: GameLocale, val wineRuntime: WineRuntimeMode, val renderer: RendererBackend, val videoSafeMode: Boolean, val detectedDisabledHookDlls: List<String> = emptyList())
+data class CrashContext(
+    val exitCode: Int,
+    val runDurationMs: Long,
+    val activeLocale: GameLocale,
+    val wineRuntime: WineRuntimeMode,
+    val renderer: RendererBackend,
+    val videoSafeMode: Boolean,
+    val detectedDisabledHookDlls: List<String> = emptyList(),
+    val terminatedByUser: Boolean = false,
+)

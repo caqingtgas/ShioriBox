@@ -574,7 +574,6 @@ class ShioriRuntimeManager(private val context: Context) {
                         wineFontsDir = fontsDir.absolutePath,
                         extraFontDirs = listOf(
                             File(imageFs, "usr/share/fonts").absolutePath,
-                            "/system/fonts",
                         ),
                         cacheDir = File(imageFs, "usr/var/cache/fontconfig").absolutePath,
                         locale = GameLocale.ZH_CN,

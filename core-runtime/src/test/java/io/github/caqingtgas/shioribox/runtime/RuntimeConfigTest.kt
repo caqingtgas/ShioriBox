@@ -1,9 +1,15 @@
 package io.github.caqingtgas.shioribox.runtime
 
+import com.winlator.cmod.core.XServerTelemetry
+import com.winlator.cmod.xconnector.XOutputStream
+import com.winlator.cmod.xserver.PixmapManager
+import com.winlator.cmod.xserver.events.ShmCompletion
+import com.winlator.cmod.xserver.extensions.MITSHMExtension
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Rule
@@ -11,6 +17,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -314,5 +321,60 @@ class RuntimeConfigTest {
         val text = logFile.readText()
         assertTrue("prefix initialized" in text)
         assertTrue("IllegalStateException: boom" in text)
+    }
+
+    @Test
+    fun xServerTelemetryBuildsSanitizedPerSessionFileNames() {
+        assertEquals("xserver_26942a1e.log", XServerTelemetry.fileNameForSession("26942a1e"))
+        assertEquals("xserver_ab_cd_1.log", XServerTelemetry.fileNameForSession("ab/cd-1"))
+        assertEquals(XServerTelemetry.LOG_FILENAME, XServerTelemetry.fileNameForSession(""))
+        assertEquals(XServerTelemetry.LOG_FILENAME, XServerTelemetry.fileNameForSession(null))
+    }
+
+    @Test
+    fun pixmapManagerResolvesDepth24ToRoot32BitVisual() {
+        val pm = PixmapManager()
+        val v24 = pm.getVisualForDepth(24.toByte())
+        val v32 = pm.getVisualForDepth(32.toByte())
+        assertNotNull(v24)
+        assertNotNull(v32)
+        assertEquals(v32!!.id, v24!!.id)
+    }
+
+    @Test
+    fun shmCompletionEventWritesExact32ByteX11WirePacket() {
+        val out = XOutputStream(64)
+        out.setByteOrder(ByteOrder.LITTLE_ENDIAN)
+        val event = ShmCompletion(64, 0x00400001, 3.toShort(), MITSHMExtension.MAJOR_OPCODE, 0x00400002, 4096)
+        event.send(42.toShort(), out)
+        assertEquals(32, out.buffer.remaining())
+        assertEquals(64.toByte(), out.buffer.get())
+        assertEquals(0.toByte(), out.buffer.get())
+        assertEquals(42.toShort(), out.buffer.short)
+        assertEquals(0x00400001, out.buffer.int)
+        assertEquals(3.toShort(), out.buffer.short)
+        assertEquals(MITSHMExtension.MAJOR_OPCODE, out.buffer.get())
+        assertEquals(0.toByte(), out.buffer.get())
+        assertEquals(0x00400002, out.buffer.int)
+        assertEquals(4096, out.buffer.int)
+        repeat(12) { assertEquals(0.toByte(), out.buffer.get()) }
+    }
+
+    @Test
+    fun mitShmQueryVersionWritesExact32ByteX11Reply() {
+        val out = XOutputStream(64)
+        out.setByteOrder(ByteOrder.LITTLE_ENDIAN)
+        MITSHMExtension.writeQueryVersionReply(7.toShort(), out)
+        assertEquals(32, out.buffer.remaining())
+        assertEquals(1.toByte(), out.buffer.get()) // RESPONSE_CODE_SUCCESS
+        assertEquals(0.toByte(), out.buffer.get()) // sharedPixmaps = false
+        assertEquals(7.toShort(), out.buffer.short) // sequenceNumber
+        assertEquals(0, out.buffer.int) // reply length
+        assertEquals(1.toShort(), out.buffer.short) // majorVersion
+        assertEquals(1.toShort(), out.buffer.short) // minorVersion
+        assertEquals(0.toShort(), out.buffer.short) // uid
+        assertEquals(0.toShort(), out.buffer.short) // gid
+        assertEquals(0.toByte(), out.buffer.get()) // pixmapFormat
+        repeat(15) { assertEquals(0.toByte(), out.buffer.get()) }
     }
 }

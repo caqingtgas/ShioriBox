@@ -3,10 +3,23 @@ package io.github.caqingtgas.shioribox.core.locale
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 
 object FontConfigGenerator {
-    fun generateFontsConf(wineFontsDir: String, extraFontDirs: List<String>, cacheDir: String, locale: GameLocale): String {
+    private const val SYSTEM_FONTS_DIR = "/system/fonts"
+
+    @JvmOverloads
+    fun generateFontsConf(
+        wineFontsDir: String,
+        extraFontDirs: List<String>,
+        cacheDir: String,
+        locale: GameLocale,
+        includeSystemFonts: Boolean = false,
+    ): String {
         val effective = CjkProfileGenerator.resolveEffectiveLocale(locale)
-        val dirs = (listOf(wineFontsDir) + extraFontDirs + "/system/fonts").filter(String::isNotBlank).distinct()
         require(wineFontsDir.isNotBlank() && cacheDir.isNotBlank()) { "font and cache directories must not be empty" }
+        val dirs = buildList {
+            add(wineFontsDir)
+            addAll(extraFontDirs)
+            if (includeSystemFonts) add(SYSTEM_FONTS_DIR)
+        }.filter { it.isNotBlank() && (includeSystemFonts || it != SYSTEM_FONTS_DIR) }.distinct()
         return buildString {
             appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
             appendLine("<fontconfig>")

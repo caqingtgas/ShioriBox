@@ -313,12 +313,25 @@ class GameLibraryRepository(
                 }
             }
 
-            logsDir.listFiles { f -> f.isFile && f.extension == "log" && f.name !in pinnedLogNames }
-                ?.sortedByDescending { it.lastModified() }
-                ?.take(8)
-                ?.forEach { f ->
-                    collected[f.name] = runCatching { f.readText() }.getOrDefault("")
-                }
+            // Prioritize the requested session's logs first, then include recent per-session logs across
+            // all three streams (session / xserver / vulkan_wrapper) so multi-game exports stay complete.
+            val allLogFiles = logsDir.listFiles { f ->
+                f.isFile && f.extension == "log" && f.length() > 0L && f.name !in pinnedLogNames
+            }?.sortedByDescending { it.lastModified() }.orEmpty()
+
+            val shortReqId = sessionId.take(8).replace(Regex("[^A-Za-z0-9]"), "_")
+            val selectedPerSession = linkedSetOf<File>()
+            if (shortReqId.isNotBlank()) {
+                selectedPerSession.addAll(allLogFiles.filter { it.name.contains(shortReqId, ignoreCase = true) })
+            }
+            selectedPerSession.addAll(allLogFiles.filter { it.name.startsWith("session_") }.take(8))
+            selectedPerSession.addAll(allLogFiles.filter { it.name.startsWith("xserver_") }.take(8))
+            selectedPerSession.addAll(allLogFiles.filter { it.name.startsWith("vulkan_wrapper_") }.take(8))
+            selectedPerSession.addAll(allLogFiles.filterNot { it in selectedPerSession }.take(2))
+
+            for (f in selectedPerSession) {
+                collected[f.name] = runCatching { f.readText() }.getOrDefault("")
+            }
 
             if (rawDebugMode) {
                 collected["logcat.log"] = captureProcessLogcat()

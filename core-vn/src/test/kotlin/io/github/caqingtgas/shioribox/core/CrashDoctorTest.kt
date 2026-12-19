@@ -50,6 +50,49 @@ class CrashDoctorTest {
     }
 
     @Test
+    fun skipsAllDiagnosesForUserStopEvenWhenExit143HasErrorEvidence() {
+        val log = """
+            err:wgl:context Couldn't create an OpenGL 4.4 context, trying fallback
+            err:wgl:context PolygonOffset scale factor detection failed, using fallback
+            err:module:import_dll Library MSVCP140.dll not found
+        """.trimIndent()
+        val exited = context.copy(exitCode = 143)
+        assertTrue(CrashDoctorEngine.diagnose(log, exited.copy(terminatedByUser = true)).isEmpty())
+        assertTrue(CrashDoctorEngine.diagnose(log, exited).any { it.ruleId == "missing-vc-redist" })
+    }
+
+    @Test
+    fun ignoresRecoverableWglFallbacksButKeepsRealGraphicsFailures() {
+        val fallback = """
+            DXVK err:wgl:context Couldn't create an OpenGL 4.4 context, trying fallback
+            Vulkan err:wgl:context PolygonOffset scale factor detection failed, using fallback
+        """.trimIndent()
+        val earlyExit = context.copy(detectedDisabledHookDlls = emptyList())
+        val earlyFinding = CrashDoctorEngine.diagnose(fallback, earlyExit).single()
+        assertEquals("early-exit", earlyFinding.ruleId)
+        assertTrue(earlyFinding.matchedEvidence.startsWith("exitCode="))
+        assertTrue(CrashDoctorEngine.diagnose(fallback, earlyExit.copy(runDurationMs = 20_000)).isEmpty())
+        val fatal = "DXVK error: vkCreateDevice VK_ERROR_INITIALIZATION_FAILED"
+        val graphics = CrashDoctorEngine.diagnose("$fallback\n$fatal", earlyExit).single()
+        assertEquals("graphics-init", graphics.ruleId)
+        assertEquals(fatal, graphics.matchedEvidence)
+    }
+
+    @Test
+    fun preservesEvidenceAtBothEndsOfAnOversizedLogLine() {
+        val head = "err:module:import_dll Library MSVCP140.dll not found"
+        val tail = "DXVK error: vkCreateDevice VK_ERROR_INITIALIZATION_FAILED"
+        val log = "$head ${"trace ".repeat(2000)}$tail"
+        val results = CrashDoctorEngine.diagnose(log, context.copy(detectedDisabledHookDlls = emptyList()))
+        assertEquals(setOf("missing-vc-redist", "graphics-init"), results.map { it.ruleId }.toSet())
+        for (result in results) {
+            assertTrue(result.matchedEvidence.startsWith(head))
+            assertTrue(result.matchedEvidence.endsWith(tail))
+            assertTrue(result.matchedEvidence.length <= 400)
+        }
+    }
+
+    @Test
     fun diagnosticZipKeepsUsefulMetadataButScrubsPrivatePathsAndUnapprovedFields() {
         val game = "/storage/emulated/0/My Private Folder/SecretGame"
         val log = """

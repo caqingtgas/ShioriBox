@@ -27,6 +27,7 @@ import com.winlator.cmod.xserver.WindowManager;
 import com.winlator.cmod.xserver.XLock;
 import com.winlator.cmod.xserver.XServer;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 
 import javax.microedition.khronos.egl.EGLConfig;
@@ -57,6 +58,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     private int drawnFrameCount = 0;
     private int lastLoggedWindowCount = -1;
     private int updateContentCount = 0;
+    private volatile boolean surfaceActive = false;
 
     public GLRenderer(XServerView xServerView, XServer xServer) {
         this.xServerView = xServerView;
@@ -77,6 +79,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        surfaceActive = true;
         GPUImage.checkIsSupported();
         String vendor = GLES20.glGetString(GLES20.GL_VENDOR);
         String rendererStr = GLES20.glGetString(GLES20.GL_RENDERER);
@@ -101,6 +104,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     public void onSurfaceChanged(GL10 gl, int width, int height) {
         surfaceWidth = width;
         surfaceHeight = height;
+        surfaceActive = true;
         viewTransformation.update(width, height, xServer.screenInfo.width, xServer.screenInfo.height);
         viewportNeedsUpdate = true;
         XServerTelemetry.log("GL", "onSurfaceChanged surface=" + width + "x" + height +
@@ -109,8 +113,14 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             viewTransformation.viewWidth + "x" + viewTransformation.viewHeight + ") aspect=" + viewTransformation.aspect);
     }
 
+    public void onSurfaceDetached() {
+        surfaceActive = false;
+        XServerTelemetry.log("GL", "onSurfaceDetached");
+    }
+
     @Override
     public void onDrawFrame(GL10 gl) {
+        if (!surfaceActive || surfaceWidth <= 0 || surfaceHeight <= 0) return;
         if (toggleFullscreen) {
             fullscreen = !fullscreen;
             toggleFullscreen = false;
@@ -190,24 +200,31 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     @Override
     public void onMapWindow(Window window) {
-        XServerTelemetry.log("X11-WM", "onMapWindow id=" + window.id + " name=" + window.getName() +
-            " class=" + window.getClassName() + " geom=(" + window.getX() + "," + window.getY() + "," +
+        XServerTelemetry.log("X11-WM", "onMapWindow id=" + window.id +
+            " name=" + window.getName() +
+            " netName=" + window.getNetWmName() +
+            " class=" + window.getClassName() +
+            " parentId=" + window.getParentId() +
+            " transientFor=" + window.getTransientFor() +
+            " pid=" + window.getProcessId() +
+            " hwnd=0x" + Long.toHexString(window.getHandle()) +
+            " geom=(" + window.getX() + "," + window.getY() + "," +
             window.getWidth() + "x" + window.getHeight() + ")");
         xServerView.queueEvent(this::updateScene);
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     @Override
     public void onUnmapWindow(Window window) {
         XServerTelemetry.log("X11-WM", "onUnmapWindow id=" + window.id + " name=" + window.getName());
         xServerView.queueEvent(this::updateScene);
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     @Override
     public void onChangeWindowZOrder(Window window) {
         xServerView.queueEvent(this::updateScene);
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     @Override
@@ -217,12 +234,19 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             Drawable content = window.getContent();
             String texType = (content != null && content.getTexture() != null)
                 ? content.getTexture().getClass().getSimpleName() : "null";
+            int nonBlack = -1;
+            if (content != null) {
+                synchronized (content.renderLock) {
+                    nonBlack = sampleNonBlackPixels(content);
+                }
+            }
             XServerTelemetry.log("X11-WM", "onUpdateWindowContent #" + updateContentCount +
                 " winId=" + window.id + " name=" + window.getName() +
                 " drawable=" + (content != null ? (content.width + "x" + content.height) : "null") +
-                " tex=" + texType);
+                " tex=" + texType +
+                " nonBlack=" + (nonBlack >= 0 ? (nonBlack + "/9") : "n/a"));
         }
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     @Override
@@ -234,24 +258,58 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         	xServerView.queueEvent(() -> updateWindowPosition(window));
         	xServerView.queueEvent(this::updateScene);
         }
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     @Override
     public void onUpdateWindowAttributes(Window window, Bitmask mask) {
-        if (mask.isSet(WindowAttributes.FLAG_CURSOR)) xServerView.requestRender();
+        if (mask.isSet(WindowAttributes.FLAG_CURSOR) && surfaceActive) xServerView.requestRender();
     }
 
     @Override
     public void onPointerMove(short x, short y) {
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
+    private static int sampleNonBlackPixels(Drawable content) {
+        if (content == null || content.width <= 0 || content.height <= 0) return -1;
+        ByteBuffer data = content.getData();
+        if (data == null) return -1;
+        int capacity = data.capacity();
+        if (capacity < 4) return 0;
+
+        Texture texture = content.getTexture();
+        int stride = (texture instanceof GPUImage && ((GPUImage) texture).getStride() > 0)
+            ? ((GPUImage) texture).getStride()
+            : content.width;
+
+        int nonBlack = 0;
+        for (int gy = 0; gy < 3; gy++) {
+            int py = ((gy * 2 + 1) * content.height) / 6;
+            if (py >= content.height) py = content.height - 1;
+            for (int gx = 0; gx < 3; gx++) {
+                int px = ((gx * 2 + 1) * content.width) / 6;
+                if (px >= content.width) px = content.width - 1;
+                long offset = ((long) py * stride + px) * 4L;
+                if (offset >= 0 && offset + 4 <= capacity) {
+                    int idx = (int) offset;
+                    int b0 = data.get(idx) & 0xFF;
+                    int b1 = data.get(idx + 1) & 0xFF;
+                    int b2 = data.get(idx + 2) & 0xFF;
+                    if ((b0 | b1 | b2) != 0) {
+                        nonBlack++;
+                    }
+                }
+            }
+        }
+        return nonBlack;
+    }
 
     private void renderDrawable(Drawable drawable, int x, int y, ShaderMaterial material) {
         if (drawable == null) return;
         synchronized (drawable.renderLock) {
             Texture texture = drawable.getTexture();
+            if (texture == null) return;
             texture.updateFromDrawable(drawable);
 
             XForm.set(tmpXForm1, x, y, drawable.width, drawable.height);
@@ -272,9 +330,19 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         GLES20.glUniform2f(windowMaterial.getUniformLocation("viewSize"), xServer.screenInfo.width, xServer.screenInfo.height);
         quadVertices.bind(windowMaterial.programId);
 
+        int nextFrameNum = drawnFrameCount + 1;
+        boolean shouldLogFrame = nextFrameNum <= 5 || renderableWindows.size() != lastLoggedWindowCount || nextFrameNum % 120 == 0;
+        int sampledNonBlack = -1;
+
         try (XLock lock = xServer.lock(XServer.Lockable.DRAWABLE_MANAGER)) {
             for (RenderableWindow window : renderableWindows) {
                 renderDrawable(window.content, window.rootX, window.rootY, windowMaterial);
+                if (shouldLogFrame && window.content != null) {
+                    synchronized (window.content.renderLock) {
+                        int k = sampleNonBlackPixels(window.content);
+                        if (k > sampledNonBlack) sampledNonBlack = k;
+                    }
+                }
             }
         }
 
@@ -286,10 +354,11 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             XServerTelemetry.log("GL-ERR", "glGetError=0x" + Integer.toHexString(error) + " frame=" + drawnFrameCount);
         }
         drawnFrameCount++;
-        if (drawnFrameCount <= 5 || renderableWindows.size() != lastLoggedWindowCount || drawnFrameCount % 120 == 0) {
+        if (shouldLogFrame) {
             lastLoggedWindowCount = renderableWindows.size();
             XServerTelemetry.log("GL", "drawFrame #" + drawnFrameCount + " renderableWindows=" + renderableWindows.size() +
-                " surface=" + surfaceWidth + "x" + surfaceHeight);
+                " surface=" + surfaceWidth + "x" + surfaceHeight +
+                " nonBlack=" + (sampledNonBlack >= 0 ? (sampledNonBlack + "/9") : "n/a"));
         }
 
     }
@@ -316,7 +385,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     public void toggleFullscreen() {
         toggleFullscreen = true;
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     private Drawable createRootCursorDrawable() {
@@ -346,20 +415,13 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     private void updateScene() {
         try (XLock lock = xServer.lock(XServer.Lockable.WINDOW_MANAGER, XServer.Lockable.DRAWABLE_MANAGER)) {
             renderableWindows.clear();
-            collectRenderableWindows(xServer.windowManager.rootWindow, xServer.windowManager.rootWindow.getX(), xServer.windowManager.rootWindow.getY());
             StringBuilder sb = new StringBuilder();
-            for (RenderableWindow rw : renderableWindows) {
-                if (sb.length() > 0) sb.append("; ");
-                sb.append("(").append(rw.rootX).append(",").append(rw.rootY).append(",")
-                    .append(rw.content != null ? rw.content.width + "x" + rw.content.height : "null")
-                    .append(" tex=").append(rw.content != null && rw.content.getTexture() != null
-                        ? rw.content.getTexture().getClass().getSimpleName() : "null").append(")");
-            }
+            collectRenderableWindows(xServer.windowManager.rootWindow, xServer.windowManager.rootWindow.getX(), xServer.windowManager.rootWindow.getY(), sb);
             XServerTelemetry.log("GL", "updateScene count=" + renderableWindows.size() + " [" + sb + "]");
         }
     }
 
-    private void collectRenderableWindows(Window window, int x, int y) {
+    private void collectRenderableWindows(Window window, int x, int y, StringBuilder sb) {
         if (!window.attributes.isMapped()) return;
         if (window != xServer.windowManager.rootWindow) {
             boolean viewable = true;
@@ -375,12 +437,27 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
                 }
             }
 
-            if (viewable)
-                renderableWindows.add(new RenderableWindow(window.getContent(), x, y));
+            if (viewable) {
+                Drawable content = window.getContent();
+                renderableWindows.add(new RenderableWindow(content, x, y));
+                if (sb.length() > 0) sb.append("; ");
+                sb.append("id=").append(window.id)
+                    .append(" name=").append(window.getName())
+                    .append(" netName=").append(window.getNetWmName())
+                    .append(" parentId=").append(window.getParentId())
+                    .append(" transientFor=").append(window.getTransientFor())
+                    .append(" pid=").append(window.getProcessId())
+                    .append(" hwnd=0x").append(Long.toHexString(window.getHandle()))
+                    .append(" (").append(x).append(",").append(y).append(",")
+                    .append(content != null ? content.width + "x" + content.height : "null")
+                    .append(" tex=").append(content != null && content.getTexture() != null
+                        ? content.getTexture().getClass().getSimpleName() : "null")
+                    .append(")");
+            }
         }
 
         for (Window child : window.getChildren()) {
-            collectRenderableWindows(child, child.getX() + x, child.getY() + y);
+            collectRenderableWindows(child, child.getX() + x, child.getY() + y, sb);
         }
     }
 
@@ -405,7 +482,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     public void setCursorVisible(boolean cursorVisible) {
         this.cursorVisible = cursorVisible;
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     public boolean isCursorVisible() {
@@ -418,7 +495,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     public void setScreenOffsetYRelativeToCursor(boolean screenOffsetYRelativeToCursor) {
         this.screenOffsetYRelativeToCursor = screenOffsetYRelativeToCursor;
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     public boolean isFullscreen() {
@@ -431,7 +508,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     public void setMagnifierZoom(float magnifierZoom) {
         this.magnifierZoom = magnifierZoom;
-        xServerView.requestRender();
+        if (surfaceActive) xServerView.requestRender();
     }
 
     public int getSurfaceWidth() {

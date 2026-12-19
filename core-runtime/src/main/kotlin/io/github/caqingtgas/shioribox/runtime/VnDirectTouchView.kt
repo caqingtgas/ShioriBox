@@ -85,6 +85,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     }
 
     fun onHostPause() {
+        xServerView?.renderer?.onSurfaceDetached()
         xServerView?.onPause()
     }
 
@@ -96,21 +97,30 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
             }
             windowListener = null
             firstWindowSignaled = false
+            xServerView?.renderer?.onSurfaceDetached()
             this.xServer?.setRenderer(null)
             xServerView?.onPause()
             removeAllViews()
             this.xServer = xServer
             xServerView = if (xServer != null) {
                 val listener = object : WindowManager.OnWindowModificationListener {
+                    private fun isRealGameWindow(window: Window): Boolean {
+                        if (window == xServer.windowManager.rootWindow) return false
+                        if (window.width <= 16 || window.height <= 16) return false
+                        val cls = window.className.orEmpty()
+                        if (cls.contains("explorer.exe", ignoreCase = true)) return false
+                        return true
+                    }
+
                     override fun onMapWindow(window: Window) {
-                        if (!firstWindowSignaled && window != xServer.windowManager.rootWindow) {
+                        if (!firstWindowSignaled && isRealGameWindow(window)) {
                             firstWindowSignaled = true
                             onFirstWindowMapped?.invoke()
                         }
                     }
 
                     override fun onUpdateWindowContent(window: Window) {
-                        if (!firstWindowSignaled && window != xServer.windowManager.rootWindow) {
+                        if (!firstWindowSignaled && isRealGameWindow(window)) {
                             firstWindowSignaled = true
                             onFirstWindowMapped?.invoke()
                         }

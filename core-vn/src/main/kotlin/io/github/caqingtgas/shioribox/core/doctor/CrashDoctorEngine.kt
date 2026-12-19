@@ -5,6 +5,8 @@ import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 
 object CrashDoctorEngine {
+    // Keep the original 4 Ki-character head window and an equally sized tail on oversized lines.
+    private const val LINE_SCAN_LIMIT = 2 * 4096 + 3
     private val vc = Regex("""\b(?:msvcp|vcruntime|msvcr)[a-z0-9_]*\.dll\b""", RegexOption.IGNORE_CASE)
     private val dx9 = Regex("""\bd3dx9_[a-z0-9_]+\.dll\b""", RegexOption.IGNORE_CASE)
     private val missing = Regex("""(?i)\b(?:import_dll|not found|missing|cannot (?:find|load)|could not (?:find|load)|failed to (?:open|load)|unresolved)\b""")
@@ -19,30 +21,36 @@ object CrashDoctorEngine {
     private val prefixCoreMissing = Regex("""(?i)(?:could not load kernel32\.dll|init_wow64 could not load)""")
 
     fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
-        val evidence = logText.lineSequence().map { it.take(4096) }.filter(String::isNotBlank)
+        if (context.terminatedByUser) return emptyList()
         val earlyAbort = context.exitCode != 0 && context.runDurationMs in 0..15_000
         val findings = mutableListOf<DiagnosticFinding>()
+        // Match against bounded text, but redact the original line before clipping displayed evidence.
+        fun firstEvidence(matches: (String) -> Boolean): String? = logText.lineSequence().firstOrNull {
+            val bounded = abbreviateMiddle(it, LINE_SCAN_LIMIT)
+            bounded.isNotBlank() && matches(bounded)
+        }
         fun find(
             id: String, severity: DiagnosisSeverity, title: String, explanation: String, label: String,
             action: RepairActionType, line: String
         ) {
-            findings.add(DiagnosticFinding(id, severity, title, explanation, label, action, scrubSensitivePaths(line).take(400)))
+            val evidence = abbreviateMiddle(scrubSensitivePaths(line), 400)
+            findings.add(DiagnosticFinding(id, severity, title, explanation, label, action, evidence))
         }
-        evidence.firstOrNull { prefixCoreMissing.containsMatchIn(it) }?.let { line ->
+        firstEvidence { prefixCoreMissing.containsMatchIn(it) }?.let { line ->
             find("wine-prefix-incomplete", DiagnosisSeverity.HIGH, "Wine 容器系统目录尚未完整初始化",
                 "缺少核心系统 DLL（如 kernel32 / wow64）。请回到「底座」页点击初始化容器或重装 Proton 引擎后再试。",
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
-        evidence.firstOrNull { vc.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
-            val dll = vc.find(line)?.value.orEmpty()
+        firstEvidence { vc.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
+            val dll = vc.find(abbreviateMiddle(line, LINE_SCAN_LIMIT))?.value.orEmpty()
             val is14 = Regex("""(?i)(?:msvcp|msvcr|vcruntime)14\d""").containsMatchIn(dll)
             find("missing-vc-redist", DiagnosisSeverity.HIGH,
                 if (is14) "缺少 Visual C++ 2015–2022 运行库" else "缺少 Visual C++ 运行库",
                 "程序找不到 $dll。按游戏位数从微软官方安装对应运行库后再试。",
                 "查看安装指引", RepairActionType.INSTALL_VC_REDIST, line)
         }
-        evidence.firstOrNull { dx9.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
-            val dll = dx9.find(line)?.value.orEmpty()
+        firstEvidence { dx9.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
+            val dll = dx9.find(abbreviateMiddle(line, LINE_SCAN_LIMIT))?.value.orEmpty()
             find("missing-d3dx9", DiagnosisSeverity.HIGH, "缺少旧版 DirectX 9 组件",
                 "程序找不到 $dll。切换渲染后端不会补齐该文件，请用游戏自带或官方 DirectX 安装程序补装；也可导出日志定位。",
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
@@ -55,17 +63,17 @@ object CrashDoctorEngine {
                 "如这款游戏依赖汉化或兼容补丁，可以启用已识别的同目录代理库后重试。",
                 "启用外挂 DLL", RepairActionType.ENABLE_HOOK_DLLS, safeNames.joinToString("、"))
         }
-        if (!context.videoSafeMode && earlyAbort) evidence.firstOrNull {
+        if (!context.videoSafeMode && earlyAbort) firstEvidence {
             video.containsMatchIn(it) && failure.containsMatchIn(it)
         }?.let { line ->
             find("op-video-decode", DiagnosisSeverity.HIGH, "片头过场视频解码异常",
                 "游戏在初始化视频时退出。开启视频安全模式再试，游戏原文件不会被改动。",
                 "开启视频安全模式", RepairActionType.ENABLE_VIDEO_SAFE_MODE, line)
         }
-        if (context.exitCode != 0) evidence.firstOrNull { localeError.containsMatchIn(it) }?.let { line ->
+        if (context.exitCode != 0) firstEvidence { localeError.containsMatchIn(it) }?.let { line ->
             val useJp = when {
                 context.activeLocale == GameLocale.JA_JP -> false
-                wantsJapanese.containsMatchIn(line) -> true
+                wantsJapanese.containsMatchIn(abbreviateMiddle(line, LINE_SCAN_LIMIT)) -> true
                 context.activeLocale in listOf(GameLocale.ZH_TW, GameLocale.EN_US) -> false
                 else -> true
             }
@@ -74,10 +82,11 @@ object CrashDoctorEngine {
                 if (useJp) "切换到日区" else "切换到简体中文",
                 if (useJp) RepairActionType.SWITCH_LOCALE_JP else RepairActionType.SWITCH_LOCALE_ZH_CN, line)
         }
-        if (context.exitCode != 0) evidence.firstOrNull {
-            graphics.containsMatchIn(it) && failure.containsMatchIn(it)
+        if (context.exitCode != 0) firstEvidence {
+            graphics.containsMatchIn(it) && failure.containsMatchIn(it) && !isRecoverableWglFallback(it)
         }?.let { line ->
-            val system = driverError.containsMatchIn(line) || context.renderer == RendererBackend.WINED3D
+            val system = driverError.containsMatchIn(abbreviateMiddle(line, LINE_SCAN_LIMIT)) ||
+                context.renderer == RendererBackend.WINED3D
             find("graphics-init", DiagnosisSeverity.HIGH, "图形驱动或渲染后端初始化失败",
                 if (system) "改用设备原生 Vulkan 驱动重试，避开当前驱动兼容问题。"
                 else "改用 WineD3D 重试，避开当前 DXVK 初始化问题。",
@@ -85,15 +94,15 @@ object CrashDoctorEngine {
                 if (system) RepairActionType.SWITCH_DRIVER_SYSTEM else RepairActionType.SWITCH_RENDERER_WINED3D, line)
         }
         if (context.wineRuntime == WineRuntimeMode.ARM64EC_FEX && context.exitCode != 0) {
-            val bit = evidence.firstOrNull { x86.containsMatchIn(it) }
-            val transFail = evidence.firstOrNull { translator.containsMatchIn(it) && failure.containsMatchIn(it) }
+            val bit = firstEvidence { x86.containsMatchIn(it) }
+            val transFail = firstEvidence { translator.containsMatchIn(it) && failure.containsMatchIn(it) }
             if (bit != null && (transFail != null || earlyAbort)) {
                 find("x86-translation", DiagnosisSeverity.HIGH, "当前运行时与 32 位游戏可能不兼容",
                     "对老旧 32 位游戏，WoW64 + Box64 是更稳妥的默认选项。",
                     "切换到 WoW64 + Box64", RepairActionType.SWITCH_WINE_WOW64_BOX64, transFail ?: bit)
             }
         }
-        if (context.exitCode != 0) evidence.firstOrNull {
+        if (context.exitCode != 0) firstEvidence {
             it.contains("import_dll", ignoreCase = true) && missing.containsMatchIn(it) &&
                 !vc.containsMatchIn(it) && !dx9.containsMatchIn(it) && !video.containsMatchIn(it)
         }?.let { line ->
@@ -102,12 +111,24 @@ object CrashDoctorEngine {
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
         if (findings.isEmpty() && earlyAbort) {
-            val line = evidence.firstOrNull(failure::containsMatchIn) ?: "exitCode=${context.exitCode}, durationMs=${context.runDurationMs}"
+            val line = firstEvidence { failure.containsMatchIn(it) && !isRecoverableWglFallback(it) }
+                ?: "exitCode=${context.exitCode}, durationMs=${context.runDurationMs}"
             find("early-exit", DiagnosisSeverity.INFO, "游戏启动后很快退出",
                 "日志没有足够信息定位原因。导出脱敏诊断包便于定位问题。",
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
         return findings.sortedBy { it.severity.ordinal }
+    }
+
+    private fun isRecoverableWglFallback(line: String): Boolean =
+        line.contains("Couldn't create an OpenGL 4.4 context, trying fallback", ignoreCase = true) ||
+            line.contains("PolygonOffset scale factor detection failed, using fallback", ignoreCase = true)
+
+    private fun abbreviateMiddle(text: String, limit: Int): String {
+        if (text.length <= limit) return text
+        val marker = " … "
+        val head = (limit - marker.length) / 2
+        return text.take(head) + marker + text.takeLast(limit - marker.length - head)
     }
 
     fun scrubSensitivePaths(logText: String, gameDirPath: String? = null): String {
