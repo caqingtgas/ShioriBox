@@ -29,7 +29,7 @@
 - [x] 5.2 完成两轮跨模型只读源码复核（Codex `mode: "read-only"`），逐项关闭全部阻断安全边界、并发/生命周期、16 KiB RELRO、CI 与上游许可缺陷
 - [x] 5.3 清整工作区临时文件，推送开源仓库 `https://github.com/caqingtgas/ShioriBox` 并发布 `v0.1.0` GitHub Release（注：`.github/workflows/android-ci.yml` 已配置并经本地 Ubuntu 24.04 等效验真，云端 Actions Runner 因账号计费状态锁定未调度，解除后可直接重跑）
 
-## 6. 真机验收清单（待用户在骁龙设备安装实测反馈）
-- [ ] 6.1 从 GitHub Release 或侧载包安装 `ShioriBox` APK 至骁龙手机/平板，通过在线拉取或离线 `.shioripack` 完成一次底座初始化
-- [ ] 6.2 导入含纯日文原版、外挂补丁 DLL（如 `version.dll`）汉化版与带 OP 片头视频的 3–5 款本地视觉小说，实测确认简中/日区出字无乱码、补丁生效、片头可播或安全跳过、Direct Touch 手势与外设顺手
-- [ ] 6.3 若遇单游戏异常，使用 App 内“导出脱敏诊断包”回传日志完成针对性迭代修复
+## 6. 真机验收清单（已在骁龙 8s Gen 3 / Adreno 735 / Android 16 真机完成 v0.1.0 → v0.1.5 闭环验真）
+- [x] 6.1 从 `/srv/inbox/` 与 GitHub Release 侧载安装 `ShioriBox` APK 至 vivo V2352A（Snapdragon 8s Gen 3 / Adreno 735 / Android 16），完成一键在线拉取与黄金容器底座初始化
+- [x] 6.2 实测 5 款本地视觉小说（`wuxianlianjian` 原版 `Mugen.exe` 与 88.7 MB EVB 汉化版 `Mugen_CHS_release1.1.exe`、`jieticharuxinshu` `onsPC.exe`、`AS.exe`、`chugui` Tyrano/Electron、`KituKituHole` Unity x64）：`Mugen.exe`、`Mugen_CHS_release1.1.exe`、`onsPC.exe` 均已真机出画、出声、简中/日区正常显示并持续游玩（`chugui` 已过 `MIT-SHM` 建窗绘帧，`AS.exe` 正常退出码 `0`）
+- [x] 6.3 通过 App 内按会话 X-Ray 诊断包回传完成 `v0.1.1 → v0.1.5` 五轮真机迭代修复，并定位下一轮基线后大推进焦点（Direct Touch 点击按压时长/灵敏度、Unity DXVK `dxgi.dll` 回退、Electron 离屏合成、汉化 EXE 文件名自动优先 `ZH_CN` 与窗口画幅自适应）

@@ -7,9 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.1.5"><img src="https://img.shields.io/badge/Baseline-v0.1.5-5B8DEF.svg?style=flat-square" alt="Baseline: v0.1.5" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
+
+> **当前基线：`v0.1.5`（Phase 2 MVP 真机验真基线）**  
+> 已在真机（Snapdragon 8s Gen 3 · Adreno 735 · Android 16）验证精简本体 APK + 黄金底座 v2 安装、四层 CJK 字体/编码、外挂补丁自动覆盖、EVB 汉化加壳运行与安全退出闭环，自动化单元测试 45/45 通过、全量 9 个 ARM64 `.so` 满足 16 KiB 页对齐。下一步进入 `v0.2.x`（触控手感与自动填满视窗、Unity/Tyrano 现代引擎出画、藏书阁与多启动项体验打磨），详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

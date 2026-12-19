@@ -1,9 +1,9 @@
-# Spec Delta: cjk-runtime-env
+# cjk-runtime-env Specification
 
 ## Purpose
 定义 ShioriBox 四层 CJK 字体与多区域编码根治机制，确保在 Android Bionic 容器下无需重建容器即可单游戏准确生效简中（CP936）、日区（CP932）、繁中（CP950）与西文（CP1252）编码，且常见中日繁硬编码字体均无方块乱码。
 
-## ADDED Requirements
+## Requirements
 
 ### Requirement: Android Bionic `libvnlocale.so` 双通道 `setlocale` 拦截
 系统 MUST 编译并预载原生 ARM64 共享库 `libvnlocale.so`，同时拦截直接调用的 `setlocale()` 与 Box64 动态加载路径使用的 `dlsym(..., "setlocale")`：当存在有效环境变量 `VN_WINE_LOCALE`（或非 `C`/`POSIX` 的 `LC_ALL`）时，底层仍向真实 Bionic 传入 `"C.UTF-8"` 以维持 UTF-8 正确性，但向调用方查询 `LC_CTYPE` / `LC_MESSAGES` 时返回目标区域字符串（如 `ja_JP.UTF-8`、`zh_CN.UTF-8`、`zh_TW.UTF-8`），同时对 `LC_NUMERIC` 的 `"C"` 请求原样透传以防破坏数值解析。
@@ -17,7 +17,7 @@
 - **THEN** `libvnlocale.so` 直接透传至真实 Bionic `setlocale(LC_NUMERIC, "C")` 而不覆盖小数点区域规则
 
 ### Requirement: 受控动态 `fonts.conf` 生成
-系统 MUST 在容器初始化及每次启动前基于当前应用真实的 `filesDir` 路径生成 `usr/etc/fonts/fonts.conf` 与语言优先配置，显式索引容器内 `drive_c/windows/Fonts`、应用托管字体目录与 Android `/system/fonts`（次级兜底），设定可写的 `<cachedir>`，彻底消除上游 `imagefs` 硬编码 `/data/data/com.winlator.cmod` 失效路径的问题。
+系统 MUST 在容器初始化及每次启动前基于当前应用真实的 `filesDir` 路径生成 `usr/etc/fonts/fonts.conf` 与语言优先配置，默认仅索引容器内 `drive_c/windows/Fonts` 与应用托管字体目录（默认排除 Android `/system/fonts` 以避免 OEM 系统字体干扰，允许显式按需启用），设定可写的 `<cachedir>`，彻底消除上游 `imagefs` 硬编码 `/data/data/com.winlator.cmod` 失效路径的问题。
 
 #### Scenario: 为日区视觉小说生成 `fonts.conf`
 - **WHEN** 目标游戏区域为 `JA_JP` 且应用数据根目录为 `/data/user/0/io.github.caqingtgas.shioribox/files`
