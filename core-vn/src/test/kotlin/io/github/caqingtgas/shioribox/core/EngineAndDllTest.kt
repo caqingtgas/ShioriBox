@@ -60,6 +60,7 @@ class EngineAndDllTest {
             "reallive" to listOf("SEEN.TXT", "Gameexe.ini"),
             "avg32" to listOf("AVG3217.EXE", "SEEN.TXT"),
             "advhd" to listOf("Rio.arc", "Chip.arc"),
+            "ai6win" to listOf("AI6WIN.exe", "mes.arc", "ev08a.VSD"),
             "majiro" to listOf("Majiro.exe", "data00.arc"),
             "softpal" to listOf("Script.src", "archive.dat"),
             "cmvs" to listOf("script.cpz"),

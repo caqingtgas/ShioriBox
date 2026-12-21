@@ -60,7 +60,7 @@ object PeInspector {
     private inline fun guarded(block: () -> PeInspectionResult): PeInspectionResult = try {
         block()
     } catch (e: MalformedPe) {
-        PeInspectionResult(isValidPe = false, errorMessage = e.message)
+        PeInspectionResult(isValidPe = false, architecture = e.architecture, errorMessage = e.message)
     } catch (_: IOException) {
         PeInspectionResult(isValidPe = false, errorMessage = "unable to read complete PE data")
     } catch (_: SecurityException) {
@@ -97,59 +97,66 @@ object PeInspector {
             else -> malformed("unrecognized optional header magic")
         }
         checkPe(optionalSize >= dirOffset, "truncated optional header")
-        val dirCount = optional.u32(dirOffset - 4)
-        checkPe(dirCount <= (optionalSize - dirOffset) / 8, "truncated data directory table")
-        val headerSize = optional.u32(60)
-        val sectionTableOffset = peOffset + 24 + optionalSize
-        val sectionTableSize = sectionCount * 40
-        checkPe(headerSize >= sectionTableOffset + sectionTableSize && headerSize <= source.size, "invalid SizeOfHeaders")
-        val table = source.read(sectionTableOffset, sectionTableSize)
-        val sections = (0 until sectionCount).map { index ->
-            val base = index * 40
-            Section(
-                table.u32(base + 12), table.u32(base + 8), table.u32(base + 20), table.u32(base + 16)
-            ).also {
-                checkPe(it.rva + it.size <= RVA_SPACE, "section RVA range wraps")
-                if (it.rawSize > 0) {
-                    checkPe(it.rawOffset >= headerSize, "section raw data overlaps headers")
-                    source.checkRange(it.rawOffset, it.rawSize)
+        // Header + machine/PE magic are mutually validated; preserve architecture if later
+        // section/import-table checks reject a fan-patched or packed binary.
+        val verifiedArch = arch
+        try {
+            val dirCount = optional.u32(dirOffset - 4)
+            checkPe(dirCount <= (optionalSize - dirOffset) / 8, "truncated data directory table")
+            val headerSize = optional.u32(60)
+            val sectionTableOffset = peOffset + 24 + optionalSize
+            val sectionTableSize = sectionCount * 40
+            checkPe(headerSize >= sectionTableOffset + sectionTableSize && headerSize <= source.size, "invalid SizeOfHeaders")
+            val table = source.read(sectionTableOffset, sectionTableSize)
+            val sections = (0 until sectionCount).map { index ->
+                val base = index * 40
+                Section(
+                    table.u32(base + 12), table.u32(base + 8), table.u32(base + 20), table.u32(base + 16)
+                ).also {
+                    checkPe(it.rva + it.size <= RVA_SPACE, "section RVA range wraps")
+                    if (it.rawSize > 0) {
+                        checkPe(it.rawOffset >= headerSize, "section raw data overlaps headers")
+                        source.checkRange(it.rawOffset, it.rawSize)
+                    }
                 }
+            }.filter { it.size > 0 }.sortedBy { it.rva }
+            var previousEnd = headerSize
+            for (s in sections) {
+                checkPe(s.rva >= previousEnd, "ambiguous section RVA ranges")
+                previousEnd = s.rva + s.size
             }
-        }.filter { it.size > 0 }.sortedBy { it.rva }
-        var previousEnd = headerSize
-        for (s in sections) {
-            checkPe(s.rva >= previousEnd, "ambiguous section RVA ranges")
-            previousEnd = s.rva + s.size
-        }
-        val map = RvaMap(headerSize, sections)
-        fun directory(index: Int): Directory? {
-            if (index >= dirCount) return null
-            val pos = dirOffset + index * 8
-            val rva = optional.u32(pos)
-            val size = optional.u32(pos + 4)
-            if (rva == 0L && size == 0L) return null
-            checkPe(rva != 0L && size != 0L, "incomplete directory #$index")
-            return Directory(map.offset(rva, size), size)
-        }
+            val map = RvaMap(headerSize, sections)
+            fun directory(index: Int): Directory? {
+                if (index >= dirCount) return null
+                val pos = dirOffset + index * 8
+                val rva = optional.u32(pos)
+                val size = optional.u32(pos + 4)
+                if (rva == 0L && size == 0L) return null
+                checkPe(rva != 0L && size != 0L, "incomplete directory #$index")
+                return Directory(map.offset(rva, size), size)
+            }
 
-        val imports = directory(1)?.let { readImports(source, map, it) }.orEmpty()
-        val isDotNet = directory(14)?.let { clr ->
-            checkPe(clr.size >= CLR_HEADER_SIZE, "truncated CLR header")
-            val cb = source.read(clr.offset, 4).u32(0)
-            checkPe(cb >= CLR_HEADER_SIZE && cb <= clr.size, "invalid CLR header size")
-            true
-        } ?: false
-        return PeInspectionResult(
-            isValidPe = true,
-            architecture = arch,
-            isDotNet = isDotNet,
-            importedDlls = imports,
-            requiresVcRedist = imports.any { it.startsWith("msvcp") || it.startsWith("vcruntime") || it.startsWith("msvcr") },
-            requiresD3dx9 = imports.any { it.startsWith("d3dx9_") },
-            usesDirectDraw = "ddraw.dll" in imports,
-            usesDirect3d9 = "d3d9.dll" in imports,
-            usesDirect3d11 = "d3d11.dll" in imports
-        )
+            val imports = directory(1)?.let { readImports(source, map, it) }.orEmpty()
+            val isDotNet = directory(14)?.let { clr ->
+                checkPe(clr.size >= CLR_HEADER_SIZE, "truncated CLR header")
+                val cb = source.read(clr.offset, 4).u32(0)
+                checkPe(cb >= CLR_HEADER_SIZE && cb <= clr.size, "invalid CLR header size")
+                true
+            } ?: false
+            return PeInspectionResult(
+                isValidPe = true,
+                architecture = arch,
+                isDotNet = isDotNet,
+                importedDlls = imports,
+                requiresVcRedist = imports.any { it.startsWith("msvcp") || it.startsWith("vcruntime") || it.startsWith("msvcr") },
+                requiresD3dx9 = imports.any { it.startsWith("d3dx9_") },
+                usesDirectDraw = "ddraw.dll" in imports,
+                usesDirect3d9 = "d3d9.dll" in imports,
+                usesDirect3d11 = "d3d11.dll" in imports
+            )
+        } catch (e: MalformedPe) {
+            throw MalformedPe(e.message ?: "malformed PE structure", verifiedArch)
+        }
     }
 
     private fun readImports(source: Source, map: RvaMap, table: Directory): List<String> {
@@ -228,7 +235,7 @@ object PeInspector {
     private fun ByteArray.u32(at: Int) = u16(at).toLong() or (u16(at + 2).toLong() shl 16)
     private fun checkPe(condition: Boolean, reason: String) { if (!condition) malformed(reason) }
     private fun malformed(reason: String): Nothing = throw MalformedPe(reason)
-    private class MalformedPe(reason: String) : RuntimeException(reason)
+    private class MalformedPe(reason: String, val architecture: PeArchitecture = PeArchitecture.UNKNOWN) : RuntimeException(reason)
 
     private const val RVA_SPACE = 0x1_0000_0000L
     private const val CLR_HEADER_SIZE = 72L

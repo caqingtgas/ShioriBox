@@ -41,8 +41,38 @@ object GameDirectoryScanner {
         return all.filter { scoreExecutable(it, gameDir, gameName) >= 0 }.ifEmpty { all }
     }
 
+    fun deriveDisplayTitle(gameDir: File, fallbackExe: File? = null): String {
+        val dirName = gameDir.name.trim()
+        val lower = dirName.lowercase(Locale.ROOT)
+        if (dirName.isNotEmpty() && (lower in GENERIC_SUBDIR_NAMES || GENERIC_SUBDIR_REGEX.matches(dirName))) {
+            val parentName = gameDir.parentFile?.name?.trim().orEmpty()
+            if (parentName.isNotEmpty() && parentName.lowercase(Locale.ROOT) !in GENERIC_PARENT_ROOTS) {
+                return "$parentName · $dirName"
+            }
+        }
+        return dirName.ifBlank { fallbackExe?.nameWithoutExtension.orEmpty() }
+    }
+
+    fun findRegistryHelperName(vararg dirs: File): String? {
+        val seen = LinkedHashSet<String>()
+        for (dir in dirs) {
+            if (!isDirectory(dir)) continue
+            val key = runCatching { dir.canonicalPath }.getOrDefault(dir.absolutePath)
+            if (!seen.add(key)) continue
+            val exeHelper = children(dir).firstOrNull { file ->
+                isFile(file) && file.extension.equals("exe", true) && isRegistryHelperName(file.nameWithoutExtension.key())
+            }
+            if (exeHelper != null) return exeHelper.name
+        }
+        return null
+    }
+
     fun classifyExecutableLabel(executableFile: File, gameDir: File): String {
         val exe = resolveExecutable(gameDir, executableFile)
+        val stem = exe.nameWithoutExtension.key()
+        if (isRegistryHelperName(stem)) return "注册表工具"
+        if (isAuxiliaryName(stem)) return "配置工具"
+        if (stem in MENU_HELPERS) return "启动菜单"
         when (CjkLocaleDetector.detectFromExecutableName(exe.name)) {
             GameLocale.ZH_CN -> return "汉化版"
             GameLocale.ZH_TW -> return "繁中版"
@@ -92,16 +122,24 @@ object GameDirectoryScanner {
 
     private fun scoreExecutable(file: File, root: File, gameName: String): Int {
         val name = file.nameWithoutExtension.key()
-        if (AUXILIARY.any { name.contains(it) } || name.startsWith("setup")) return -100
+        if (isAuxiliaryName(name)) return -100
+        if (isRegistryHelperName(name)) return 1
+        if (name in MENU_HELPERS) return 2
         val rootBonus = if (file.parentFile == root) 6 else 0
         return rootBonus + when {
             name == gameName -> 40
             name.endsWith("-win64-shipping") || name.endsWith("-win32-shipping") -> 32
             name in GAME_EXE_NAMES -> 24
-            name.endsWith("launcher") -> 0
+            name.endsWith("launcher") -> 4
             else -> 12
         }
     }
+
+    private fun isAuxiliaryName(lowerStem: String): Boolean =
+        AUXILIARY.any { lowerStem.contains(it) } || lowerStem.startsWith("setup")
+
+    private fun isRegistryHelperName(lowerStem: String): Boolean =
+        REGISTRY_TOOLS.any { lowerStem.contains(it) }
 
     private fun findCover(dir: File): File? = children(dir).filter(::isFile)
         .filter { it.nameWithoutExtension.key() in COVER_NAMES && it.extension.key() in COVER_EXTS }
@@ -121,10 +159,28 @@ object GameDirectoryScanner {
     private fun isFile(file: File) = Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)
     private fun isDirectory(file: File) = Files.isDirectory(file.toPath(), NOFOLLOW_LINKS)
     private fun children(dir: File) = dir.listFiles().orEmpty().sortedWith(compareBy({ it.nameKey() }, { it.name }))
-    private val AUXILIARY = listOf("unins", "uninstall", "redist", "crashhandler", "crashreport",
-        "crashpad", "dxsetup", "updater", "config", "benchmark", "install", "dotnet", "register")
+    private val AUXILIARY = listOf(
+        "unins", "uninstall", "redist", "crashhandler", "crashreport",
+        "crashpad", "dxsetup", "updater", "config", "benchmark", "install", "dotnet", "register",
+        "僄儞僕儞愝掕", "エンジン設定", "環境設定", "娐嫬愝掕", "环境设置", "游戏设置", "引擎设置",
+        "アンインストール", "卸载",
+    )
+    private val REGISTRY_TOOLS = listOf("注册表", "regfix", "regrestore", "reg_fix", "reg_restore", "レジストリ")
+    private val MENU_HELPERS = setOf("menu", "gamemenu", "launcher_menu")
+    private val GENERIC_SUBDIR_NAMES = setOf(
+        "本篇", "本体", "游戏本体", "游戏", "中文版", "汉化版", "日文版", "原版", "硬盘版", "免安装版", "主程序",
+        "game", "main", "bin", "binaries", "win", "win32", "win64", "x64", "x86", "pc", "data",
+        "app", "program", "files", "release", "build", "fd", "fandisc", "after", "extra", "append",
+        "patch", "chs", "cht", "cn", "jp",
+    )
+    private val GENERIC_SUBDIR_REGEX = Regex("^(?:disc|disk|cd|part|vol)[ _-]?\\d+$", RegexOption.IGNORE_CASE)
+    private val GENERIC_PARENT_ROOTS = setOf(
+        "download", "downloads", "documents", "document", "android", "0", "emulated", "storage",
+        "sdcard", "mnt", "games", "game", "galgame", "gal", "vn", "visualnovel", "visualnovels",
+        "shioribox", "内部存储", "下载", "tmp", "temp", "var", "home", "users", "root",
+    )
     private val GAME_EXE_NAMES = setOf("game", "main", "start", "bgi", "bgi2", "krkr", "krkrz",
-        "siglusengine", "reallive", "advhd", "cs2", "system40", "nscripter", "onscripter")
+        "siglusengine", "reallive", "advhd", "ai6win", "ai6win_cn", "ai5win", "cs2", "system40", "nscripter", "onscripter")
     private val COVER_NAMES = listOf(
         "cover", "folder", "icon", "title", "banner", "logo", "thumbnail", "thumb", "poster", "keyvisual", "boxart", "splash"
     )

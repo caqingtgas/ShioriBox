@@ -15,6 +15,7 @@ import com.winlator.cmod.xserver.extensions.MITSHMExtension
 import com.winlator.cmod.xserver.extensions.PresentExtension
 import com.winlator.cmod.xserver.extensions.SyncExtension
 import com.winlator.cmod.xserver.requests.DrawRequests
+import io.github.caqingtgas.shioribox.core.locale.RegValueType
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
@@ -1215,6 +1216,13 @@ class RuntimeConfigTest {
         assertTrue(nativeEnv.isEmpty())
         ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(nativeEnv, RendererBackend.WINED3D, true)
         assertEquals(mapOf("WRAPPER_LOG_LEVEL" to "info,error"), nativeEnv)
+
+        val rootlessReg = ShioriLaunchOrchestrator.buildRuntimeUserRegPatches(GameLocale.ZH_CN, false, "1280x720")
+        assertTrue(rootlessReg.any { it.section == "Software\\Wine\\X11 Driver" && it.name == "UseTakeFocus" && it.value == "N" })
+        assertTrue(rootlessReg.any { it.section == "Software\\Wine\\Explorer" && it.name == "Desktop" && it.type == RegValueType.DELETE })
+        val vdReg = ShioriLaunchOrchestrator.buildRuntimeUserRegPatches(GameLocale.JA_JP, true, "1280x720")
+        assertTrue(vdReg.any { it.section == "Software\\Wine\\X11 Driver" && it.name == "UseTakeFocus" && it.value == "N" })
+        assertTrue(vdReg.any { it.section == "Software\\Wine\\Explorer\\Desktops" && it.name == "Default" && it.value == "1280x720" })
     }
 
     private fun assertRegion(region: GLRenderer.ActiveRegion, rect: List<Int>, fitted: Boolean) {

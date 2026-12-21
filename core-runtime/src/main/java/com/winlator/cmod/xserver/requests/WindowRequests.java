@@ -359,34 +359,37 @@ public abstract class WindowRequests {
     }
 
     public static void setInputFocus(XClient client, XInputStream inputStream, XOutputStream outputStream) throws XRequestError {
-        WindowManager.FocusRevertTo focusRevertTo = WindowManager.FocusRevertTo.values()[client.getRequestData()];
+        int revertToByte = client.getRequestData() & 0xFF;
+        if (revertToByte > 2) throw new BadValue(revertToByte);
+        WindowManager.FocusRevertTo revertTo = WindowManager.FocusRevertTo.values()[revertToByte];
         int windowId = inputStream.readInt();
-        inputStream.skip(4);
+        int timestamp = inputStream.readInt();
+        WindowManager windowManager = client.xServer.windowManager;
 
-        switch (focusRevertTo) {
-            case NONE:
-                client.xServer.windowManager.setFocus(null, focusRevertTo);
+        switch (windowId) {
+            case 0:
+                windowManager.setFocus(null, revertTo, timestamp);
                 break;
-            case POINTER_ROOT:
-                client.xServer.windowManager.setFocus(client.xServer.windowManager.rootWindow, focusRevertTo);
+            case 1:
+                windowManager.setFocusPointerRoot(revertTo, timestamp);
                 break;
-            case PARENT:
-                Window window = client.xServer.windowManager.getWindow(windowId);
+            default:
+                Window window = windowManager.getWindow(windowId);
                 if (window == null) throw new BadWindow(windowId);
-                client.xServer.windowManager.setFocus(window, focusRevertTo);
+                if (window.getMapState() != Window.MapState.VIEWABLE) throw new BadMatch();
+                windowManager.setFocus(window, revertTo, timestamp);
                 break;
         }
     }
 
     public static void getInputFocus(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
-        Window focusedWindow = client.xServer.windowManager.getFocusedWindow();
-
+        WindowManager windowManager = client.xServer.windowManager;
         try (XStreamLock lock = outputStream.lock()) {
             outputStream.writeByte(RESPONSE_CODE_SUCCESS);
-            outputStream.writeByte((byte)client.xServer.windowManager.getFocusRevertTo().ordinal());
+            outputStream.writeByte((byte)windowManager.getFocusRevertTo().ordinal());
             outputStream.writeShort(client.getSequenceNumber());
             outputStream.writeInt(0);
-            outputStream.writeInt(focusedWindow != null ? focusedWindow.id : 0);
+            outputStream.writeInt(windowManager.getFocusWindowId());
             outputStream.writePad(20);
         }
     }

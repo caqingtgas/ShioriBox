@@ -3,6 +3,7 @@ package com.winlator.cmod.xserver.events;
 import com.winlator.cmod.xconnector.XOutputStream;
 import com.winlator.cmod.xconnector.XStreamLock;
 import com.winlator.cmod.xserver.Window;
+import com.winlator.cmod.xserver.XServerClock;
 
 import java.io.IOException;
 
@@ -16,7 +17,7 @@ public class PropertyNotify extends Event {
         super(28);
         this.window = window;
         this.atom = atom;
-        this.timestamp = (int)System.currentTimeMillis();
+        this.timestamp = XServerClock.currentTimestamp();
         this.deleted = deleted;
     }
 

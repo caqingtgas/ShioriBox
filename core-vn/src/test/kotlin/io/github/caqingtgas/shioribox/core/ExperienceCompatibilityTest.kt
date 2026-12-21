@@ -27,7 +27,7 @@ class ExperienceCompatibilityTest {
     @Test
     fun detectsExplicitLocaleTokensAndCjkPhrases() {
         val examples = mapOf(
-            GameLocale.ZH_CN to listOf("Mugen_CHS_release1.1.exe", "game_cn.exe", "game-SC.exe", "游戏汉化版.exe",
+            GameLocale.ZH_CN to listOf("Mugen_CHS_release1.1.exe", "GStringChn.exe", "game_chn.exe", "game_cn.exe", "game-SC.exe", "游戏汉化版.exe",
                 "game[GBK].exe", "game(zh_cn).exe", "game.zh-cn.exe", "GameZhCnPatch.exe", "game.chinese.exe",
                 "原版游戏-SCHINESE.exe", "游戏CHS修订.exe", "简中.exe", "简体.exe", "中文化.exe", "中译.exe", "官中.exe", "机翻.exe"),
             GameLocale.ZH_TW to listOf("game_CHT.exe", "game tc.exe", "game[big5].exe", "game.zh_tw.exe", "game.zh-tw.exe",
@@ -183,6 +183,50 @@ class ExperienceCompatibilityTest {
             assertTrue(CrashDoctorEngine.diagnose(log, context.copy(terminatedByUser = true)).isEmpty())
         }
         assertFalse(CrashDoctorEngine.diagnose("Vulkan: VK_ERROR_DEVICE_LOST", context).any { it.ruleId == "zink-device-lost" })
+    }
+
+    @Test
+    fun derivesMeaningfulTitleForGenericSubfoldersAndDeprioritizesTools() {
+        val work = temp.resolve("媚肉之香/本篇").toFile()
+        val ai6 = fixture(work, "AI6WIN.exe")
+        val ai6Cn = fixture(work, "AI6WIN_CN.exe")
+        val menu = fixture(work, "MENU.EXE")
+        val regTool = fixture(work, "注册表恢复.exe")
+        val cfg3d = fixture(work, "3DCONFIG.exe")
+        assertEquals("媚肉之香 · 本篇", GameDirectoryScanner.deriveDisplayTitle(work, ai6Cn))
+        val underDownload = temp.resolve("Download/本篇").toFile().apply { mkdirs() }
+        assertEquals("本篇", GameDirectoryScanner.deriveDisplayTitle(underDownload))
+        val discSub = temp.resolve("Clannad/Disc1").toFile().apply { mkdirs() }
+        assertEquals("Clannad · Disc1", GameDirectoryScanner.deriveDisplayTitle(discSub))
+
+        val primary = GameDirectoryScanner.discoverPrimaryExecutables(work)
+        assertEquals(listOf(ai6, ai6Cn, menu, regTool), primary)
+        assertFalse(cfg3d in primary)
+        assertEquals("注册表工具", GameDirectoryScanner.classifyExecutableLabel(regTool, work))
+        assertEquals("启动菜单", GameDirectoryScanner.classifyExecutableLabel(menu, work))
+        assertEquals("配置工具", GameDirectoryScanner.classifyExecutableLabel(cfg3d, work))
+        assertEquals("注册表恢复.exe", GameDirectoryScanner.findRegistryHelperName(work))
+
+        val gSenjou = temp.resolve("G线上的魔王").toFile()
+        val gChn = fixture(gSenjou, "GStringChn.exe")
+        val mojibakeCfg = fixture(gSenjou, "僄儞僕儞愝掕.exe")
+        fixture(gSenjou, "data.xp3")
+        assertEquals(listOf(gChn), GameDirectoryScanner.discoverPrimaryExecutables(gSenjou))
+        assertEquals("汉化版", GameDirectoryScanner.classifyExecutableLabel(gChn, gSenjou))
+        assertEquals("配置工具", GameDirectoryScanner.classifyExecutableLabel(mojibakeCfg, gSenjou))
+        assertEquals(GameLocale.ZH_CN, GameDirectoryScanner.inspectGame(gSenjou, gChn).recommendedPreset.recommendedLocale)
+
+        // Nested launcher must still outrank root-level menu and registry helpers, and plain .reg files are never recommended as launchable helpers.
+        val nestedWork = temp.resolve("NestedWork").toFile()
+        val nestedLauncher = fixture(nestedWork, "bin/StoryLauncher.exe")
+        val rootMenu = fixture(nestedWork, "MENU.EXE")
+        val rootRegFix = fixture(nestedWork, "RegFix.exe")
+        assertEquals(listOf(nestedLauncher, rootMenu, rootRegFix), GameDirectoryScanner.discoverPrimaryExecutables(nestedWork))
+        assertEquals("RegFix.exe", GameDirectoryScanner.findRegistryHelperName(nestedLauncher.parentFile, nestedWork))
+
+        val regFileOnly = temp.resolve("RegFileOnly").toFile()
+        fixture(regFileOnly, "backup.reg")
+        assertNull(GameDirectoryScanner.findRegistryHelperName(regFileOnly))
     }
 
     private fun fixture(dir: File, path: String) = File(dir, path).apply { parentFile.mkdirs(); writeText("fixture") }

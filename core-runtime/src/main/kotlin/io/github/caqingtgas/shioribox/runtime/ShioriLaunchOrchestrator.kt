@@ -24,6 +24,7 @@ import io.github.caqingtgas.shioribox.core.doctor.CrashContext
 import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.engine.EngineFingerprinter
+import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
 import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
 import io.github.caqingtgas.shioribox.core.locale.FontConfigGenerator
 import io.github.caqingtgas.shioribox.core.locale.RegValueType
@@ -412,6 +413,30 @@ class ShioriLaunchOrchestrator(
             if (verboseDiagnostics) env["WRAPPER_LOG_LEVEL"] = "info,error"
         }
 
+        internal fun buildRuntimeUserRegPatches(
+            locale: GameLocale,
+            virtualDesktop: Boolean,
+            safeResolution: String,
+        ): List<WineRegistryEntry> {
+            val desktopPatches = if (virtualDesktop) {
+                listOf(
+                    WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "Default"),
+                    WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", safeResolution),
+                )
+            } else {
+                listOf(
+                    WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "", RegValueType.DELETE),
+                    WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", "", RegValueType.DELETE),
+                )
+            }
+            // Disable ICCCM WM_TAKE_FOCUS gating in winex11.drv so rootless Wine windows accept
+            // direct XSetInputFocus / FocusIn activation cleanly without waiting on an external WM.
+            return CjkProfileGenerator.buildUserRegPatches(locale) + listOf(
+                WineRegistryEntry("Software\\Wine\\Drivers", "Audio", "alsa"),
+                WineRegistryEntry("Software\\Wine\\X11 Driver", "UseTakeFocus", "N"),
+            ) + desktopPatches
+        }
+
         internal fun safeLaunchResolution(resolution: String): String =
             resolution.takeIf { Regex("^\\d{3,4}x\\d{3,4}$").matches(it) } ?: "1280x720"
 
@@ -620,20 +645,7 @@ class ShioriLaunchOrchestrator(
         val cdRomDir = gameDirCanon.takeIf { request.mountVirtualCdRom }
 
         onStage("校验容器与 Wine 系统运行库…")
-        val desktopPatches = if (request.virtualDesktop) {
-            listOf(
-                WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "Default"),
-                WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", safeResolution),
-            )
-        } else {
-            listOf(
-                WineRegistryEntry("Software\\Wine\\Explorer", "Desktop", "", RegValueType.DELETE),
-                WineRegistryEntry("Software\\Wine\\Explorer\\Desktops", "Default", "", RegValueType.DELETE),
-            )
-        }
-        val userRegPatches = CjkProfileGenerator.buildUserRegPatches(effectiveLocale) + listOf(
-            WineRegistryEntry("Software\\Wine\\Drivers", "Audio", "alsa"),
-        ) + desktopPatches
+        val userRegPatches = buildRuntimeUserRegPatches(effectiveLocale, request.virtualDesktop, safeResolution)
 
         // 5. Auto-fallback Vulkan driver & renderer if optional components aren't installed yet
         if (request.vulkanDriver == VulkanDriverMode.TURNIP) {
@@ -1430,6 +1442,8 @@ class ShioriLaunchOrchestrator(
                     logFile.appendText("# --- Session Ended: stopReason=$finalReason userStopped=$userStopped exitCode=$finalExit durationMs=$durationMs ---\n$timing\n")
                 }
 
+                val registryHelper = GameDirectoryScanner.findRegistryHelperName(plan.workingDir, request.gameDir.canonicalFile)
+                    ?.takeUnless { it.equals(request.executableFile.name, ignoreCase = true) }
                 val findings = CrashDoctorEngine.diagnose(
                     logText = buildString {
                         append(logSnippet)
@@ -1447,6 +1461,7 @@ class ShioriLaunchOrchestrator(
                         videoSafeMode = request.videoSafeMode,
                         detectedDisabledHookDlls = request.disabledHookDlls.toList(),
                         terminatedByUser = userStopped,
+                        detectedRegistryTool = registryHelper,
                     ),
                 )
                 onFinished(

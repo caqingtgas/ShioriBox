@@ -174,7 +174,21 @@ public class Window extends XResource {
 
     public int getWMHintsValue(WMHints wmHints) {
         Property property = getProperty(Atom.getId("WM_HINTS"));
-        return property != null ? property.getInt(wmHints.ordinal()) : 0;
+        if (property == null || property.format != Property.Format.INT_ARRAY || property.data == null ||
+            property.data.limit() < (wmHints.ordinal() + 1) * Integer.BYTES) return 0;
+        return property.getInt(wmHints.ordinal());
+    }
+
+    boolean hasWmProtocol(int protocolsAtom, int protocolAtom) {
+        if (protocolsAtom <= 0 || protocolAtom <= 0) return false;
+        Property property = getProperty(protocolsAtom);
+        if (property == null || property.type != Atom.getId("ATOM") ||
+            property.format != Property.Format.INT_ARRAY || property.data == null ||
+            property.data.limit() % Integer.BYTES != 0) return false;
+        for (int i = 0; i < property.data.limit() / Integer.BYTES; i++) {
+            if (property.getInt(i) == protocolAtom) return true;
+        }
+        return false;
     }
 
     public int getProcessId() {

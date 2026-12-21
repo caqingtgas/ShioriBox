@@ -99,6 +99,13 @@ class CrashDoctorTest {
             .any { it.ruleId == "unity-dxvk-blackscreen" })
         assertTrue(CrashDoctorEngine.diagnose("没有光驱请退出", launch)
             .any { it.ruleId == "cdrom-missing" && "虚拟光驱（E:）" in it.explanationZh })
+        val regFinding = CrashDoctorEngine.diagnose(
+            "",
+            launch.copy(detectedRegistryTool = "注册表恢复.exe"),
+        ).single()
+        assertEquals("registry-recovery-tool", regFinding.ruleId)
+        assertTrue("注册表恢复.exe" in regFinding.explanationZh)
+        assertTrue(CrashDoctorEngine.diagnose("", launch.copy(detectedRegistryTool = "注册表恢复.exe", terminatedByUser = true)).isEmpty())
     }
 
     @Test

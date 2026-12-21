@@ -24,4 +24,5 @@ data class CrashContext(
     val videoSafeMode: Boolean,
     val detectedDisabledHookDlls: List<String> = emptyList(),
     val terminatedByUser: Boolean = false,
+    val detectedRegistryTool: String? = null,
 )

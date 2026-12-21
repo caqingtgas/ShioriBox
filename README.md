@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.5"><img src="https://img.shields.io/badge/Release-v0.2.5-5B8DEF.svg?style=flat-square" alt="Release: v0.2.5" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.6"><img src="https://img.shields.io/badge/Release-v0.2.6-5B8DEF.svg?style=flat-square" alt="Release: v0.2.6" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.5`（ARM64EC 无虚拟桌面 `explorer` 与 `system32/drivers` 跨架构驱动热修版 · 待真机覆写验真；稳定真机验真基线：`v0.1.5` / `v0.2.0` / `v0.2.3`）**  
-> 本版基于 `v0.2.4` 真机首次启动 ARM64EC + FEXCore 2605（`KituKituHole` 已在 2.6s 内成功加载 `libarm64ecfex.dll` 与 `mono-2.0-bdwgc.dll`）日志及 `explorer.exe` ARM64 反汇编定位：1）仅在虚拟桌面模式（`vd=true`）设置 `WINE_NO_DUPLICATE_EXPLORER=1`，并在子进程环境中显式清理继承值，消除无虚拟桌面下 Proton 11 `explorer.exe` 提前退出引发的 `nodrv_CreateWindow`；2）同步重链 `drive_c/windows/system32/drivers/*.sys`（升级 `.shiori_dll_links` 至 `v2` 并在重解 `prefixPack` 时自动失效），消除切换 Proton 10.0-4 ↔ 11.0-7 时 `MountMgr`/`SharedGpuResources`/`nsiproxy`/`NDIS`/`winebus` 的 `c0000142` 加载失败；3）切回 `WoW64 + Box64` 时自动将 `system.reg` `[Software\Microsoft\Wow64\x86]` 恢复为 `wow64cpu.dll`。服务端全量单元测试 **122/122 通过**、9 个 ARM64 `.so` 全部满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.6`（X11 焦点协议根治、CHN/AI6WIN 识别与泛用子目录标题优化版 · 待真机覆写验真；`v0.2.5` 已在真机验证 ARM64EC 驱动重链零 `c0000142`、无虚拟桌面拉起与多款作品实跑）**  
+> 本版基于 `v0.2.5` 真机诊断包（确认 ARM64EC + FEXCore 与 32 位 WoW64 互切零驱动报错、`Gore Screaming Show` 原版 840+ 帧稳跑、`wuxianlianjian` 汉化版 900+ 帧出画）直击剩余阻塞：1）根治嵌入式 X11 Server 焦点协议缺陷——修复 `WindowRequests.setInputFocus` 误按 `revertTo` 丢弃 `windowId` 的上游 bug，补全标准 32 字节 `FocusIn`/`FocusOut` 与 ICCCM `WM_TAKE_FOCUS` `ClientMessage`（统一单调服务器时钟 `XServerClock` 防墙钟回拨），修正 `DesktopHelper` 点击子表面向上聚焦与关闭所属弹窗后恢复主窗口焦点，并向 `user.reg` 写入 `Software\Wine\X11 Driver` `UseTakeFocus=N`；2）新增 `CHN` 汉化后缀识别（修复《G线上的魔王》`GStringChn.exe` 误判日区）、`AI6WIN / elf` 引擎指纹、泛用子目录自动补全父级标题（如「媚肉之香 · 本篇」）、乱码/中文配置工具降权与注册表工具识别提示、以及汉化加壳 PE 架构保留与异步会话结果保序持久化。服务端全量单元测试 **139/139 通过**、9 个 ARM64 `.so` 全部满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

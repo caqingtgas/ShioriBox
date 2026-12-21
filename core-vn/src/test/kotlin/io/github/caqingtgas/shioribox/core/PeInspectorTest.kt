@@ -65,6 +65,24 @@ class PeInspectorTest {
         }) // No NUL within section's file-backed range
     }
 
+    @Test
+    fun preservesVerifiedArchitectureWhenPatchedSectionsFailStrictValidation() {
+        val patched32 = pe(bits = 32, machine = 0x014c, imports = listOf("user32.dll")).also { bytes ->
+            // Simulate a fan-translation patcher whose appended section overlaps the previous virtual range.
+            ByteBuffer.wrap(bytes).order(LITTLE_ENDIAN).putInt(0x80 + 24 + 0xe0 + 40 + 12, 0x1200)
+        }
+        val res32 = PeInspector.inspect(patched32)
+        assertFalse(res32.isValidPe)
+        assertEquals(PeArchitecture.X86_32, res32.architecture)
+
+        val mismatched = pe(bits = 32, machine = 0x014c).also { bytes ->
+            ByteBuffer.wrap(bytes).order(LITTLE_ENDIAN).putShort(0x80 + 24, 0x020b.toShort())
+        }
+        val resMismatch = PeInspector.inspect(mismatched)
+        assertFalse(resMismatch.isValidPe)
+        assertEquals(PeArchitecture.UNKNOWN, resMismatch.architecture)
+    }
+
     private fun assertInvalid(bytes: ByteArray) {
         val result = PeInspector.inspect(bytes)
         assertFalse(result.isValidPe)

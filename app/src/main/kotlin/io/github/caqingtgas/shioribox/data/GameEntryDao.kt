@@ -127,13 +127,21 @@ interface GameEntryDao {
     )
 
     @Query(
-        "UPDATE games SET extractedIconPath = COALESCE(:extractedIconPath, extractedIconPath), " +
+        "UPDATE games SET title = CASE WHEN title = :expectedTitle THEN :title ELSE title END, " +
+            "engineId = :engineId, engineDisplayName = :engineDisplayName, " +
+            "peArchitecture = :peArchitecture, " +
+            "extractedIconPath = COALESCE(:extractedIconPath, extractedIconPath), " +
             "recommendedLocale = :recommendedLocale, " +
             "variantLabel = CASE WHEN :variantLabel != '' THEN :variantLabel ELSE variantLabel END " +
             "WHERE id = :id"
     )
     suspend fun updateEnrichedMetadata(
         id: String,
+        expectedTitle: String,
+        title: String,
+        engineId: String,
+        engineDisplayName: String,
+        peArchitecture: String,
         extractedIconPath: String?,
         recommendedLocale: String,
         variantLabel: String,
@@ -147,8 +155,10 @@ interface GameEntryDao {
 
     @Query(
         "UPDATE games SET playTimeSeconds = playTimeSeconds + :deltaSeconds, " +
-            "lastPlayedEpochMs = :playedAtMs, lastExitCode = :exitCode, " +
-            "lastDiagnosisTitle = :diagnosisTitle WHERE id = :id"
+            "lastPlayedEpochMs = CASE WHEN :playedAtMs >= lastPlayedEpochMs THEN :playedAtMs ELSE lastPlayedEpochMs END, " +
+            "lastExitCode = CASE WHEN :playedAtMs >= lastPlayedEpochMs THEN :exitCode ELSE lastExitCode END, " +
+            "lastDiagnosisTitle = CASE WHEN :playedAtMs >= lastPlayedEpochMs THEN :diagnosisTitle ELSE lastDiagnosisTitle END " +
+            "WHERE id = :id"
     )
     suspend fun recordSessionResult(
         id: String,

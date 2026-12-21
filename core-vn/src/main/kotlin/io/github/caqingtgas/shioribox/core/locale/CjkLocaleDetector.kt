@@ -12,7 +12,7 @@ object CjkLocaleDetector {
     private val simplified = listOf("汉化", "简中", "简体", "中文", "中译", "官中", "机翻")
     private val traditional = listOf("繁中", "繁体", "正體", "繁體", "台灣")
     private val japanese = listOf("原版", "日文", "日语", "生肉")
-    private val simplifiedTokens = setOf("chs", "cn", "sc", "gbk", "zhcn", "chinese", "schinese")
+    private val simplifiedTokens = setOf("chs", "chn", "cn", "sc", "gbk", "zhcn", "chinese", "schinese")
     private val traditionalTokens = setOf("cht", "tc", "big5", "zhtw", "tchinese")
     private val japaneseTokens = setOf("jp", "jpn", "ja", "jajp", "japanese")
     // Weak English word "raw" must only match when explicitly delimited (e.g. game_raw / [RAW]), not CamelCase like RawStory.

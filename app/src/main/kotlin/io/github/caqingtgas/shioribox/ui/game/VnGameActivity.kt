@@ -239,14 +239,12 @@ class VnGameActivity : ComponentActivity() {
                                     ctrlLockedState.value = false
                                     isLaunchingState.value = false
 
-                                    lifecycleScope.launch {
-                                        app.repository.recordSession(
-                                            gameId = game.id,
-                                            durationMs = outcome.durationMs,
-                                            exitCode = outcome.exitCode,
-                                            diagnosisTitle = outcome.findings.firstOrNull()?.titleZh,
-                                        )
-                                    }
+                                    app.repository.recordSessionAsync(
+                                        gameId = game.id,
+                                        durationMs = outcome.durationMs,
+                                        exitCode = outcome.exitCode,
+                                        diagnosisTitle = outcome.findings.firstOrNull()?.titleZh,
+                                    )
 
                                     val abnormal = outcome.exitCode != 0 || outcome.findings.isNotEmpty()
                                     if (abnormal && outcome.findings.isNotEmpty()) {

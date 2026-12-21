@@ -205,11 +205,23 @@ object CrashDoctorEngine {
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
         if (findings.isEmpty() && earlyAbort) {
-            val line = firstEvidence { failure.containsMatchIn(it) && !isRecoverableWglFallback(it) }
-                ?: "exitCode=${context.exitCode}, durationMs=${context.runDurationMs}"
-            find("early-exit", DiagnosisSeverity.INFO, "游戏启动后很快退出",
-                "日志没有足够信息定位原因。导出脱敏诊断包便于定位问题。",
-                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+            val regTool = context.detectedRegistryTool?.trim()
+                ?.substringAfterLast('/')?.substringAfterLast('\\')
+                ?.takeIf { it.isNotEmpty() && it.length <= 80 && !it.contains('\n') && !it.contains('\r') }
+            if (regTool != null) {
+                find(
+                    "registry-recovery-tool", DiagnosisSeverity.MEDIUM,
+                    "可能需要先运行目录中的注册表工具",
+                    "游戏目录中存在「$regTool」。部分老牌日系视觉小说首次运行前需先运行一次该注册表工具（可在「切换启动项」或添加该程序后运行），写入安装路径后再启动主程序。",
+                    "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, regTool,
+                )
+            } else {
+                val line = firstEvidence { failure.containsMatchIn(it) && !isRecoverableWglFallback(it) }
+                    ?: "exitCode=${context.exitCode}, durationMs=${context.runDurationMs}"
+                find("early-exit", DiagnosisSeverity.INFO, "游戏启动后很快退出",
+                    "日志没有足够信息定位原因。导出脱敏诊断包便于定位问题。",
+                    "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+            }
         }
         return findings.sortedBy { it.severity.ordinal }
     }

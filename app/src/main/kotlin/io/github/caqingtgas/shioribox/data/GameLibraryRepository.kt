@@ -7,14 +7,17 @@ import com.winlator.cmod.core.XServerTelemetry
 import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
+import io.github.caqingtgas.shioribox.core.engine.EngineFingerprinter
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
 import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.pe.PeIconExtractor
+import io.github.caqingtgas.shioribox.core.pe.PeInspector
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManager
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManifest
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
@@ -142,7 +145,7 @@ class GameLibraryRepository(
         val existingByRelPath = existingDirEntries.associateBy { it.executableName }
         val existingPrimaryId = existingDirEntries.firstOrNull { it.isPrimaryLaunch }?.id
         val workTitle = existingDirEntries.firstOrNull()?.title
-            ?: canonDir.name.ifBlank { canonExe.nameWithoutExtension }
+            ?: GameDirectoryScanner.deriveDisplayTitle(canonDir, canonExe)
         val relExePath = canonExe.relativeTo(canonDir).invariantSeparatorsPath
         val existingId = existingByRelPath[relExePath]?.id
         val shouldReplacePrimary = makePrimary || existingPrimaryId == null
@@ -186,7 +189,7 @@ class GameLibraryRepository(
         val existingByRelPath = existingDirEntries.associateBy { it.executableName }
         val existingPrimaryId = existingDirEntries.firstOrNull { it.isPrimaryLaunch }?.id
         val workTitle = existingDirEntries.firstOrNull()?.title
-            ?: canonDir.name.ifBlank { canonExes.first().nameWithoutExtension }
+            ?: GameDirectoryScanner.deriveDisplayTitle(canonDir, canonExes.first())
 
         // Keep user's already-selected primary variant intact when scanning more executables in the same directory.
         val prepared = canonExes.mapIndexed { idx, canonExe ->
@@ -217,8 +220,9 @@ class GameLibraryRepository(
     }
 
     /**
-     * 无损刷新从 v0.1.5 升级而来的既有记录：补齐缺失的 `.exe` PNG 图标缓存、
-     * 启动项中文标签，并对 `selectedLocale == AUTO` 的汉化启动程序刷新简体中文推荐区域。
+     * 无损刷新既有记录的元数据：补齐缺失的 `.exe` PNG 图标缓存、刷新最新识别出的
+     * 汉化区域 / 引擎指纹 / PE 架构 / 启动项中文标签，并将纯泛用子目录标题（如「本篇」）
+     * 自动补全为「父目录 · 子目录」，绝不覆盖用户手动设定的区域、渲染或主启动项选择。
      */
     suspend fun refreshLegacyEntriesOnStartup() = withContext(Dispatchers.IO) {
         val all = runCatching { gameDao.listAll() }.getOrDefault(emptyList())
@@ -227,19 +231,55 @@ class GameLibraryRepository(
             val canonExe = runCatching { File(canonDir, entry.executableName).canonicalFile }.getOrNull() ?: continue
             if (!canonDir.isDirectory || !canonExe.isFile) continue
             if (canonExe.path != canonDir.path && !canonExe.path.startsWith(canonDir.path + File.separator)) continue
+
+            val derivedTitle = GameDirectoryScanner.deriveDisplayTitle(canonDir, canonExe)
+            val newTitle = if (entry.title == canonDir.name && derivedTitle != entry.title) derivedTitle else entry.title
             val iconExists = entry.extractedIconPath?.let { File(context.filesDir, it).isFile } == true
             val detectedLocale = CjkLocaleDetector.detectFromExecutableName(canonExe.name)
-            val needsLocaleUpgrade = detectedLocale != null && entry.recommendedLocale != detectedLocale.name
-            val needsLabel = entry.variantLabel.isBlank()
-            val needsIcon = !iconExists
-            if (!needsIcon && !needsLabel && !needsLocaleUpgrade) continue
-
-            val newIcon = if (needsIcon) extractAndCacheIcon(canonExe) else entry.extractedIconPath
-            val newLabel = if (needsLabel) GameDirectoryScanner.classifyExecutableLabel(canonExe, canonDir) else entry.variantLabel
             val newRecLocale = detectedLocale?.name ?: entry.recommendedLocale
+            val freshLabel = GameDirectoryScanner.classifyExecutableLabel(canonExe, canonDir)
+            val newLabel = if (entry.variantLabel.isBlank() || freshLabel != entry.variantLabel) freshLabel else entry.variantLabel
+
+            var newEngineId = entry.engineId
+            var newEngineDisplayName = entry.engineDisplayName
+            var newPeArch = entry.peArchitecture
+            if (entry.engineId == "generic-win32" || entry.peArchitecture == PeArchitecture.UNKNOWN.name) {
+                val pe = PeInspector.inspect(canonExe)
+                if (entry.peArchitecture == PeArchitecture.UNKNOWN.name && pe.architecture != PeArchitecture.UNKNOWN) {
+                    newPeArch = pe.architecture.name
+                }
+                if (entry.engineId == "generic-win32") {
+                    val exeDir = canonExe.parentFile ?: canonDir
+                    val rootMatch = EngineFingerprinter.identify(canonDir, pe)
+                    val bestMatch = if (exeDir != canonDir) {
+                        val nested = EngineFingerprinter.identify(exeDir, pe)
+                        if (nested.confidence > rootMatch.confidence) nested else rootMatch
+                    } else rootMatch
+                    if (bestMatch.engineId != "generic-win32") {
+                        newEngineId = bestMatch.engineId
+                        newEngineDisplayName = bestMatch.displayName
+                    }
+                }
+            }
+
+            val needsUpdate = !iconExists ||
+                newTitle != entry.title ||
+                newRecLocale != entry.recommendedLocale ||
+                newLabel != entry.variantLabel ||
+                newEngineId != entry.engineId ||
+                newEngineDisplayName != entry.engineDisplayName ||
+                newPeArch != entry.peArchitecture
+            if (!needsUpdate) continue
+
+            val newIcon = if (!iconExists) extractAndCacheIcon(canonExe) else entry.extractedIconPath
             runCatching {
                 gameDao.updateEnrichedMetadata(
                     id = entry.id,
+                    expectedTitle = entry.title,
+                    title = newTitle,
+                    engineId = newEngineId,
+                    engineDisplayName = newEngineDisplayName,
+                    peArchitecture = newPeArch,
                     extractedIconPath = newIcon,
                     recommendedLocale = newRecLocale,
                     variantLabel = newLabel,
@@ -352,15 +392,32 @@ class GameLibraryRepository(
         durationMs: Long,
         exitCode: Int,
         diagnosisTitle: String?,
+        playedAtMs: Long = System.currentTimeMillis(),
     ) = withContext(Dispatchers.IO) {
         val deltaSec = (durationMs / 1000L).coerceAtLeast(0L)
         gameDao.recordSessionResult(
             id = gameId,
             deltaSeconds = deltaSec,
-            playedAtMs = System.currentTimeMillis(),
+            playedAtMs = playedAtMs,
             exitCode = exitCode,
             diagnosisTitle = diagnosisTitle,
         )
+    }
+
+    /**
+     * Application-scoped session result persistence so immediately finishing VnGameActivity
+     * never cancels the Room DB write of lastExitCode and playTimeSeconds.
+     */
+    fun recordSessionAsync(
+        gameId: String,
+        durationMs: Long,
+        exitCode: Int,
+        diagnosisTitle: String?,
+    ) {
+        val playedAtMs = System.currentTimeMillis()
+        persistScope.launch {
+            runCatching { recordSession(gameId, durationMs, exitCode, diagnosisTitle, playedAtMs) }
+        }
     }
 
     suspend fun applyRepairAction(gameId: String, action: RepairActionType): GameEntryEntity? =
@@ -738,7 +795,7 @@ class GameLibraryRepository(
         val fc = File(imageFs, "usr/etc/fonts/fonts.conf")
         appendLine(if (fc.isFile) runCatching { fc.readText() }.getOrDefault("(read err)") else "(missing)")
 
-        appendLine("=== user.reg [Software\\\\Wine\\\\Explorer|Drivers|Fonts|DllOverrides] ===")
+        appendLine("=== user.reg [Software\\\\Wine\\\\Explorer|Drivers|X11 Driver|Fonts|DllOverrides] ===")
         val userReg = File(winePrefix, "user.reg")
         if (userReg.isFile) {
             runCatching {
@@ -748,6 +805,7 @@ class GameLibraryRepository(
                         if (line.startsWith("[")) {
                             capture = line.contains("Software\\\\Wine\\\\Explorer", ignoreCase = true) ||
                                 line.contains("Software\\\\Wine\\\\Drivers", ignoreCase = true) ||
+                                line.contains("Software\\\\Wine\\\\X11 Driver]", ignoreCase = true) ||
                                 line.contains("Software\\\\Wine\\\\Fonts]", ignoreCase = true) ||
                                 line.contains("Software\\\\Wine\\\\DllOverrides]", ignoreCase = true)
                         }

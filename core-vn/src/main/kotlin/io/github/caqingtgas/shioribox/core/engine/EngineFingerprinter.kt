@@ -37,6 +37,11 @@ object EngineFingerprinter {
         Fingerprint("reallive", "RealLive", listOf(file(92, "reallive.exe", "reallive21.exe"), file(71, "seen.txt"), file(31, "gameexe.ini")),
             renderer = RendererBackend.CNC_DDRAW),
         Fingerprint("advhd", "AdvHD / WillPlus", listOf(file(94, "advhd.exe", "advhd.dll", "rio.arc"), file(76, "chip.arc"))),
+        Fingerprint("ai6win", "AI6WIN / elf", listOf(
+            file(96, "ai6win.exe", "ai6win_cn.exe", "ai6win.ini", "ai6win_cn.ini", "ai5win.exe", "ai5win.ini"),
+            file(48, "mes.arc"),
+            suffix(40, ".vsd")
+        )),
         Fingerprint("majiro", "Majiro", listOf(file(99, "majiro.exe", "majiro.dll", "majiro"), file(89, "scenario.arc", "scenario.mjo"),
             Signal(31) { rootFiles { it.matches(Regex("data[^/]*\\.arc")) } }, dir(70, "majiro"))),
         Fingerprint("softpal", "SoftPAL", listOf(file(94, "softpal.exe", "pal.dll", "script.src"), file(52, "archive.dat"))),

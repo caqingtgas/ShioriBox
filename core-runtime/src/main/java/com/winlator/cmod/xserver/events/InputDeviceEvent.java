@@ -4,6 +4,7 @@ import com.winlator.cmod.xconnector.XOutputStream;
 import com.winlator.cmod.xconnector.XStreamLock;
 import com.winlator.cmod.xserver.Bitmask;
 import com.winlator.cmod.xserver.Window;
+import com.winlator.cmod.xserver.XServerClock;
 
 import java.io.IOException;
 
@@ -22,7 +23,7 @@ public class InputDeviceEvent extends Event {
     public InputDeviceEvent(int code, byte detail, Window root, Window event, Window child, short rootX, short rootY, short eventX, short eventY, Bitmask state) {
         super(code);
         this.detail = detail;
-        this.timestamp = (int)System.currentTimeMillis();
+        this.timestamp = XServerClock.currentTimestamp();
         this.root = root;
         this.event = event;
         this.child = child;
