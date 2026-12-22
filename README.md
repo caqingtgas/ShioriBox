@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.7"><img src="https://img.shields.io/badge/Release-v0.2.7-5B8DEF.svg?style=flat-square" alt="Release: v0.2.7" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.8"><img src="https://img.shields.io/badge/Release-v0.2.8-5B8DEF.svg?style=flat-square" alt="Release: v0.2.8" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.7`（`wineserver` 注册表无损落盘热修与卡死线程 X-Ray 快照版 · 待真机覆写验真；`v0.2.6` 已在真机实测《G线上的魔王》汉化版 960+ 帧稳跑、焦点流转正常、《媚肉之香 · 本篇》标题与 AI6WIN 识别生效）**  
-> 本版直击 `v0.2.6` 真机诊断包揪出的注册表丢写根因：此前 `WarmWineServer.stopAll` 使用 `wineserver -k9` 直接对 `wineserver` 进程发送 `SIGKILL`，绕过了 Wine `flush_registry()` / `save_all_subkeys()` 落盘流程，导致《媚肉之香》`注册表恢复.exe`（`regedit.exe` 已提示成功，随后 `ping.exe` 倒计时返回 1）及切换游戏时未满 30 秒周期的注册表写入在退出瞬间被抹除。`v0.2.7` 改为先清理非服务端 Wine 客户端进程、再向空载 `wineserver` 发送 `wineserver -k15`（`SIGTERM`，在 Wine `server/signal.c` 中直接触发 `sigterm_callback() -> flush_registry(); exit(1)`，避开 `SIGINT` 的 2000ms 空载定时并确保 10–50ms 原子写盘）；同时强制注册表工具退出即刻落盘并免除 `ping` 倒计时误报，并在手动退出前采集 `/proc/<pid>/task/*` 活体线程状态与内核 `wchan` 快照以精确定位顽固挂起。服务端全量单元测试 **142/142 通过**、9 个 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.8`（Box64 `wineserver` 防崩落盘顺序修正与 Syscall/PC 级 Hang X-Ray v2 版 · 待真机覆写验真）**  
+> 本版基于 `v0.2.7` 真机诊断包揪出的两项一线实证直击根因：1）`v0.2.7` 中 `注册表恢复.exe` 退出时先批量强杀 5 个 Box64 后台服务，导致 Box64 下的 `wineserver` 在 `-k15` 抵达前即触发 `SIGSEGV`（`wineserver crashed`）未能写盘；`v0.2.8` 将 `WarmWineServer.stopAll` 调整为**先对健康在跑的 `wineserver` 发 `wineserver -k15`（`SIGTERM`）并等待最多 400ms 原子写盘退服、最后再扫尾残留客户端**，同时将 Box64 `wineserver` 单独切换为高稳健保守 DynaRec 参数（不影响游戏本体帧率），并在日志中输出写盘前后 `.reg` 字节数与时间戳；2）`v0.2.7` 的 `[HangXRay]` 首次证实《KituKituHole》并非死锁，而是主线程 100% 忙等 `do_sys_poll`（`state=R, utime=511, stime=1581`），`v0.2.8` 升级 `HangXRay v2`（优先纳入 `wineserver` 与全量 64 线程按 CPU 降序排前，并解析热线程的 `/proc/<pid>/task/<tid>/syscall`、`/proc/<pid>/maps` 模块+偏移、上下文切换次数与 100ms 增量采样），一次复现即可精确定位忙等模块与系统调用。服务端全量单元测试 **143/143 通过**、9 个 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

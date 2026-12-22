@@ -135,7 +135,7 @@ class ShioriLaunchOrchestrator(
         private var warmServer: WarmWineServer? = null
         private var warmExpiry: ScheduledFuture<*>? = null
         private const val WARM_IDLE_SECONDS = 180L
-        private const val WARM_READY_TIMEOUT_MS = 600L
+        private const val WARM_READY_TIMEOUT_MS = 1_200L
         private val BOX64_COMPATIBILITY_DYNAREC_ENV = mapOf(
             "BOX64_DYNAREC_SAFEFLAGS" to "2",
             "BOX64_DYNAREC_STRONGMEM" to "1",
@@ -145,6 +145,18 @@ class ShioriLaunchOrchestrator(
             "BOX64_DYNAREC_X87DOUBLE" to "1",
             "BOX64_DYNAREC_CALLRET" to "1",
             "BOX64_DYNAREC_WAIT" to "1",
+        )
+        // Conservative DynaRec profile solely for Box64-emulated wineserver (never touches game FPS)
+        // so registry serialization and multi-client teardown never hit aggressive-DynaRec SIGSEGV.
+        private val BOX64_WINESERVER_SAFE_ENV = mapOf(
+            "BOX64_DYNAREC_SAFEFLAGS" to "2",
+            "BOX64_DYNAREC_STRONGMEM" to "2",
+            "BOX64_DYNAREC_BIGBLOCK" to "0",
+            "BOX64_DYNAREC_FASTNAN" to "0",
+            "BOX64_DYNAREC_FASTROUND" to "0",
+            "BOX64_DYNAREC_X87DOUBLE" to "1",
+            "BOX64_DYNAREC_CALLRET" to "0",
+            "BOX64_DYNAREC_WAIT" to "0",
         )
         private val warmExpiryExecutor = ScheduledThreadPoolExecutor(1) { work ->
             Thread(work, "shioribox-wine-expiry").apply { isDaemon = true }
@@ -472,7 +484,7 @@ class ShioriLaunchOrchestrator(
             gameEnvironment: Map<String, String>,
             useArm64Ec: Boolean = false,
         ): Map<String, String> =
-            if (useArm64Ec) gameEnvironment else gameEnvironment + BOX64_COMPATIBILITY_DYNAREC_ENV
+            if (useArm64Ec) gameEnvironment else gameEnvironment + BOX64_WINESERVER_SAFE_ENV
 
         internal fun chromiumSoftwareLaunchArgs(
             request: VnLaunchRequest,

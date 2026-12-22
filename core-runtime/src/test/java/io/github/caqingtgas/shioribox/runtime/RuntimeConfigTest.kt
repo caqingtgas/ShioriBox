@@ -1063,9 +1063,9 @@ class RuntimeConfigTest {
         val gameEnv = mapOf("WINEPREFIX" to "/prefix", "BOX64_DYNAREC_STRONGMEM" to "0", "BOX64_DYNAREC_FASTROUND" to "1")
         assertEquals(
             mapOf(
-                "WINEPREFIX" to "/prefix", "BOX64_DYNAREC_SAFEFLAGS" to "2", "BOX64_DYNAREC_STRONGMEM" to "1",
-                "BOX64_DYNAREC_BIGBLOCK" to "1", "BOX64_DYNAREC_FASTNAN" to "1", "BOX64_DYNAREC_FASTROUND" to "0",
-                "BOX64_DYNAREC_X87DOUBLE" to "1", "BOX64_DYNAREC_CALLRET" to "1", "BOX64_DYNAREC_WAIT" to "1",
+                "WINEPREFIX" to "/prefix", "BOX64_DYNAREC_SAFEFLAGS" to "2", "BOX64_DYNAREC_STRONGMEM" to "2",
+                "BOX64_DYNAREC_BIGBLOCK" to "0", "BOX64_DYNAREC_FASTNAN" to "0", "BOX64_DYNAREC_FASTROUND" to "0",
+                "BOX64_DYNAREC_X87DOUBLE" to "1", "BOX64_DYNAREC_CALLRET" to "0", "BOX64_DYNAREC_WAIT" to "0",
             ),
             ShioriLaunchOrchestrator.wineServerPrestartEnvironment(gameEnv),
         )
