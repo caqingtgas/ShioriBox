@@ -106,6 +106,24 @@ class CrashDoctorTest {
         assertEquals("registry-recovery-tool", regFinding.ruleId)
         assertTrue("注册表恢复.exe" in regFinding.explanationZh)
         assertTrue(CrashDoctorEngine.diagnose("", launch.copy(detectedRegistryTool = "注册表恢复.exe", terminatedByUser = true)).isEmpty())
+        // Registry helper that ran regedit.exe cleanly and exited 1 from ping countdown must not raise an early-exit alarm.
+        assertTrue(
+            CrashDoctorEngine.diagnose(
+                """0200:trace:loaddll:build_module Loaded L"C:\windows\syswow64\regedit.exe" at 00400000: builtin""",
+                launch.copy(isRegistryHelper = true),
+            ).isEmpty(),
+        )
+        assertEquals(
+            "early-exit",
+            CrashDoctorEngine.diagnose("# Command=wine regedit.exe\n", launch.copy(isRegistryHelper = true)).single().ruleId,
+        )
+        assertEquals(
+            "early-exit",
+            CrashDoctorEngine.diagnose(
+                """0024:err:module:LdrInitializeThunk "regedit.exe" failed to initialize, aborting""",
+                launch.copy(isRegistryHelper = true),
+            ).single().ruleId,
+        )
     }
 
     @Test

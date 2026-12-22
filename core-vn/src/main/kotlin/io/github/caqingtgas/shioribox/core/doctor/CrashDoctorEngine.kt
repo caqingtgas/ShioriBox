@@ -28,6 +28,7 @@ object CrashDoctorEngine {
     private val extensionRejected = Regex("""(?i)(?:pNext|extension(?:s| chain)?|VK_[A-Za-z0-9_]+)""")
     private val rejection = Regex("""(?i)(?:reject|not supported|unsupported|not present|fail|VK_ERROR_(?:EXTENSION_NOT_PRESENT|FEATURE_NOT_PRESENT))""")
     private val missingCdRom = Regex("""(?i)(?:\bno (?:usable |available )?cd[- ]?rom(?: drives?)?\b|\bcd[- ]?rom(?: drive)? (?:not found|not detected|missing)\b|\b(?:cannot|could not|unable to) (?:find|detect) (?:a |the )?cd[- ]?rom(?: drive)?\b|(?:没有|未检测到|找不到|找不着|没有找到)(?:可用的)?(?:光驱|光碟机)|CD[- ]?ROMドライブが見つかりません)""")
+    private val regToolBinary = Regex("""(?i)\b(?:regedit|reg)\.exe\b""")
 
     fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
         if (context.terminatedByUser) return emptyList()
@@ -205,6 +206,18 @@ object CrashDoctorEngine {
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
         if (findings.isEmpty() && earlyAbort) {
+            // Batch-wrapped registry tools (e.g. 注册表恢复.exe) commonly run regedit.exe cleanly
+            // and then exit 1 from an unprivileged `ping` countdown on Android; don't false-alarm,
+            // while ignoring `# ` header metadata lines and failure lines so real errors are never masked.
+            val regToolExecuted = context.isRegistryHelper && logText.lineSequence().any { raw ->
+                val line = abbreviateMiddle(raw, LINE_SCAN_LIMIT)
+                !line.trimStart().startsWith("#") &&
+                    regToolBinary.containsMatchIn(line) &&
+                    !failure.containsMatchIn(line)
+            }
+            if (regToolExecuted) {
+                return emptyList()
+            }
             val regTool = context.detectedRegistryTool?.trim()
                 ?.substringAfterLast('/')?.substringAfterLast('\\')
                 ?.takeIf { it.isNotEmpty() && it.length <= 80 && !it.contains('\n') && !it.contains('\r') }

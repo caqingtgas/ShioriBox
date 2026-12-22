@@ -437,6 +437,13 @@ class ShioriLaunchOrchestrator(
             ) + desktopPatches
         }
 
+        internal fun shouldRetainWarmServer(
+            forceCold: Boolean,
+            isRegistryHelper: Boolean,
+            userStopped: Boolean,
+            exitCode: Int,
+        ): Boolean = !forceCold && !isRegistryHelper && (userStopped || exitCode == 0)
+
         internal fun safeLaunchResolution(resolution: String): String =
             resolution.takeIf { Regex("^\\d{3,4}x\\d{3,4}$").matches(it) } ?: "1280x720"
 
@@ -1208,7 +1215,10 @@ class ShioriLaunchOrchestrator(
 
         val process = checkNotNull(startedProcess)
         val wineScope = checkNotNull(launchedWineScope)
+        val registryToolLaunch = GameDirectoryScanner.isRegistryHelper(request.executableFile)
         val terminalReason = AtomicReference<String?>(null)
+        val hangSnapshot = AtomicReference<String?>(null)
+        val stopClaimed = AtomicBoolean(false)
         val stopRequested = AtomicBoolean(false)
         val logSnippet = StringBuilder()
         val mouseTap = SessionTap()
@@ -1320,7 +1330,12 @@ class ShioriLaunchOrchestrator(
                 runCatching { keyTap.close() }
                 XServerTelemetry.logForSession(shortId, "Session",
                     "Ended session=$shortId exitCode=$exitCode durationMs=$durationMs stopReason=${terminalReason.get()} userStopped=$userStopped")
-                val keep = !forceCold && (userStopped || exitCode == 0)
+                val keep = shouldRetainWarmServer(
+                    forceCold = forceCold,
+                    isRegistryHelper = registryToolLaunch,
+                    userStopped = userStopped,
+                    exitCode = exitCode ?: -1,
+                )
                 releaseResources(prepared.signature.takeIf { keep })
                 // Headless Wine services may inherit the pipe. Their silence must not stall
                 // teardown; any queued output is still written before the timing footer.
@@ -1439,11 +1454,17 @@ class ShioriLaunchOrchestrator(
                 )
                 LauncherLogger.info(logsDir, "Timing", "$shortId $timing")
                 runCatching {
-                    logFile.appendText("# --- Session Ended: stopReason=$finalReason userStopped=$userStopped exitCode=$finalExit durationMs=$durationMs ---\n$timing\n")
+                    val snapshotBlock = hangSnapshot.get()?.takeIf { it.isNotBlank() }?.let {
+                        "# --- Live Process/Thread Snapshot Before Exit ---\n" +
+                            it.lineSequence().joinToString("\n") { line -> "# $line" } + "\n"
+                    }.orEmpty()
+                    logFile.appendText("${snapshotBlock}# --- Session Ended: stopReason=$finalReason userStopped=$userStopped exitCode=$finalExit durationMs=$durationMs ---\n$timing\n")
                 }
 
-                val registryHelper = GameDirectoryScanner.findRegistryHelperName(plan.workingDir, request.gameDir.canonicalFile)
-                    ?.takeUnless { it.equals(request.executableFile.name, ignoreCase = true) }
+                val registryHelper = if (registryToolLaunch) null else {
+                    GameDirectoryScanner.findRegistryHelperName(plan.workingDir, request.gameDir.canonicalFile)
+                        ?.takeUnless { it.equals(request.executableFile.name, ignoreCase = true) }
+                }
                 val findings = CrashDoctorEngine.diagnose(
                     logText = buildString {
                         append(logSnippet)
@@ -1462,6 +1483,7 @@ class ShioriLaunchOrchestrator(
                         detectedDisabledHookDlls = request.disabledHookDlls.toList(),
                         terminatedByUser = userStopped,
                         detectedRegistryTool = registryHelper,
+                        isRegistryHelper = registryToolLaunch,
                     ),
                 )
                 onFinished(
@@ -1515,7 +1537,18 @@ class ShioriLaunchOrchestrator(
             }
 
             override fun stopGracefully(reason: String) {
-                // The launcher process may already be gone while its game is still active.
+                // Claim shutdown once and capture the live /proc thread snapshot BEFORE signaling
+                // terminalReason/stopRequested so monitorThread (e.g. during launcher handoff)
+                // cannot race ahead, kill processes, and write the session footer without it.
+                // Bail out immediately if the session already exited naturally (PROCESS_EXITED).
+                if (terminalReason.get() != null || !stopClaimed.compareAndSet(false, true)) return
+                if (request.verboseDiagnostics) {
+                    val captured = runCatching { wineScope.captureLiveThreadSnapshot() }.getOrNull()
+                    if (!captured.isNullOrBlank()) {
+                        hangSnapshot.set(captured)
+                        XServerTelemetry.logForSession(shortId, "HangXRay", "\n$captured")
+                    }
+                }
                 if (!terminalReason.compareAndSet(null, reason)) return
                 stopRequested.set(true)
                 runCatching { mouseTap.close() }

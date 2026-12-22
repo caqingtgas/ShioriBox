@@ -128,7 +128,7 @@ internal class WineProcessScope(
     }
 
     fun stopAll(logsDir: File, alternates: List<WineContainer> = emptyList()): WineStopState {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(3_500)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4_000)
         val candidates = (listOf(container) + alternates).distinct()
         val before = snapshot()
         val beforeLocks = lockState(candidates)
@@ -138,6 +138,12 @@ internal class WineProcessScope(
             return WineStopState.STOPPED
         }
 
+        // Terminate non-server Wine clients (including services.exe / winedevice.exe) BEFORE
+        // signaling wineserver, then send SIGTERM (`wineserver -k15`) so Wine's sigterm_callback()
+        // executes flush_registry() -> exit(1) immediately (~10-50ms) without hitting SIGINT's
+        // 2000ms idle timer or losing dirty registry writes to SIGKILL (`wineserver -k9`).
+        stopNonServerProcesses(before.processes, logsDir)
+
         var commandChecked = false
         for (candidate in candidates) {
             val result = runKill(candidate, deadline, logsDir) ?: continue
@@ -145,14 +151,23 @@ internal class WineProcessScope(
             // only a complete process scan AND an independent unlocked server path prove a stop.
             if (result == 0 || result == 1) {
                 commandChecked = true
-                val afterKill = snapshot().stateOf { true }
-                val afterLock = lockState(candidates)
-                if (afterKill == WineStopState.STOPPED && afterLock == WineStopState.STOPPED) {
-                    return WineStopState.STOPPED
+                // `wineserver -k15` returns 0 immediately after kill(pid, SIGTERM) while wineserver
+                // is still running flush_registry(); wait briefly so we avoid spawning alternates.
+                val flushPollUntil = if (result == 0) {
+                    minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(250))
+                } else 0L
+                while (true) {
+                    val afterKill = snapshot().stateOf { true }
+                    val afterLock = lockState(candidates)
+                    if (afterKill == WineStopState.STOPPED && afterLock == WineStopState.STOPPED) {
+                        return WineStopState.STOPPED
+                    }
+                    if (System.nanoTime() >= flushPollUntil) break
+                    Thread.sleep(25)
                 }
             }
         }
-        val termSent = HashMap<WineProcessIdentity, Long>()
+        val firstSignaled = HashMap<WineProcessIdentity, Long>()
         var result: WineStopState
         do {
             val observed = snapshot()
@@ -169,9 +184,14 @@ internal class WineProcessScope(
             val now = System.nanoTime()
             for (wine in observed.processes) {
                 val identity = wine.identity
-                val term = termSent.putIfAbsent(identity, now)
-                if (term == null) sendSignal(identity, 15)
-                else if (now - term >= TimeUnit.MILLISECONDS.toNanos(150)) sendSignal(identity, 9)
+                val first = firstSignaled.putIfAbsent(identity, now)
+                if (first == null) {
+                    // Send SIGTERM (15) so wineserver runs sigterm_callback() -> flush_registry() immediately.
+                    sendSignal(identity, 15)
+                } else {
+                    val graceMs = if (wine.isServer) 900L else 150L
+                    if (now - first >= TimeUnit.MILLISECONDS.toNanos(graceMs)) sendSignal(identity, 9)
+                }
             }
             if (now < deadline) Thread.sleep(35)
         } while (System.nanoTime() < deadline)
@@ -179,14 +199,28 @@ internal class WineProcessScope(
         return result
     }
 
+    private fun stopNonServerProcesses(initial: List<WineProcess>, logsDir: File) {
+        val clients = initial.filterNot(WineProcess::isServer).map(WineProcess::identity)
+        if (clients.isEmpty()) return
+        clients.forEach { sendSignal(it, 15) }
+        waitForExit(clients, 150)
+        val remaining = clients.filter { runCatching { readIdentity(it.pid) == it }.getOrDefault(false) }
+        if (remaining.isNotEmpty()) {
+            remaining.forEach { sendSignal(it, 9) }
+            waitForExit(remaining, 150)
+        }
+        LauncherLogger.info(logsDir, "Cleanup", "Stopped ${clients.size} non-server Wine process(es) before graceful wineserver flush")
+    }
+
     private fun runKill(candidate: WineContainer, deadline: Long, logsDir: File): Int? {
         if (!candidate.wineServerBin.isFile || (!candidate.useArm64Ec && !candidate.box64Bin.isFile)) return null
-        val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtMost(1_200L)
+        val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtMost(1_000L)
         if (remaining <= 0) return null
         return try {
-            // -k9 signals lingering headless Wine clients immediately so wineserver flushes and exits cleanly
-            // instead of blocking for 2s+ waiting on services.exe/winedevice.exe.
-            val process = ProcessBuilder(candidate.serverCommand("-k9"))
+            // `-k15` sends SIGTERM to wineserver (`kill_lock_owner(15)`) so sigterm_callback()
+            // immediately executes flush_registry() -> exit(1) (~10-50ms), avoiding both
+            // `-k9`'s SIGKILL registry data loss and bare `-k` (SIGINT)'s 2000ms idle timer.
+            val process = ProcessBuilder(candidate.serverCommand("-k15"))
                 .redirectErrorStream(true)
                 .apply {
                     environment()["HOME"] = candidate.prefixRoot.absolutePath
@@ -198,7 +232,7 @@ internal class WineProcessScope(
                 }.start()
             val output = StringBuilder(KILL_OUTPUT_CHARS)
             // Drain stdout/stderr even after the capture is full so a noisy child cannot fill its pipe and stall.
-            val drain = thread(isDaemon = true, name = "wineserver-k-output") {
+            val drain = thread(isDaemon = true, name = "wineserver-k15-output") {
                 try {
                     process.inputStream.reader(Charsets.UTF_8).use { stream ->
                         val buffer = CharArray(1024)
@@ -229,14 +263,72 @@ internal class WineProcessScope(
                 synchronized(output) { output.toString() }.replace(Regex("[\\r\\n]+"), " ").trim()
                     .takeIf { it.isNotEmpty() }?.let { ": $it" }.orEmpty()
             } else ""
-            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k9 $status (ARM64EC=${candidate.useArm64Ec})$detail")
+            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k15 $status (ARM64EC=${candidate.useArm64Ec})$detail")
             exit
         } catch (interrupted: InterruptedException) {
             throw interrupted
         } catch (failure: Exception) {
-            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k9 failed: ${failure.message}")
+            LauncherLogger.info(logsDir, "Cleanup", "wineserver -k15 failed: ${failure.message}")
             null
         }
+    }
+
+    /**
+     * Captures a compact, bounded `/proc/<pid>/task/<tid>` snapshot (thread state, CPU ticks,
+     * and kernel wait channel `wchan`) for live Wine processes right before termination so
+     * hangs and deadlocks can be diagnosed directly from real-device logs.
+     */
+    fun captureLiveThreadSnapshot(maxProcesses: Int = 8, maxThreadsPerProcess: Int = 32): String {
+        val observed = snapshot().processes
+            .sortedWith(compareBy<WineProcess>({ it.isServer }, { it.isCoreHeadless }, { it.identity.pid }))
+            .take(maxProcesses)
+        if (observed.isEmpty()) return ""
+        return buildString {
+            for (wine in observed) {
+                val pid = wine.identity.pid
+                val procDir = File(proc, pid.toString())
+                val cmd = runCatching {
+                    File(procDir, "cmdline").readText()
+                        .split('\u0000')
+                        .filter(String::isNotBlank)
+                        .take(3)
+                        .joinToString(" ") { it.substringAfterLast('/').substringAfterLast('\\') }
+                }.getOrDefault("?").ifBlank { "?" }
+                val role = when {
+                    wine.isServer -> "server"
+                    wine.isGameClient -> "game"
+                    wine.isCoreHeadless -> "service"
+                    else -> "helper"
+                }
+                val taskDir = File(procDir, "task")
+                val tids = runCatching {
+                    taskDir.list().orEmpty().mapNotNull(String::toIntOrNull).sorted()
+                }.getOrDefault(emptyList())
+                appendLine("PID=$pid role=$role cmd=$cmd threads=${tids.size}")
+                for (tid in tids.take(maxThreadsPerProcess)) {
+                    val tidDir = File(taskDir, tid.toString())
+                    val comm = runCatching { File(tidDir, "comm").readText().trim() }.getOrDefault("?")
+                    val statRaw = runCatching { File(tidDir, "stat").readText() }.getOrNull()
+                    val (state, utime, stime) = parseThreadStat(statRaw)
+                    val wchan = runCatching { File(tidDir, "wchan").readText().trim().ifBlank { "-" } }.getOrDefault("?")
+                    appendLine("  tid=$tid [$comm] state=$state utime=$utime stime=$stime wchan=$wchan")
+                }
+                if (tids.size > maxThreadsPerProcess) {
+                    appendLine("  ... (+${tids.size - maxThreadsPerProcess} more threads)")
+                }
+            }
+        }.trimEnd()
+    }
+
+    private fun parseThreadStat(stat: String?): Triple<String, String, String> {
+        if (stat.isNullOrBlank()) return Triple("?", "?", "?")
+        val after = stat.substringAfterLast(") ", "").trim()
+        if (after.isEmpty()) return Triple("?", "?", "?")
+        val fields = after.split(Regex("\\s+"))
+        val state = fields.getOrNull(0) ?: "?"
+        val utime = fields.getOrNull(11) ?: "?"
+        val stime = fields.getOrNull(12) ?: "?"
+        return Triple(state, utime, stime)
     }
 
     private fun lockState(candidates: List<WineContainer>): WineStopState {

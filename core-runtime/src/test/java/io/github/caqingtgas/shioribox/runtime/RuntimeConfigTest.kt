@@ -1223,6 +1223,12 @@ class RuntimeConfigTest {
         val vdReg = ShioriLaunchOrchestrator.buildRuntimeUserRegPatches(GameLocale.JA_JP, true, "1280x720")
         assertTrue(vdReg.any { it.section == "Software\\Wine\\X11 Driver" && it.name == "UseTakeFocus" && it.value == "N" })
         assertTrue(vdReg.any { it.section == "Software\\Wine\\Explorer\\Desktops" && it.name == "Default" && it.value == "1280x720" })
+
+        assertTrue(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = false, isRegistryHelper = false, userStopped = false, exitCode = 0))
+        assertTrue(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = false, isRegistryHelper = false, userStopped = true, exitCode = 143))
+        assertFalse(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = false, isRegistryHelper = true, userStopped = false, exitCode = 0))
+        assertFalse(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = false, isRegistryHelper = true, userStopped = true, exitCode = 0))
+        assertFalse(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = true, isRegistryHelper = false, userStopped = false, exitCode = 0))
     }
 
     private fun assertRegion(region: GLRenderer.ActiveRegion, rect: List<Int>, fitted: Boolean) {

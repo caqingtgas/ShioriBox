@@ -25,4 +25,5 @@ data class CrashContext(
     val detectedDisabledHookDlls: List<String> = emptyList(),
     val terminatedByUser: Boolean = false,
     val detectedRegistryTool: String? = null,
+    val isRegistryHelper: Boolean = false,
 )

@@ -765,7 +765,8 @@ class GameLibraryRepository(
             val sym = runCatching {
                 if (Files.isSymbolicLink(f.toPath())) " -> ${Files.readSymbolicLink(f.toPath())}" else ""
             }.getOrDefault("")
-            appendLine("  ${f.relativeTo(winePrefix).path}: exists=${f.exists()} len=${f.length()}$sym")
+            val mtime = if (f.name.endsWith(".reg")) " mtime=${f.lastModified()}" else ""
+            appendLine("  ${f.relativeTo(winePrefix).path}: exists=${f.exists()} len=${f.length()}$mtime$sym")
         }
 
         appendLine("\n=== Key ImageFS Graphics/Audio Libs ===")

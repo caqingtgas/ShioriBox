@@ -53,6 +53,9 @@ object GameDirectoryScanner {
         return dirName.ifBlank { fallbackExe?.nameWithoutExtension.orEmpty() }
     }
 
+    fun isRegistryHelper(file: File): Boolean =
+        file.extension.equals("exe", true) && isRegistryHelperName(file.nameWithoutExtension.key())
+
     fun findRegistryHelperName(vararg dirs: File): String? {
         val seen = LinkedHashSet<String>()
         for (dir in dirs) {
@@ -165,7 +168,7 @@ object GameDirectoryScanner {
         "僄儞僕儞愝掕", "エンジン設定", "環境設定", "娐嫬愝掕", "环境设置", "游戏设置", "引擎设置",
         "アンインストール", "卸载",
     )
-    private val REGISTRY_TOOLS = listOf("注册表", "regfix", "regrestore", "reg_fix", "reg_restore", "レジストリ")
+    private val REGISTRY_TOOLS = listOf("注册表", "註冊表", "regfix", "regrestore", "reg_fix", "reg_restore", "レジストリ")
     private val MENU_HELPERS = setOf("menu", "gamemenu", "launcher_menu")
     private val GENERIC_SUBDIR_NAMES = setOf(
         "本篇", "本体", "游戏本体", "游戏", "中文版", "汉化版", "日文版", "原版", "硬盘版", "免安装版", "主程序",

@@ -128,7 +128,7 @@ class WineProcessScopeTest {
                 assertEquals(WineStopState.STOPPED, WineProcessScope.checkWineLock(serverDir))
             }
         }
-        val prefix = "wineserver -k9 $status (ARM64EC=true): "
+        val prefix = "wineserver -k15 $status (ARM64EC=true): "
         val line = logs.walkTopDown().filter { it.isFile }.flatMap { it.readLines().asSequence() }
             .first { prefix in it }
         val detail = line.substringAfter(prefix)
@@ -158,6 +158,83 @@ class WineProcessScopeTest {
         assertFalse(ShioriLaunchOrchestrator.isVisibleGameWindow("explorer.exe\u0000desktop", "Default", 1280, 720))
         assertFalse(ShioriLaunchOrchestrator.isVisibleGameWindow("probe", "", 1, 1))
         assertTrue(ShioriLaunchOrchestrator.isVisibleGameWindow("game.exe", "Main", 320, 240))
+    }
+
+    @Test
+    fun stopAllTerminatesClientsBeforeGracefulWineserverKillToFlushRegistry() {
+        val base = temp.newFolder("container")
+        val proc = temp.newFolder("proc")
+        val logs = temp.newFolder("logs")
+        val container = WineContainer(true, File(base, "wine"), File(base, "fs"), base)
+        val killArgsFile = File(base, "kill_args.txt")
+        writeKillCommand(
+            container,
+            "printf '%s' \"\$*\" > '${killArgsFile.absolutePath}'; exit 0",
+        )
+        val server = fakeProcess(proc, 12, 101, container.wineServerBin.absolutePath)
+        val service = fakeProcess(proc, 13, 102, "C:\\windows\\system32\\services.exe")
+        File(service, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+        val signals = mutableListOf<Pair<Int, Int>>()
+        val scope = WineProcessScope(
+            container, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 },
+            signalProcess = { pid, signal ->
+                signals.add(pid to signal)
+                if (pid == 13 && signal == 15) File(service, "stat").writeText(stat(pid, 102, "Z"))
+                if (pid == 12 && signal == 15) File(server, "stat").writeText(stat(pid, 101, "Z"))
+            },
+        )
+        assertEquals(WineStopState.STOPPED, scope.stopAll(logs))
+        assertEquals("-k15", killArgsFile.readText())
+        // Non-server service must be terminated BEFORE graceful wineserver SIGTERM (15) and never via SIGKILL to wineserver.
+        assertEquals(listOf(13 to 15, 12 to 15), signals)
+    }
+
+    @Test
+    fun stopAllTwoAlternatesTimeoutStillReachesFallbackSigkillWithinBudget() {
+        val base = temp.newFolder("container-dual")
+        val proc = temp.newFolder("proc-dual")
+        val logs = temp.newFolder("logs-dual")
+        val primary = WineContainer(true, File(base, "wine-arm64ec"), File(base, "fs"), base)
+        val alternate = WineContainer(true, File(base, "wine-wow64"), File(base, "fs"), base)
+        writeKillCommand(primary, "sleep 5")
+        writeKillCommand(alternate, "sleep 5")
+        val server = fakeProcess(proc, 12, 101, primary.wineServerBin.absolutePath)
+        val signals = mutableListOf<Pair<Int, Int>>()
+        val scope = WineProcessScope(
+            primary, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 },
+            signalProcess = { pid, signal ->
+                signals.add(pid to signal)
+                if (pid == 12 && signal == 9) File(server, "stat").writeText(stat(pid, 101, "Z"))
+            },
+        )
+        assertEquals(WineStopState.STOPPED, scope.stopAll(logs, alternates = listOf(alternate)))
+        assertEquals(listOf(12 to 15, 12 to 9), signals)
+    }
+
+    @Test
+    fun captureLiveThreadSnapshotReadsThreadStatesCpuAndWchanBounded() {
+        val base = temp.newFolder("container")
+        val proc = temp.newFolder("proc")
+        val container = WineContainer(true, File(base, "wine"), File(base, "fs"), base)
+        val game = fakeProcess(proc, 20, 105, "D:\\Download\\KituKituHole\\KituKituHole.exe")
+        File(game, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+        val taskDir = File(game, "task").apply { mkdirs() }
+        for (row in listOf(
+            listOf("20", "KituKituHole.ex", "S", "420", "55", "futex_wait_queue"),
+            listOf("21", "UnityGfxDevice", "R", "1200", "30", "0"),
+        )) {
+            val (tid, name, st, ut, stime) = row
+            val wchan = row[5]
+            val td = File(taskDir, tid).apply { mkdir() }
+            File(td, "comm").writeText("$name\n")
+            File(td, "stat").writeText("$tid ($name) $st 0 0 0 0 0 0 0 0 0 0 $ut $stime 0 0 0 0 0 0 105\n")
+            File(td, "wchan").writeText("$wchan\n")
+        }
+        val scope = WineProcessScope(container, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 })
+        val snap = scope.captureLiveThreadSnapshot(maxProcesses = 4, maxThreadsPerProcess = 1)
+        assertTrue(snap.contains("PID=20 role=game cmd=KituKituHole.exe threads=2"))
+        assertTrue(snap.contains("tid=20 [KituKituHole.ex] state=S utime=420 stime=55 wchan=futex_wait_queue"))
+        assertTrue(snap.contains("(+1 more threads)"))
     }
 
     private fun fakeProcess(proc: File, pid: Int, ticks: Long, command: String): File =

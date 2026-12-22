@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.6"><img src="https://img.shields.io/badge/Release-v0.2.6-5B8DEF.svg?style=flat-square" alt="Release: v0.2.6" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.7"><img src="https://img.shields.io/badge/Release-v0.2.7-5B8DEF.svg?style=flat-square" alt="Release: v0.2.7" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.6`（X11 焦点协议根治、CHN/AI6WIN 识别与泛用子目录标题优化版 · 待真机覆写验真；`v0.2.5` 已在真机验证 ARM64EC 驱动重链零 `c0000142`、无虚拟桌面拉起与多款作品实跑）**  
-> 本版基于 `v0.2.5` 真机诊断包（确认 ARM64EC + FEXCore 与 32 位 WoW64 互切零驱动报错、`Gore Screaming Show` 原版 840+ 帧稳跑、`wuxianlianjian` 汉化版 900+ 帧出画）直击剩余阻塞：1）根治嵌入式 X11 Server 焦点协议缺陷——修复 `WindowRequests.setInputFocus` 误按 `revertTo` 丢弃 `windowId` 的上游 bug，补全标准 32 字节 `FocusIn`/`FocusOut` 与 ICCCM `WM_TAKE_FOCUS` `ClientMessage`（统一单调服务器时钟 `XServerClock` 防墙钟回拨），修正 `DesktopHelper` 点击子表面向上聚焦与关闭所属弹窗后恢复主窗口焦点，并向 `user.reg` 写入 `Software\Wine\X11 Driver` `UseTakeFocus=N`；2）新增 `CHN` 汉化后缀识别（修复《G线上的魔王》`GStringChn.exe` 误判日区）、`AI6WIN / elf` 引擎指纹、泛用子目录自动补全父级标题（如「媚肉之香 · 本篇」）、乱码/中文配置工具降权与注册表工具识别提示、以及汉化加壳 PE 架构保留与异步会话结果保序持久化。服务端全量单元测试 **139/139 通过**、9 个 ARM64 `.so` 全部满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.7`（`wineserver` 注册表无损落盘热修与卡死线程 X-Ray 快照版 · 待真机覆写验真；`v0.2.6` 已在真机实测《G线上的魔王》汉化版 960+ 帧稳跑、焦点流转正常、《媚肉之香 · 本篇》标题与 AI6WIN 识别生效）**  
+> 本版直击 `v0.2.6` 真机诊断包揪出的注册表丢写根因：此前 `WarmWineServer.stopAll` 使用 `wineserver -k9` 直接对 `wineserver` 进程发送 `SIGKILL`，绕过了 Wine `flush_registry()` / `save_all_subkeys()` 落盘流程，导致《媚肉之香》`注册表恢复.exe`（`regedit.exe` 已提示成功，随后 `ping.exe` 倒计时返回 1）及切换游戏时未满 30 秒周期的注册表写入在退出瞬间被抹除。`v0.2.7` 改为先清理非服务端 Wine 客户端进程、再向空载 `wineserver` 发送 `wineserver -k15`（`SIGTERM`，在 Wine `server/signal.c` 中直接触发 `sigterm_callback() -> flush_registry(); exit(1)`，避开 `SIGINT` 的 2000ms 空载定时并确保 10–50ms 原子写盘）；同时强制注册表工具退出即刻落盘并免除 `ping` 倒计时误报，并在手动退出前采集 `/proc/<pid>/task/*` 活体线程状态与内核 `wchan` 快照以精确定位顽固挂起。服务端全量单元测试 **142/142 通过**、9 个 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 
