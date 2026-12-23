@@ -180,6 +180,144 @@ class CrashDoctorTest {
     }
 
     @Test
+    fun registryHelperWithGbkReplacementCharsAndCleanRegeditIsExemptBeforeLocaleRule() {
+        val gbkReplacement = "\uFFFD\uFFFD\uFFFD\uFFFD"
+        val log = listOf(
+            """0200:err:environ:init_peb starting L"C:\windows\syswow64\regedit.exe" in experimental wow64 mode""",
+            """0200:trace:loaddll:build_module Loaded L"C:\windows\syswow64\regedit.exe" at 00400000: builtin""",
+            "Console output: $gbkReplacement",
+        ).joinToString("\n")
+        val wow64Helper = context.copy(
+            wineRuntime = WineRuntimeMode.WOW64_BOX64,
+            detectedDisabledHookDlls = emptyList(),
+            isRegistryHelper = true,
+        )
+        val arm64Helper = wow64Helper.copy(wineRuntime = WineRuntimeMode.ARM64EC_FEX)
+
+        // Sanity check: the same U+FFFD output still triggers locale-or-path for non-helper launches.
+        assertEquals(
+            listOf("locale-or-path"),
+            CrashDoctorEngine.diagnose(log, wow64Helper.copy(isRegistryHelper = false, runDurationMs = 18_000)).map { it.ruleId },
+        )
+
+        for (base in listOf(wow64Helper, arm64Helper)) {
+            assertTrue(CrashDoctorEngine.diagnose(log, base.copy(runDurationMs = 9200)).isEmpty())
+            assertTrue(CrashDoctorEngine.diagnose(log, base.copy(runDurationMs = 18_000)).isEmpty())
+        }
+
+        // Non-verbose mode (no trace+loaddll, only routine WoW64 init_peb banner) + U+FFFD must still be exempt.
+        val nonVerboseLog = listOf(
+            """0200:err:environ:init_peb starting L"C:\windows\syswow64\regedit.exe" in experimental wow64 mode""",
+            "Console output: $gbkReplacement",
+        ).joinToString("\n")
+        assertTrue(CrashDoctorEngine.diagnose(nonVerboseLog, wow64Helper.copy(runDurationMs = 9200)).isEmpty())
+        assertTrue(CrashDoctorEngine.diagnose(nonVerboseLog, arm64Helper.copy(runDurationMs = 9200)).isEmpty())
+
+        // Loaded regedit.exe followed by an explicit file-open failure MUST NOT be swallowed,
+        // whether the path is non-ASCII (locale-or-path) or plain ASCII (early-exit keeping regedit evidence).
+        val regOpenFailLog = listOf(
+            """0200:trace:loaddll:build_module Loaded L"C:\windows\syswow64\regedit.exe" at 00400000: builtin""",
+            """regedit: failed to open D:\恢复.reg""",
+        ).joinToString("\n")
+        assertEquals(
+            listOf("locale-or-path"),
+            CrashDoctorEngine.diagnose(regOpenFailLog, wow64Helper.copy(runDurationMs = 9200)).map { it.ruleId },
+        )
+
+        val asciiRegOpenFailLog = listOf(
+            """0200:err:environ:init_peb starting L"C:\windows\syswow64\regedit.exe" in experimental wow64 mode""",
+            """0200:trace:loaddll:build_module Loaded L"C:\windows\syswow64\regedit.exe" at 00400000: builtin""",
+            """regedit: failed to open D:\restore.reg""",
+        ).joinToString("\n")
+        val asciiRegFailure = CrashDoctorEngine.diagnose(asciiRegOpenFailLog, wow64Helper.copy(runDurationMs = 9200)).single()
+        assertEquals("early-exit", asciiRegFailure.ruleId)
+        assertTrue(asciiRegFailure.matchedEvidence.startsWith("regedit: failed to open "))
+        assertFalse("restore.reg" in asciiRegFailure.matchedEvidence)
+
+        // Slow cold-start (>15s) or Wine reg: / :err:regedit: failures must also be preserved.
+        val regChannelFailLog = listOf(
+            """0200:err:environ:init_peb starting L"C:\windows\syswow64\reg.exe" in experimental wow64 mode""",
+            """reg: The system was unable to find the specified registry key or value.""",
+        ).joinToString("\n")
+        val regChannelFailure = CrashDoctorEngine.diagnose(regChannelFailLog, wow64Helper.copy(runDurationMs = 18_000)).single()
+        assertEquals("early-exit", regChannelFailure.ruleId)
+        assertTrue("unable to find" in regChannelFailure.matchedEvidence)
+
+        // Genuine fatal errors must never be masked even when regedit.exe loaded cleanly.
+        val withMissingVc = "$log\nerr:module:import_dll Library MSVCP140.dll not found"
+        val findings = CrashDoctorEngine.diagnose(withMissingVc, wow64Helper.copy(runDurationMs = 9200))
+        assertEquals(listOf("missing-vc-redist"), findings.map { it.ruleId })
+    }
+
+    @Test
+    fun zinkDeviceLostDuringVideoPlaybackSuggestsVideoSafeModeEvenAfterFifteenSeconds() {
+        val longRun = context.copy(
+            runDurationMs = 31_535,
+            wineRuntime = WineRuntimeMode.WOW64_BOX64,
+            renderer = RendererBackend.WINED3D,
+            videoSafeMode = false,
+            detectedDisabledHookDlls = emptyList(),
+        )
+        val zinkLine = "ZINK: vkQueueSubmit failed (VK_ERROR_DEVICE_LOST)"
+        val videoMarkers = listOf(
+            "0120:fixme:winegstreamer:amt_from_gst_caps Unhandled caps",
+            "0120:trace:quartz:filtergraph_render Rendering movie stream",
+            "0120:trace:wgl:glxdrv_wglBindTexImageARB Creating GLXPixmap surface",
+        )
+        for (marker in videoMarkers) {
+            val log = "$marker\n$zinkLine"
+            val findings = CrashDoctorEngine.diagnose(log, longRun)
+            assertEquals(listOf("op-video-decode", "zink-device-lost"), findings.map { it.ruleId }, marker)
+            assertEquals(DiagnosisSeverity.HIGH, findings[0].severity)
+            assertEquals("过场视频播放触发图形设备丢失", findings[0].titleZh)
+            assertEquals(RepairActionType.ENABLE_VIDEO_SAFE_MODE, findings[0].actionType)
+            assertEquals("开启视频安全模式", findings[0].actionLabelZh)
+            assertEquals(DiagnosisSeverity.HIGH, findings[1].severity)
+            assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, findings[1].actionType)
+            assertTrue(findings.none { it.ruleId == "graphics-init" })
+
+            val safeFindings = CrashDoctorEngine.diagnose(log, longRun.copy(videoSafeMode = true))
+            assertEquals(listOf("zink-device-lost"), safeFindings.map { it.ruleId }, marker)
+            assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, safeFindings.single().actionType)
+        }
+
+        // Pure Zink failure WITH real verbose launcher `# ENV WINEDEBUG=...warn+dshow,warn+quartz...`
+        // header (no runtime video/GLXPixmap events) must NOT recommend video safe mode.
+        val headerOnlyZinkLog = listOf(
+            "# ShioriBox Session sess-header | SampleTitle",
+            "# ENV WINEDEBUG=err+all,warn+x11drv,warn+wgl,warn+d3d,warn+vulkan,trace+loaddll,warn+dshow,warn+quartz,warn+font,fixme-all",
+            zinkLine,
+        ).joinToString("\n")
+        val headerOnlyFindings = CrashDoctorEngine.diagnose(headerOnlyZinkLog, longRun)
+        assertEquals(listOf("zink-device-lost"), headerOnlyFindings.map { it.ruleId })
+        assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, headerOnlyFindings.single().actionType)
+
+        val noVideoFindings = CrashDoctorEngine.diagnose(zinkLine, longRun)
+        assertEquals(listOf("zink-device-lost"), noVideoFindings.map { it.ruleId })
+        assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, noVideoFindings.single().actionType)
+    }
+
+    @Test
+    fun diagnosesWineD3dCompilerShaderFailureWithoutProprietaryGuidance() {
+        val log = "0124:err:d3dcompiler:D3DCompile2 Failed to compile shader, vkd3d result -4"
+        val launch = context.copy(
+            wineRuntime = WineRuntimeMode.WOW64_BOX64,
+            renderer = RendererBackend.DXVK_MODERN,
+            detectedDisabledHookDlls = emptyList(),
+        )
+        val finding = CrashDoctorEngine.diagnose(log, launch).single()
+        assertEquals("d3dcompiler-shader-error", finding.ruleId)
+        assertEquals(DiagnosisSeverity.MEDIUM, finding.severity)
+        assertEquals("内置着色器编译器无法解析游戏 HLSL 特效", finding.titleZh)
+        assertEquals("导出诊断包", finding.actionLabelZh)
+        assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, finding.actionType)
+        assertTrue("d3dcompiler" in finding.explanationZh)
+        assertTrue("渲染后端" in finding.explanationZh)
+        assertTrue(CrashDoctorEngine.diagnose(log, launch.copy(exitCode = 0)).isEmpty())
+        assertTrue(CrashDoctorEngine.diagnose(log, launch.copy(terminatedByUser = true)).isEmpty())
+    }
+
+    @Test
     fun diagnosticZipKeepsUsefulMetadataButScrubsPrivatePathsAndUnapprovedFields() {
         val game = "/storage/emulated/0/My Private Folder/SecretGame"
         val log = """

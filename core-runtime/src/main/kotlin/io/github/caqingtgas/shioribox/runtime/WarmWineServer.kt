@@ -331,6 +331,7 @@ internal class WineProcessScope(
         maxProcesses: Int = 12,
         maxThreadsPerProcess: Int = 64,
         sampleDeltaMs: Long = 100L,
+        onDeltaWait: (Long) -> Unit = Thread::sleep,
     ): String {
         val observed = snapshot().processes
             .sortedWith(
@@ -356,10 +357,13 @@ internal class WineProcessScope(
         data class HotTarget(
             val pid: Int,
             val tid: Int,
+            val procDir: File,
             val tidDir: File,
             val running: Boolean,
             val u0: Long,
             val s0: Long,
+            val vcs0: Long?,
+            val nvcs0: Long?,
             val maps: List<ProcMapEntry>,
         )
         var primaryHot: HotTarget? = null
@@ -404,6 +408,7 @@ internal class WineProcessScope(
                     val isHot = row.state == "R" || row.totalTicks >= 50L
                     val extra = if (isHot && hotDetails < 6) {
                         hotDetails++
+                        val detail = buildHotThreadDetail(row.tidDir, maps)
                         if (wine.isGameClient || wine.isServer) {
                             val isRunning = row.state == "R"
                             val current = primaryHot
@@ -411,15 +416,18 @@ internal class WineProcessScope(
                                 primaryHot = HotTarget(
                                     pid = pid,
                                     tid = row.tid,
+                                    procDir = procDir,
                                     tidDir = row.tidDir,
                                     running = isRunning,
                                     u0 = row.utime.toLongOrNull() ?: 0L,
                                     s0 = row.stime.toLongOrNull() ?: 0L,
+                                    vcs0 = detail.vcs,
+                                    nvcs0 = detail.nvcs,
                                     maps = maps,
                                 )
                             }
                         }
-                        buildHotThreadDetail(row.tidDir, maps)
+                        detail.formatted
                     } else ""
                     appendLine("  tid=${row.tid} [${row.comm}] state=${row.state} utime=${row.utime} stime=${row.stime} wchan=${row.wchan}$extra")
                 }
@@ -432,16 +440,115 @@ internal class WineProcessScope(
         val hot = primaryHot
         val deltaMs = sampleDeltaMs.coerceAtMost(250L)
         if (hot == null || deltaMs <= 0L) return body
-        val deltaLine = runCatching {
-            Thread.sleep(deltaMs)
+        val deltaBlock = runCatching {
+            val io0 = readProcIo(hot.procDir)
+            onDeltaWait(deltaMs)
             val (state2, u2s, s2s) = parseThreadStat(File(hot.tidDir, "stat").readText())
             val dU = (u2s.toLongOrNull() ?: hot.u0) - hot.u0
             val dS = (s2s.toLongOrNull() ?: hot.s0) - hot.s0
             val w2 = runCatching { File(hot.tidDir, "wchan").readText().trim().ifBlank { "-" } }.getOrDefault("?")
-            val extra2 = buildHotThreadDetail(hot.tidDir, hot.maps)
-            "HotDelta(${deltaMs}ms) pid=${hot.pid} tid=${hot.tid} state=$state2 dU=+$dU dS=+$dS wchan=$w2$extra2"
+            val detail2 = buildHotThreadDetail(hot.tidDir, hot.maps)
+            val lines = ArrayList<String>(3)
+            lines.add("HotDelta(${deltaMs}ms) pid=${hot.pid} tid=${hot.tid} state=$state2 dU=+$dU dS=+$dS wchan=$w2${detail2.formatted}")
+            val vcs2 = detail2.vcs
+            val nvcs2 = detail2.nvcs
+            val deltaCs = if (hot.vcs0 != null && vcs2 != null) {
+                val dVcs = (vcs2 - hot.vcs0).coerceAtLeast(0L)
+                val dNvcs = if (hot.nvcs0 != null && nvcs2 != null) (nvcs2 - hot.nvcs0).coerceAtLeast(0L) else 0L
+                dVcs + dNvcs
+            } else null
+            if (deltaCs != null && deltaCs > HOT_CS_DELTA_THRESHOLD) {
+                val io1 = readProcIo(hot.procDir)
+                val hotIoLine = if (io0.rchar != null && io0.syscr != null && io1.rchar != null && io1.syscr != null) {
+                    val dRchar = (io1.rchar - io0.rchar).coerceAtLeast(0L)
+                    val dSyscr = (io1.syscr - io0.syscr).coerceAtLeast(0L)
+                    "HotIo(${deltaMs}ms) pid=${hot.pid} dCs=+$deltaCs dRchar=+$dRchar dSyscr=+$dSyscr rchar=${io1.rchar} syscr=${io1.syscr}"
+                } else {
+                    "HotIo(${deltaMs}ms) pid=${hot.pid} dCs=+$deltaCs ioErr=${io1.error ?: io0.error ?: "unavailable"}"
+                }
+                lines.add(hotIoLine)
+                lines.add("HotFds pid=${hot.pid} ${summarizeActiveStorageFds(hot.procDir)}")
+            }
+            lines.joinToString("\n")
         }.getOrNull()
-        return if (deltaLine.isNullOrBlank()) body else "$body\n$deltaLine"
+        return if (deltaBlock.isNullOrBlank()) body else "$body\n$deltaBlock"
+    }
+
+    private data class HotThreadDetail(
+        val formatted: String,
+        val vcs: Long?,
+        val nvcs: Long?,
+    )
+
+    private fun readProcIo(procDir: File): ProcIoStats = try {
+        parseProcIo(File(procDir, "io").readText())
+    } catch (t: Throwable) {
+        ProcIoStats(error = formatProcReadError(t))
+    }
+
+    internal fun summarizeActiveStorageFds(procDir: File): String {
+        val fdDir = File(procDir, "fd")
+        data class StorageFd(val fdNum: Int, val displayPath: String, val sizeBytes: Long)
+        return try {
+            val matched = ArrayList<StorageFd>()
+            var scanned = 0
+            var deniedCount = 0
+            var firstDeniedErr: String? = null
+            Files.newDirectoryStream(fdDir.toPath()).use { stream ->
+                for (entry in stream) {
+                    if (scanned >= MAX_FD_SCAN_ENTRIES) break
+                    scanned++
+                    val fdNum = entry.fileName?.toString()?.toIntOrNull() ?: continue
+                    val target = try {
+                        Files.readSymbolicLink(entry).toString()
+                    } catch (t: Throwable) {
+                        val err = formatProcReadError(t)
+                        if (err != "ENOENT" && err != "ESRCH") {
+                            deniedCount++
+                            if (firstDeniedErr == null) firstDeniedErr = err
+                        }
+                        continue
+                    }
+                    if (!isActiveStorageFdTarget(target)) continue
+                    val cleanTarget = target.removeSuffix(" (deleted)")
+                    val attrs = runCatching {
+                        Files.readAttributes(File(cleanTarget).toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                    }.getOrNull()
+                    if (attrs != null && !attrs.isRegularFile) continue
+                    val size = attrs?.size() ?: -1L
+                    matched.add(StorageFd(fdNum, formatFdDisplayPath(cleanTarget), size))
+                }
+            }
+            val top = matched
+                .sortedWith(compareByDescending<StorageFd> { it.sizeBytes }.thenBy { it.fdNum })
+                .take(MAX_REPORTED_STORAGE_FDS)
+                .joinToString(", ") { fd ->
+                    val sizeStr = if (fd.sizeBytes >= 0L) "${fd.sizeBytes}B" else "?B"
+                    "fd${fd.fdNum}=${fd.displayPath}($sizeStr)"
+                }
+            val deniedSuffix = if (deniedCount > 0) " denied=$deniedCount(${firstDeniedErr ?: "err"})" else ""
+            "storageFds=${matched.size} [$top]$deniedSuffix"
+        } catch (t: Throwable) {
+            "fdErr=${formatProcReadError(t)}"
+        }
+    }
+
+    private fun isActiveStorageFdTarget(target: String): Boolean {
+        if (!target.startsWith("/")) return false
+        val clean = target.removeSuffix(" (deleted)")
+        if (EXCLUDED_FD_PREFIXES.any { clean.startsWith(it) }) return false
+        if (runtimePaths.any { clean == it || clean.startsWith("$it/") }) return false
+        if (STORAGE_FD_PREFIXES.any { clean.startsWith(it) }) return true
+        val lower = clean.lowercase(Locale.ROOT)
+        return ASSET_FD_EXTENSIONS.any { lower.endsWith(it) }
+    }
+
+    private fun formatFdDisplayPath(path: String): String {
+        val file = File(path)
+        val name = file.name
+        val parent = file.parentFile?.name?.takeIf { it.isNotEmpty() }
+        val combined = if (parent != null) "$parent/$name" else name
+        return combined.replace(Regex("[\\r\\n\\t\\[\\]]+"), "_").trim().ifEmpty { "?" }
     }
 
     private data class ProcMapEntry(val start: Long, val end: Long, val offset: Long, val perms: String, val label: String)
@@ -487,7 +594,7 @@ internal class WineProcessScope(
         return "${hit.label}+0x${rel.toString(16)}"
     }
 
-    private fun buildHotThreadDetail(tidDir: File, maps: List<ProcMapEntry>): String {
+    private fun buildHotThreadDetail(tidDir: File, maps: List<ProcMapEntry>): HotThreadDetail {
         val parts = ArrayList<String>(3)
         try {
             val raw = File(tidDir, "syscall").readText().trim()
@@ -512,6 +619,8 @@ internal class WineProcessScope(
         } catch (t: Throwable) {
             parts.add("sys=err(${formatProcReadError(t)})")
         }
+        var vcsNum: Long? = null
+        var nvcsNum: Long? = null
         try {
             var vcs: String? = null
             var nvcs: String? = null
@@ -521,11 +630,14 @@ internal class WineProcessScope(
                     else if (line.startsWith("nonvoluntary_ctxt_switches:")) nvcs = line.substringAfter(':').trim()
                 }
             }
+            vcsNum = vcs?.toLongOrNull()
+            nvcsNum = nvcs?.toLongOrNull()
             if (vcs != null || nvcs != null) parts.add("cs=${vcs ?: "?"}/${nvcs ?: "?"}")
         } catch (t: Throwable) {
             parts.add("cs=err(${formatProcReadError(t)})")
         }
-        return if (parts.isEmpty()) "" else " " + parts.joinToString(" ")
+        val formatted = if (parts.isEmpty()) "" else " " + parts.joinToString(" ")
+        return HotThreadDetail(formatted, vcsNum, nvcsNum)
     }
 
     private fun parseThreadStat(stat: String?): Triple<String, String, String> {
@@ -688,6 +800,15 @@ internal class WineProcessScope(
 
     internal companion object {
         private const val KILL_OUTPUT_CHARS = 512
+        internal const val HOT_CS_DELTA_THRESHOLD = 500L
+        private const val MAX_FD_SCAN_ENTRIES = 512
+        private const val MAX_REPORTED_STORAGE_FDS = 8
+        private val EXCLUDED_FD_PREFIXES = listOf("/proc/", "/dev/", "/system/", "/apex/", "/vendor/")
+        private val STORAGE_FD_PREFIXES = listOf("/storage/", "/sdcard/", "/mnt/media_rw/", "/mnt/user/", "/data/media/")
+        private val ASSET_FD_EXTENSIONS = listOf(
+            ".ress", ".assets", ".resource", ".arc", ".xp3", ".pck", ".pak",
+            ".mp4", ".wmv", ".mpg", ".ogg", ".dat", ".bin", ".cpk", ".int", ".nsa", ".sar", ".rpa",
+        )
         private val WHITESPACE = Regex("\\s+")
 
         fun sessionStartTicks(): Long? = runCatching {
@@ -724,6 +845,25 @@ internal class WineProcessScope(
             WineStopState.UNCONFIRMED
         }
     }
+}
+
+internal data class ProcIoStats(
+    val rchar: Long? = null,
+    val syscr: Long? = null,
+    val error: String? = null,
+)
+
+internal fun parseProcIo(raw: String): ProcIoStats {
+    var rchar: Long? = null
+    var syscr: Long? = null
+    for (line in raw.lineSequence()) {
+        when {
+            line.startsWith("rchar:") -> rchar = line.substringAfter(':').trim().toLongOrNull()
+            line.startsWith("syscr:") -> syscr = line.substringAfter(':').trim().toLongOrNull()
+        }
+    }
+    val error = if (rchar == null || syscr == null) "missing_fields" else null
+    return ProcIoStats(rchar = rchar, syscr = syscr, error = error)
 }
 
 internal fun formatProcReadError(t: Throwable): String {

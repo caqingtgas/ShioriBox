@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.9"><img src="https://img.shields.io/badge/Release-v0.2.9-5B8DEF.svg?style=flat-square" alt="Release: v0.2.9" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.10"><img src="https://img.shields.io/badge/Release-v0.2.10-5B8DEF.svg?style=flat-square" alt="Release: v0.2.10" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.9`（Debug 诊断 5 维深化抓取与可选自动回传版 · 待真机覆写验真）**  
-> 本版在严格保留 `v0.2.8` 核心运行基线（`wineserver -k15` 无损落盘顺序、保守 Box64 `wineserver` 配置与 Unity 启动参数零改动）的前提下，围绕远程真机高效排障增量引入两项能力：1）**Debug 构建期可选本地注入自动回传与 Release 物理零遥测**：通过 `debug`/`release` 双 SourceSet 物理隔离，仅 `debug` 变体可选读取本地 `.gitignore` 忽略的 `telemetry.properties` 或经显式确认的仅 Debug HTTPS 深链启用单局增量包、幂等去重、非阻塞异步队列与游玩悬浮胶囊一键上报；`release` APK 物理零遥测、零调试深链、零预设域名/令牌，且原生 `.so` 统一启用 `-ffile-prefix-map` 与 `--strip-debug` 路径脱敏；2）**5 维只读深化诊断抓取**：新增 JVM 崩溃栈与 Android 11+ `ApplicationExitInfo` 退因、画布缩略与黑屏率采样 + X11 窗口树、多引擎运行日志与只读目录浅清单（零版权资产/零存档打包）、`5s`/`15s`/`30s` 运行态心跳、以及 `HangXRay v2` SELinux `/proc` 读错显式化与 `user.reg`/`system.reg` 前后段 Diff。服务端全量单元测试 **181/181 通过**（`:core-vn` 61 + `:core-runtime` 88 + `:app` 32）、双包 9 个 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、Release APK 全量 571 条目通过零遥测核验。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.10`（真机实证驱动诊断精准度与只读可观测性增强版 · 待真机覆写验真）**  
+> 本版基于 `v0.2.9` 手机真机 5 局自动回传闭环实证（已确认先 `-k15` 退服零崩落盘与 Android 16 `/proc` 放行），在严守核心启停与 Unity 启动参数不变量前提下落地四项精准改进：1）**`CrashDoctorEngine` 4 项修复**：批处理注册表工具免受 GBK `U+FFFD` 误判 `locale-or-path`（保留真实失败告警）、`zink-device-lost` 突破 15s 早退窗口并抑制重复 `graphics-init`、新增 `d3dcompiler-shader-error` 规则及过滤常规 WoW64 `init_peb` 启动提示；2）**非桌面 Z 序合绘截帧与退前抓帧**：`GLRenderer` 软件兜底按 Z 序合绘并排除桌面壳窗口，`VnGameActivity` 于 `Surface` 卸载前有界缓存退出帧（140ms 预算）；3）**全链路只读可观测性增强**：新增可见窗口口径 `firstWindowMapMs` 与 `5s/15s/30s/60s` + `firstWin+2s` 心跳、`/proc/<pid>/io` 与 `/proc/<pid>/fd` 只读探针、`main,system,crash` 多缓冲流式 `logcat` 尾读、第三方 `Software\*` 脱敏节名及 `prefixGenerationAtExit` 跨局防混校验；4）**安全边界与质量门禁**：Release 运行入口硬关闭、无调试深链、无私域地址与令牌、原生 `.so` 路径脱敏（`-ffile-prefix-map` + `--strip-debug`）；服务端全量单元测试 **198/198 通过**（`:core-vn` 64 + `:core-runtime` 95 + `:app` 39）、双包 9/9 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、Release APK 全量 571 条目通过零私域/零令牌/零深链/零宿主路径核验。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

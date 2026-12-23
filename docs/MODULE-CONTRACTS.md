@@ -1,8 +1,8 @@
-# ShioriBox（栞匣）模块接口契约（v2.1 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v2.2 冻结基线）
 
-- **状态**：`v2.1` 已冻结生效（承接 `v2`，纳入 `v0.2.9` 只读观测增强与 Debug-only 远程自动诊断隔离增量）
-- **基线锚点**：`v0.2.9` 候选（基于 `main/94b553d`，2026-12-23）
-- **覆盖范围**：`:core-vn`（纯 JVM Kotlin，61 项单测）、`:core-runtime`（Android Library + NDK，88 项单测）、`:app`（Compose + Room v3 + Debug 诊断，32 项单测）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
+- **状态**：`v2.2` 已冻结生效（承接 `v2.1`，纳入 `v0.2.10` 诊断精准度增强、退出前画布抓取、可观测性探针与退出态状态快照一致性增量）
+- **基线锚点**：`v0.2.10` 候选（基于 `main/167f4f9`，2026-12-23）
+- **覆盖范围**：`:core-vn`（纯 JVM Kotlin）、`:core-runtime`（Android Library + NDK）、`:app`（Compose + Room v3 + Debug 诊断）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
 
@@ -174,7 +174,7 @@ data class GameInspectionReport(
   )
   ```
 - `object CrashDoctorEngine`:
-  - `fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding>`（`terminatedByUser == true` 返回空；覆盖 `wine-prefix-incomplete`、`enigma-virtual-box`、`missing-vc-redist`、`missing-d3dx9`、`disabled-hook-dlls`、`op-video-decode`、`locale-or-path`、`dxgi-dxvk-mismatch`、`zink-device-lost`、`vulkan-null-pnext`、`unity-dxvk-blackscreen`、`cdrom-missing`、`graphics-init`、`x86-translation`、`missing-import-dll`、`registry-recovery-tool`、`early-exit`，以及批处理注册表工具已正常执行 `regedit.exe`/`reg.exe` 时的免误报逻辑）
+  - `fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding>`（`terminatedByUser == true` 返回空；覆盖 `wine-prefix-incomplete`、`enigma-virtual-box`、`missing-vc-redist`、`missing-d3dx9`、`disabled-hook-dlls`、`op-video-decode`、`locale-or-path`、`dxgi-dxvk-mismatch`、`zink-device-lost`、`d3dcompiler-shader-error`、`vulkan-null-pnext`、`unity-dxvk-blackscreen`、`cdrom-missing`、`graphics-init`、`x86-translation`、`missing-import-dll`、`registry-recovery-tool`、`early-exit`；`isRegistryHelper` 已正常执行 `regedit.exe`/`reg.exe` 时前置优先于 `locale-or-path` 免误报；`zink-device-lost` 与视频/`GLXPixmap` 特征突破 15s 早期退出窗口并抑制重复 `graphics-init`）
   - `fun scrubSensitivePaths(logText: String, gameDirPath: String? = null): String`
 - `object DiagnosticBundleBuilder`:
   - `const val MAX_TOTAL_LOG_BYTES: Long = 32L * 1024L * 1024L`
@@ -294,6 +294,8 @@ data class VnSessionOutcome(
     val lastCanvasSnapshot: CanvasFrameSnapshot? = null,
     val lastX11WindowTree: String? = null,
     val lastThreadSnapshot: String? = null,
+    val runtimeStatusAtExit: RuntimeInstallStatus? = null,
+    val prefixGenerationAtExit: Long = -1L,
 )
 
 data class TouchGestureConfig(
@@ -318,6 +320,7 @@ interface ActiveVnSession {
     fun setCtrlHeld(held: Boolean)
     fun sendKeyTap(xKeySym: Int)
     fun stopGracefully(reason: String = "USER_STOP")
+    fun prepareExitCanvasBeforeSurfaceDetach(timeoutMs: Long = 140L) = Unit
     fun captureLiveSnapshotReadOnly(includeCanvas: Boolean = true): LiveSessionSnapshot? = null
 }
 ```
@@ -361,8 +364,8 @@ interface ActiveVnSession {
   - 仅在 `hasArm64EcWine()` 与 `findFexCoreDlls()` 同时满足时激活 ARM64EC 路线，部署 `libarm64ecfex.dll`/`libwow64fex.dll`、写入 `Wow64` 注册表并注入 `HODLL=libwow64fex.dll`、`FEX_MONOHACKS=1`、`FEX_SMC_CHECKS=mtrack` 及预设 TSO 参数；回切 `WOW64_BOX64` 时双向还原 `Wow64` 注册表；
   - 虚拟光驱 `E:` 通过 `.shiori_virtual_cdrom_e` 记录归属目标，遇到外部已有 `dosdevices/e:` 映射时完整保留不覆写。
 - **诊断采集契约（Hang X-Ray v2 + 只读观测增强）**：
-  - `WineProcessScope.captureLiveThreadSnapshot(maxProcesses = 12, maxThreadsPerProcess = 64, sampleDeltaMs = 100L)` 在 `stopGracefully` 终止进程前优先执行，优先排 `game` 与 `server`，线程按 CPU 降序，解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式并对照 `/proc/<pid>/maps` 输出 `module+0xoffset`、上下文切换与单次 `HotDelta`；对 `/proc/<pid>/maps`、`syscall`、`status` 读错（如 SELinux `EACCES`）显式记录 `mapsErr=...`、`sys=err(...)`、`cs=err(...)` 而非静默吞错；
-  - `ShioriLaunchOrchestrator` 在 `verboseDiagnostics == true` 下于 5s / 15s / 30s 写入轻量只读心跳（限时 `tryLock` 不阻塞退游检测）并按需刷新缓存快照；`ActiveVnSession.captureLiveSnapshotReadOnly` 提供非侵入实时现场抓取；所有退出/心跳抓图均经调用方硬截止包装 `runBoundedCanvasCapture` 与限时 X11 锁保护，自然退出与手工退出均按总预算回填 `lastX11WindowTree`、`lastCanvasSnapshot` 与 `lastThreadSnapshot`（绝不因渲染卡顿阻塞原有 HangXRay 或退服流程）。
+  - `WineProcessScope.captureLiveThreadSnapshot(maxProcesses = 12, maxThreadsPerProcess = 64, sampleDeltaMs = 100L)` 在 `stopGracefully` 终止进程前优先执行，优先排 `game` 与 `server`，线程按 CPU 降序，解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式并对照 `/proc/<pid>/maps` 输出 `module+0xoffset`、上下文切换与单次 `HotDelta`，并补充只读 `HotIo`（`/proc/<pid>/io`）与 `HotFds`（`/proc/<pid>/fd`）探针；对 `/proc/<pid>/maps`、`syscall`、`status` 读错（如 SELinux `EACCES`）显式记录 `mapsErr=...`、`sys=err(...)`、`cs=err(...)` 而非静默吞错；
+  - `ShioriLaunchOrchestrator` 在 `verboseDiagnostics == true` 下以可见游戏窗口过滤口径记录 `firstWindowMapMs`，于 `5s / 15s / 30s / 60s` 及 `firstWin+2s` 写入轻量只读心跳（限时 `tryLock` 不阻塞退游检测）并按需刷新缓存快照；退出前于会话锁释放之前同步采集 `VnSessionOutcome.runtimeStatusAtExit`；`ActiveVnSession.prepareExitCanvasBeforeSurfaceDetach(timeoutMs)` 支持在 `GLSurfaceView` 卸载前有界缓存退出帧，`ActiveVnSession.captureLiveSnapshotReadOnly` 提供非侵入实时现场抓取；所有退出/心跳抓图均经调用方硬截止包装 `runBoundedCanvasCapture` 与限时 X11 锁保护，自然退出与手工退出均按总预算回填 `lastX11WindowTree`、`lastCanvasSnapshot` 与 `lastThreadSnapshot`（绝不因渲染卡顿阻塞原有 HangXRay 或退服流程）。
 
 ### 2.4 触控视图与底层基础设施
 - `class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfaceHost`:
@@ -387,7 +390,7 @@ interface ActiveVnSession {
   - `SyncExtension`：`AWAIT_FENCE` 在单线程 epoll 下通过 `XConnectorEpoll` `eventfd` 异步暂停/恢复单客户端（2,000ms 有界超时断开），不阻塞整台 X11 服务器；
   - `PresentExtension`：支持 opcode 0/1/3 及 opcode 4 `QUERY_CAPABILITIES`（标准 32 字节回复）；
   - `DrawRequests` / `Drawable`：允许 24↔32 位色深 `CopyArea` 并执行 64 位边界裁剪（`clipCopyArea`）；
-  - `GLRenderer`：发布 `ActiveViewportSnapshot`（自动等比居中满屏裁除不可见探针与离屏污染，保留 ≥48×32 可见弹窗）；提供统一总截止时间（≤ 500ms）的 `captureFrameThumbnail(maxDimension, timeoutMs)`（外层 `onDrawFrame` 后 `glReadPixels` 主路径 + `XServer.tryLock` 非阻塞 `Drawable` 软件兜底）及纯静态算法 `computeScaledSize` / `computePixelLumaStats`；
+  - `GLRenderer`：发布 `ActiveViewportSnapshot`（自动等比居中满屏裁除不可见探针与离屏污染，保留 ≥48×32 可见弹窗）；提供统一总截止时间（≤ 500ms）的 `captureFrameThumbnail(maxDimension, timeoutMs)`（外层 `onDrawFrame` 后 `glReadPixels` 主路径 + `XServer.tryLock` 非阻塞按 Z-order 合成并排除桌面壳窗口的 `Drawable` 软件兜底）及纯静态算法 `computeScaledSize` / `computePixelLumaStats`；
   - `XServer`：新增限时非阻塞 `tryLock(timeoutMs, Lockable...)` 与只读窗口树/焦点序列化 `dumpWindowTreeAndFocus()` / `dumpWindowTreeAndFocusBounded(timeoutMs)`；
   - `XServerTelemetry`：按会话写入 `xserver_<shortId>.log`（512 KiB 上限）。
 
@@ -410,7 +413,7 @@ interface ActiveVnSession {
   - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，绝不覆盖用户手动配置）；
   - 跨 Activity 生命周期保序写盘：`persistAutoFitWindowAsync`（按 `gameId` 互斥串行）与 `recordSessionAsync`（应用级 `persistScope`，避免退出 `VnGameActivity` 取消数据库写盘）；
   - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`、`applyRepairAction(gameId, action)`；
-  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）。
+  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus` 并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。
 
 ### 3.3 `AppPreferences`、`UserSettings` 与 Debug 远程诊断隔离 (`io.github.caqingtgas.shioribox.diag`)
 - `data class UserSettings(val themeMode: ThemeMode = ThemeMode.DARK, val gestureConfig: TouchGestureConfig = TouchGestureConfig(), val showCapsuleOnLaunch: Boolean = true, val verboseDiagnostics: Boolean = BuildConfig.DEBUG)`
@@ -421,7 +424,8 @@ interface ActiveVnSession {
 - **Debug 诊断采集与队列管线**（仅 `BuildConfig.TELEMETRY_CAPABLE == true` 激活）：
   - `AppCrashTracker`：链式 `UncaughtExceptionHandler` + API 30+ `ApplicationExitInfo` 异常退出收集，采用「读取 `peekPendingCrashReport` → 持久入队 → `acknowledgePendingCrashReport`」两阶段交接防丢报；
   - `MultiEngineLogCollector`（只读 `NOFOLLOW_LINKS` 多引擎日志与 depth-1 目录浅清单）、`RegistrySectionDiff`（`user.reg`/`system.reg` 节级基线与退出增量 diff）、`IncrementalTelemetryPacker`（14 MiB 硬上限单局增量 ZIP + 二进制 `canvas_snapshot.jpg`）；
-  - `TelemetryQueueStore`（20 份 / 64 MiB FIFO 配额、近 200 条已上传去重、启动孤立完整包认领与跨源历史包持久 `holdManualOnly` 隔离）、`TelemetryUploader`（`/v1/healthz` 测连与 `/v1/upload` 强校验 JSON 回执 `ok/status/bundleId/sha256/bytes` 五字段防假 200 误删）、`TelemetryCoordinator`（应用级 `SupervisorJob` 作用域、胶囊单包独立上报不挟带历史队列、跨源切换不复用旧凭据且历史包跨重启仅手传、定时退避与断网恢复自动补传）。
+  - `TelemetryQueueStore`（20 份 / 64 MiB FIFO 配额、近 200 条已上传去重、启动孤立完整包认领与跨源历史包持久 `holdManualOnly` 隔离）、`TelemetryUploader`（`/v1/healthz` 测连与 `/v1/upload` 强校验 JSON 回执 `ok/status/bundleId/sha256/bytes` 五字段防假 200 误删）、`TelemetryCoordinator`（应用级 `SupervisorJob` 作用域、单次 `RuntimeInstallStatus` 快照复用并优先采用退出锁内采集的 `outcome.runtimeStatusAtExit`，同时对异步 `reg_diff.txt` 与 `env_snapshot.txt` 共享前缀读取执行 `outcome.prefixGenerationAtExit` 代次校验——若后续会话已改写共享前缀则显式标注跳过而不混入跨局架构证据；胶囊单包独立上报不挟带历史队列、跨源切换不复用旧凭据且历史包跨重启仅手传、定时退避与断网恢复自动补传）；
+  - `VnGameActivity`：`stopAndFinish()` 在 `verboseDiagnostics == true` 时于 `touchView?.attachSession(null)` 与 `finish()` 前调用 `prepareExitCanvasBeforeSurfaceDetach(140L)`，`onDestroy()` 保持非阻塞。
 
 ---
 

@@ -11,18 +11,18 @@
 - [x] 2.3 在 `WineProcessScope.captureLiveThreadSnapshot` 显式标注 `/proc/<pid>/task/<tid>/syscall`、`/proc/<pid>/maps`、`status` 的 SELinux/`EACCES` 读错（`mapsErr`/`sys=err`/`cs=err`，降级输出 `stat`/`wchan` 不吞错），复核 `WarmWineServer.stopAll`、Box64 `wineserver` 与 Unity 启动参数零改动，`:core-runtime:testDebugUnitTest` **88/88 通过**
 
 ## 3. Slice 3 · `:app` 双模隔离注入、仅 Debug 深链确认、异步上报与 UI 集成
-- [x] 3.1 配置 `app/build.gradle.kts` 与 `app/src/debug` / `app/src/release` 双 SourceSet 物理隔离（仅 `debug` 可选读取本地 `telemetry.properties` 与注册调试深链，`release` 硬编码 `TELEMETRY_CAPABLE = false` 且 `CMakeLists.txt` 启用 `-ffile-prefix-map` 与 `--strip-debug`），实测 Release APK 全部 571 条目零遥测/零私域/零宿主路径
+- [x] 3.1 配置 `app/build.gradle.kts` 与 `app/src/debug` / `app/src/release` 双 SourceSet 隔离（仅 `debug` 可选读取本地 `telemetry.properties` 与注册调试深链，`release` 硬编码 `TELEMETRY_CAPABLE = false` 且 `CMakeLists.txt` 启用 `-ffile-prefix-map` 与 `--strip-debug`），实测 Release APK 全部 571 条目运行入口硬关闭、无调试深链、无私域地址与令牌且原生 `.so` 路径脱敏
 - [x] 3.2 实现 `AppCrashTracker`（链式 `UncaughtExceptionHandler` + API 30+ `ApplicationExitInfo` 两阶段防丢交接）、仅 Debug 深链 `https://` 校验与显式确认弹窗、`TelemetryUploader`（`/v1/healthz` 与 `/v1/upload` 五字段 JSON 回执强校验）及 `TelemetryCoordinator`（非阻塞队列、断网静默降级、胶囊独立单包上报与本地手动导出兜底），`:app:testDebugUnitTest` **32/32 通过**
 - [x] 3.3 在 `VnGameActivity` 低干扰悬浮胶囊新增「上报诊断」按钮与 `SettingsScreen` 新增 Debug 回传控制区（仅 `BuildConfig.TELEMETRY_CAPABLE` 态渲染，Release 与未配置公开构建完全隐藏，360dp 窄屏单行无折行），同步递增版本至 `0.2.9`（`versionCode = 16`）并冻结 `docs/MODULE-CONTRACTS.md` `v2.1`
 
 ## 4. 服务端集成验收、跨模型只读复核与 `v0.2.9-debug` 交付（离线 / 隔离层）
 - [x] 4.1 单路限内存（`./gradlew ... --no-daemon --max-workers=2`）跑通三模块全量单测 **181/181**（`:core-vn` 61 + `:core-runtime` 88 + `:app` 32）、`:app:assembleDebug`、`:app:assembleRelease` 与 `:app:lintVitalRelease`，用 `llvm-readelf -lW` 校验双包全部 9/9 `arm64-v8a` `.so` 满足 16 KiB 页对齐与 `GNU_RELRO` 隔离
-- [x] 4.2 完成跨模型独立只读复核与问题闭环，验证公仓/Release 571 条目零遥测零私域、D4/D5/D6/Unity 零改动、非阻塞队列与版权资产零打包红线，并完成可选自建 HTTPS 诊断接收端外网 **9/9** 实调验证
+- [x] 4.2 完成跨模型独立只读复核与问题闭环，验证公仓/Release 571 条目运行入口硬关闭且零私域/零令牌/零深链/零宿主路径、D4/D5/D6/Unity 零改动、非阻塞队列与版权资产零打包红线，并完成可选自建 HTTPS 诊断接收端外网 **9/9** 实调验证
 
-## 5. 真机实测验收清单（待实体骁龙设备与平板载体补证 · 暂不归档）
-- [ ] 5.1 在骁龙 8s Gen 3 / Android 16 实测手机覆盖安装 `v0.2.9-debug`，验证游玩结束自动回传与卡死现场胶囊一键上报均成功送达接收端、同局不重复上报、离线/关服时零卡顿且保留手动导出 ZIP
-- [ ] 5.2 基于自动回传的 5 维增量诊断包验真两项核心疑点：① 中文注册表修复辅助工具经 `wineserver -k15` 落盘前后 `.reg` Diff 生效；② 64 位 Unity 2021 样本 `5s/15s/30s` 心跳、画布黑屏率、X11 窗口树与 `HangXRay v2` `/proc` 实际可读性
-- [ ] 5.3 确认正常日用安卓平板实机验收状态（若仍缺实体平板，归档时如实保留平板待真机补证标记）
+## 5. 真机实测验收清单（主干已于 2026-12-23 实测通过，余项待补验 · 暂不归档）
+- [x] 5.1 [2026-12-23 手机真机 5 局实测通过] 在骁龙 8s Gen 3 / Android 16 实测手机覆盖安装 `v0.2.9-debug`，验证游玩结束单局增量包自动回传 5/5 成功送达接收端、5 维深化证据正常出数与同局去重生效，同时实证 `v0.2.8` 先 `-k15` 退服零崩落盘与 Android 16 SELinux 对 `/proc/<pid>/task/<tid>/syscall` 及 `/proc/<pid>/maps` 放行
+- [ ] 5.2 待真机补验：卡死现场悬浮胶囊一键手动上报、断网/关服场景零卡顿退服与恢复联网自动补传（含既有本地手动导出 ZIP 兜底），以及 `v0.2.10` 非桌面 Z 序退前截帧与 `.reg` 前后段 Diff 增强复验
+- [ ] 5.3 待实体平板补验：确认正常日用安卓平板实机验收状态（若仍缺实体平板，归档时如实保留平板待真机补证标记）
 
 ## Workflow follow-up
 - 真机实测闭环并与总主确认后，同步增量规格至 `openspec/specs/` 并归档本变更，同时更新 `README.md` 与 `docs/路线图与里程碑.md`。

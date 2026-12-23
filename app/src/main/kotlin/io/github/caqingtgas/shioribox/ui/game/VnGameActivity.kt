@@ -432,6 +432,9 @@ class VnGameActivity : ComponentActivity() {
     private fun stopAndFinish() {
         activityClosed.set(true)
         val s = activeSessionRef.getAndSet(null)
+        if (s != null && app.preferences.settings.value.verboseDiagnostics) {
+            runCatching { s.prepareExitCanvasBeforeSurfaceDetach(140L) }
+        }
         touchView?.attachSession(null)
         stopSessionAsync(s, "USER_SAFE_EXIT")
         finish()

@@ -12,6 +12,8 @@ import io.github.caqingtgas.shioribox.data.GameLibraryRepository
 import io.github.caqingtgas.shioribox.runtime.ActiveVnSession
 import io.github.caqingtgas.shioribox.runtime.CanvasFrameSnapshot
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
+import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
+import io.github.caqingtgas.shioribox.runtime.ShioriLaunchOrchestrator
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
 import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
 import kotlinx.coroutines.CoroutineScope
@@ -153,9 +155,35 @@ class TelemetryCoordinator(
                 val launcherLogFile = File(logsDir, LauncherLogger.LOG_FILENAME).takeIf { it.isFile }
 
                 val gameDir = game?.gameDirPath?.let { File(it) }
-                val regDiffText = regBaseline?.let {
-                    runCatching { RegistrySectionDiff.computeDiff(it, runtimeManager.getPrefixDir()) }.getOrNull()
-                }
+                val expectedPrefixGen = outcome.prefixGenerationAtExit
+                val statusSnapshot = outcome.runtimeStatusAtExit
+                    ?: runCatching { runtimeManager.getStatus() }.getOrNull()
+                val (regDiffText, envSnapshot) = capturePrefixBoundExitArtifacts(
+                    expectedPrefixGen = expectedPrefixGen,
+                    readCurrentPrefixGen = { ShioriLaunchOrchestrator.currentPrefixGeneration() },
+                    computeRegDiff = {
+                        regBaseline?.let {
+                            runCatching { RegistrySectionDiff.computeDiff(it, runtimeManager.getPrefixDir()) }.getOrNull()
+                        }
+                    },
+                    buildFullEnvSnapshot = {
+                        runCatching {
+                            repository.buildEnvironmentSnapshotForTelemetry(
+                                statusOverride = statusSnapshot,
+                                includeLivePrefixInspection = true,
+                            )
+                        }.getOrNull()
+                    },
+                    buildStaleEnvSnapshot = { note ->
+                        runCatching {
+                            repository.buildEnvironmentSnapshotForTelemetry(
+                                statusOverride = statusSnapshot,
+                                includeLivePrefixInspection = false,
+                                prefixInspectionSkippedNote = note,
+                            )
+                        }.getOrNull()
+                    },
+                )
                 val engineLogs = runCatching {
                     MultiEngineLogCollector.collectEngineLogs(
                         gameDir = gameDir,
@@ -165,9 +193,6 @@ class TelemetryCoordinator(
                 }.getOrDefault(emptyMap())
                 val manifestText = runCatching {
                     MultiEngineLogCollector.collectShallowDirectoryManifest(gameDir)
-                }.getOrNull()
-                val envSnapshot = runCatching {
-                    repository.buildEnvironmentSnapshotForTelemetry()
                 }.getOrNull()
                 val logcatText = runCatching {
                     repository.captureProcessLogcatForTelemetry()
@@ -186,6 +211,7 @@ class TelemetryCoordinator(
                     capturedAtEpochMs = nowMs,
                     game = game,
                     canvas = canvas,
+                    runtimeStatusOverride = statusSnapshot,
                 ) {
                     putJsonObject("outcome") {
                         put("exitCode", outcome.exitCode)
@@ -300,8 +326,9 @@ class TelemetryCoordinator(
                 val manifestText = runCatching {
                     MultiEngineLogCollector.collectShallowDirectoryManifest(gameDir)
                 }.getOrNull()
+                val statusSnapshot = runCatching { runtimeManager.getStatus() }.getOrNull()
                 val envSnapshot = runCatching {
-                    repository.buildEnvironmentSnapshotForTelemetry()
+                    repository.buildEnvironmentSnapshotForTelemetry(statusOverride = statusSnapshot)
                 }.getOrNull()
                 val logcatText = runCatching {
                     repository.captureProcessLogcatForTelemetry()
@@ -321,6 +348,7 @@ class TelemetryCoordinator(
                     capturedAtEpochMs = nowMs,
                     game = game,
                     canvas = canvas,
+                    runtimeStatusOverride = statusSnapshot,
                 ) {
                     putJsonObject("manualReport") {
                         putJsonArray("tags") {
@@ -459,7 +487,10 @@ class TelemetryCoordinator(
         )
         val logsDir = runtimeManager.getLogsDir()
         val launcherLogFile = File(logsDir, LauncherLogger.LOG_FILENAME).takeIf { it.isFile }
-        val envSnapshot = runCatching { repository.buildEnvironmentSnapshotForTelemetry() }.getOrNull()
+        val statusSnapshot = runCatching { runtimeManager.getStatus() }.getOrNull()
+        val envSnapshot = runCatching {
+            repository.buildEnvironmentSnapshotForTelemetry(statusOverride = statusSnapshot)
+        }.getOrNull()
         val logcatText = runCatching { repository.captureProcessLogcatForTelemetry() }.getOrNull()
 
         val metadataJson = buildMetadataJson(
@@ -469,6 +500,7 @@ class TelemetryCoordinator(
             capturedAtEpochMs = nowMs,
             game = null,
             canvas = null,
+            runtimeStatusOverride = statusSnapshot,
         ) {
             putJsonObject("crash") {
                 put("crashTimestampEpochMs", report.crashTimestampEpochMs)
@@ -724,9 +756,10 @@ class TelemetryCoordinator(
         capturedAtEpochMs: Long,
         game: GameEntryEntity?,
         canvas: CanvasFrameSnapshot?,
+        runtimeStatusOverride: RuntimeInstallStatus? = null,
         extra: JsonObjectBuilder.() -> Unit = {},
     ): String {
-        val status = runCatching { runtimeManager.getStatus() }.getOrNull()
+        val status = runtimeStatusOverride ?: runCatching { runtimeManager.getStatus() }.getOrNull()
         val gpuRenderer = runCatching { runtimeManager.getGpuRendererString() }.getOrDefault("unknown")
         val obj = buildJsonObject {
             put("schemaVersion", 2)
@@ -796,6 +829,51 @@ class TelemetryCoordinator(
         internal fun computeBackoffMs(attempts: Int): Long {
             val clampedShift = attempts.coerceIn(0, 6)
             return minOf(300_000L, 5_000L * (1L shl clampedShift))
+        }
+
+        internal suspend fun capturePrefixBoundExitArtifacts(
+            expectedPrefixGen: Long,
+            readCurrentPrefixGen: () -> Long,
+            computeRegDiff: () -> String?,
+            buildFullEnvSnapshot: suspend () -> String?,
+            buildStaleEnvSnapshot: suspend (String) -> String?,
+        ): Pair<String?, String?> {
+            fun staleGenOrNull(): Long? {
+                if (expectedPrefixGen < 0L) return null
+                val cur = readCurrentPrefixGen()
+                return cur.takeIf { it != expectedPrefixGen }
+            }
+
+            fun staleNote(currentGen: Long): String =
+                "shared Wine prefix mutated by a newer session (exitGen=$expectedPrefixGen, currentGen=$currentGen)"
+
+            val staleBeforeReg = staleGenOrNull()
+            val regDiffText = if (staleBeforeReg != null) {
+                "# reg_diff skipped: ${staleNote(staleBeforeReg)}"
+            } else {
+                val computed = computeRegDiff()
+                val staleAfterReg = staleGenOrNull()
+                if (staleAfterReg != null) {
+                    "# reg_diff skipped: ${staleNote(staleAfterReg)}"
+                } else {
+                    computed
+                }
+            }
+
+            val staleBeforeEnv = staleGenOrNull()
+            val envSnapshot = if (staleBeforeEnv != null) {
+                buildStaleEnvSnapshot(staleNote(staleBeforeEnv))
+            } else {
+                val full = buildFullEnvSnapshot()
+                val staleAfterEnv = staleGenOrNull()
+                if (staleAfterEnv != null) {
+                    buildStaleEnvSnapshot(staleNote(staleAfterEnv))
+                } else {
+                    full
+                }
+            }
+
+            return regDiffText to envSnapshot
         }
     }
 }

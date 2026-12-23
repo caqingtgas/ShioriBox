@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Process as AndroidProcess
 import com.winlator.cmod.core.XServerTelemetry
 import io.github.caqingtgas.shioribox.BuildConfig
+import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
 import io.github.caqingtgas.shioribox.core.engine.EngineFingerprinter
@@ -25,6 +26,7 @@ import io.github.caqingtgas.shioribox.core.saves.SaveLocator
 import io.github.caqingtgas.shioribox.core.saves.SaveRootType
 import io.github.caqingtgas.shioribox.diag.MultiEngineLogCollector
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
+import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
 import io.github.caqingtgas.shioribox.runtime.VnLaunchRequest
 import kotlinx.coroutines.CoroutineScope
@@ -37,6 +39,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.BufferedReader
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -45,6 +48,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class GameLibraryRepository(
     private val context: Context,
@@ -661,9 +665,10 @@ class GameLibraryRepository(
             )
             selectedPerSession.addAll(allLogFiles.filterNot { it in selectedPerSession }.take(4))
 
+            val status = runtimeManager.getStatus()
             if (rawDebugMode) {
                 // Insert snapshot and logcat early so they always stay pinned ahead of older per-session logs.
-                collected["env_snapshot.txt"] = buildEnvironmentSnapshot()
+                collected["env_snapshot.txt"] = buildEnvironmentSnapshot(statusOverride = status)
                 collected["logcat.log"] = captureProcessLogcat()
                 collectLatestUnityPlayerLog()?.let { (label, content) ->
                     collected[label] = content
@@ -688,7 +693,6 @@ class GameLibraryRepository(
                 collected[f.name] = runCatching { f.readText() }.getOrDefault("")
             }
 
-            val status = runtimeManager.getStatus()
             val meta = buildString {
                 appendLine("{")
                 appendLine("""  "app": "ShioriBox",""")
@@ -715,8 +719,17 @@ class GameLibraryRepository(
         }
     }
 
-    internal suspend fun buildEnvironmentSnapshotForTelemetry(): String =
-        withContext(Dispatchers.IO) { buildEnvironmentSnapshot() }
+    internal suspend fun buildEnvironmentSnapshotForTelemetry(
+        statusOverride: RuntimeInstallStatus? = null,
+        includeLivePrefixInspection: Boolean = true,
+        prefixInspectionSkippedNote: String? = null,
+    ): String = withContext(Dispatchers.IO) {
+        buildEnvironmentSnapshot(
+            statusOverride = statusOverride,
+            includeLivePrefixInspection = includeLivePrefixInspection,
+            prefixInspectionSkippedNote = prefixInspectionSkippedNote,
+        )
+    }
 
     internal fun captureProcessLogcatForTelemetry(): String = captureProcessLogcat()
 
@@ -737,20 +750,76 @@ class GameLibraryRepository(
         return "$prefix${stem.take(maxStem)}$ext"
     }
 
+    internal data class LogcatCaptureResult(
+        val output: String,
+        val exitCode: Int,
+        val timedOut: Boolean,
+    )
+
+    private fun runBoundedLogcatCommand(
+        command: List<String>,
+        timeoutMs: Long,
+        maxLines: Int,
+        maxBytes: Int,
+    ): LogcatCaptureResult {
+        val proc = ProcessBuilder(command)
+            .redirectErrorStream(true)
+            .start()
+        runCatching { proc.outputStream.close() }
+        val outputRef = AtomicReference("")
+        val readerThread = Thread({
+            runCatching {
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    outputRef.set(readBoundedTail(reader, maxLines = maxLines, maxBytes = maxBytes))
+                }
+            }
+        }, "shioribox-logcat-reader").apply {
+            isDaemon = true
+            start()
+        }
+        val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+        val exitCode = if (finished) {
+            proc.exitValue()
+        } else {
+            proc.destroyForcibly()
+            runCatching { proc.waitFor(200, TimeUnit.MILLISECONDS) }
+            runCatching { proc.inputStream.close() }
+            -1
+        }
+        runCatching { readerThread.join(if (finished) 1_000L else 200L) }
+        return LogcatCaptureResult(
+            output = outputRef.get().orEmpty(),
+            exitCode = exitCode,
+            timedOut = !finished,
+        )
+    }
+
     private fun captureProcessLogcat(): String = runCatching {
         val pid = AndroidProcess.myPid().toString()
-        val pb = ProcessBuilder("logcat", "-d", "-v", "threadtime", "--pid=$pid", "-t", "1500")
-            .redirectErrorStream(true)
-        val proc = pb.start()
-        val output = proc.inputStream.bufferedReader().use { it.readText() }
-        if (!proc.waitFor(3, TimeUnit.SECONDS)) proc.destroyForcibly()
-        output.ifBlank { "(logcat empty for pid=$pid)" }
+        val main = runBoundedLogcatCommand(
+            command = listOf("logcat", "-d", "-b", "main,system,crash", "-v", "threadtime", "--pid=$pid"),
+            timeoutMs = 3_000L,
+            maxLines = 1500,
+            maxBytes = 256 * 1024,
+        )
+        formatLogcatCapture(pid = pid, main = main) {
+            runBoundedLogcatCommand(
+                command = listOf("logcat", "-d", "-b", "crash", "-v", "threadtime", "-t", "80"),
+                timeoutMs = 2_000L,
+                maxLines = 80,
+                maxBytes = 64 * 1024,
+            )
+        }
     }.getOrElse { err ->
         "logcat capture failed: ${err.message}"
     }
 
-    private suspend fun buildEnvironmentSnapshot(): String = buildString {
-        val status = runtimeManager.getStatus()
+    private suspend fun buildEnvironmentSnapshot(
+        statusOverride: RuntimeInstallStatus? = null,
+        includeLivePrefixInspection: Boolean = true,
+        prefixInspectionSkippedNote: String? = null,
+    ): String = buildString {
+        val status = statusOverride ?: runtimeManager.getStatus()
         val imageFs = runtimeManager.getImageFsRoot()
         val prefixRoot = runtimeManager.getPrefixDir()
         val winePrefix = File(prefixRoot, ".wine")
@@ -769,6 +838,12 @@ class GameLibraryRepository(
                     "| vd=${g.virtualDesktop}:${g.resolution} | cdrom=${g.mountVirtualCdRom} | icon=${g.extractedIconPath != null} | lastExit=${g.lastExitCode} " +
                     "| path=${g.gameDirPath}/${g.executableName}",
             )
+        }
+
+        if (!includeLivePrefixInspection) {
+            appendLine("\n=== Prefix Inspection Skipped ===")
+            appendLine("  ${prefixInspectionSkippedNote ?: "shared Wine prefix mutated by a newer session"}")
+            return@buildString
         }
 
         appendLine("\n=== Dosdevices ===")
@@ -870,6 +945,26 @@ class GameLibraryRepository(
                 }
             }
         }
+
+        appendLine("=== user.reg [Third-Party Software Sections (names only)] ===")
+        val userThirdPartySections = extractThirdPartySoftwareSections(userReg)
+        if (userThirdPartySections.isEmpty()) {
+            appendLine("  (none)")
+        } else {
+            for (sec in userThirdPartySections) {
+                appendLine("  $sec")
+            }
+        }
+
+        appendLine("=== system.reg [Third-Party Software Sections (names only)] ===")
+        val systemThirdPartySections = extractThirdPartySoftwareSections(systemReg)
+        if (systemThirdPartySections.isEmpty()) {
+            appendLine("  (none)")
+        } else {
+            for (sec in systemThirdPartySections) {
+                appendLine("  $sec")
+            }
+        }
     }
 
     private fun collectLatestUnityPlayerLog(): Pair<String, String>? = runCatching {
@@ -903,4 +998,289 @@ class GameLibraryRepository(
         }
         "unity_player.log" to content
     }.getOrNull()
+
+    companion object {
+        private val BUILTIN_SOFTWARE_ROOTS = setOf(
+            "microsoft",
+            "wine",
+            "classes",
+            "policies",
+            "clients",
+            "registeredapplications",
+            "odbc",
+            "khronos",
+            "vulkan",
+        )
+
+        internal fun extractThirdPartySoftwareSections(
+            regFile: File,
+            maxSections: Int = 80,
+        ): List<String> {
+            if (maxSections <= 0) return emptyList()
+            val path = regFile.toPath()
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return emptyList()
+
+            val discovered = linkedSetOf<String>()
+            runCatching {
+                regFile.bufferedReader(Charsets.UTF_8).use { reader ->
+                    while (true) {
+                        val rawLine = reader.readLine() ?: break
+                        val trimmed = rawLine.trim()
+                        if (!trimmed.startsWith("[")) continue
+                        val closeIdx = findClosingBracket(trimmed)
+                        if (closeIdx <= 1) continue
+                        val rawHeader = trimmed.substring(1, closeIdx)
+                        val normalizedPath = when {
+                            rawHeader.startsWith("Software\\\\", ignoreCase = true) -> unescapeWineRegSection(rawHeader)
+                            rawHeader.startsWith("Software\\", ignoreCase = true) -> rawHeader
+                            else -> continue
+                        }
+                        val allSegments = normalizedPath.split('\\')
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                        if (allSegments.size < 2 || !allSegments[0].equals("Software", ignoreCase = true)) continue
+                        val underSoftware = allSegments.subList(1, allSegments.size)
+                        val isWow64 = underSoftware[0].equals("Wow6432Node", ignoreCase = true)
+                        val effectiveSegments = if (isWow64) {
+                            if (underSoftware.size < 2) continue
+                            underSoftware.subList(1, underSoftware.size)
+                        } else {
+                            underSoftware
+                        }
+                        val root = effectiveSegments[0].lowercase(Locale.ROOT)
+                        if (root in BUILTIN_SOFTWARE_ROOTS) continue
+
+                        val kept = effectiveSegments.take(2)
+                        val candidate = if (isWow64) {
+                            "Wow6432Node\\${kept.joinToString("\\")}"
+                        } else {
+                            kept.joinToString("\\")
+                        }
+                        val sanitized = sanitizeSectionName(candidate)
+                        if (sanitized.isNotEmpty()) {
+                            discovered.add(sanitized)
+                        }
+                    }
+                }
+            }
+            return discovered
+                .sorted()
+                .distinctBy { it.lowercase(Locale.ROOT) }
+                .take(maxSections)
+        }
+
+        internal fun readBoundedTail(
+            reader: BufferedReader,
+            maxLines: Int = 1500,
+            maxBytes: Int = 256 * 1024,
+        ): String {
+            if (maxLines <= 0 || maxBytes <= 0) return ""
+            val lines = ArrayDeque<String>(minOf(maxLines, 256))
+            val lineByteSizes = ArrayDeque<Int>(minOf(maxLines, 256))
+            var totalBytes = 0
+
+            fun pushLine(line: String, lineBytes: Int) {
+                if (lines.isNotEmpty()) totalBytes += 1
+                lines.addLast(line)
+                lineByteSizes.addLast(lineBytes)
+                totalBytes += lineBytes
+                while (lines.size > maxLines || (totalBytes > maxBytes && lines.size > 1)) {
+                    lines.removeFirst()
+                    val removedBytes = lineByteSizes.removeFirst()
+                    totalBytes -= removedBytes
+                    if (lines.isNotEmpty()) totalBytes -= 1
+                }
+            }
+
+            val lineBuf = StringBuilder(256)
+            var lineBytes = 0
+            var lineClipped = false
+            var pendingHighSurrogate = '\u0000'
+            var hasPendingHigh = false
+            var skipNextLf = false
+            var sawAnyCharInLine = false
+
+            fun flushPendingHighSurrogate() {
+                if (!hasPendingHigh) return
+                hasPendingHigh = false
+                if (!lineClipped) {
+                    if (lineBytes + 3 <= maxBytes) {
+                        lineBuf.append(pendingHighSurrogate)
+                        lineBytes += 3
+                    } else {
+                        lineClipped = true
+                    }
+                }
+            }
+
+            fun finishLine() {
+                flushPendingHighSurrogate()
+                pushLine(lineBuf.toString(), lineBytes)
+                lineBuf.setLength(0)
+                lineBytes = 0
+                lineClipped = false
+                sawAnyCharInLine = false
+            }
+
+            val charBuf = CharArray(4096)
+            while (true) {
+                val read = reader.read(charBuf)
+                if (read == -1) break
+                for (idx in 0 until read) {
+                    val ch = charBuf[idx]
+                    if (skipNextLf) {
+                        skipNextLf = false
+                        if (ch == '\n') continue
+                    }
+                    if (ch == '\r') {
+                        finishLine()
+                        skipNextLf = true
+                        continue
+                    }
+                    if (ch == '\n') {
+                        finishLine()
+                        continue
+                    }
+                    sawAnyCharInLine = true
+                    if (lineClipped) continue
+                    if (hasPendingHigh) {
+                        if (Character.isLowSurrogate(ch)) {
+                            hasPendingHigh = false
+                            if (lineBytes + 4 <= maxBytes) {
+                                lineBuf.append(pendingHighSurrogate).append(ch)
+                                lineBytes += 4
+                            } else {
+                                lineClipped = true
+                            }
+                            continue
+                        } else {
+                            flushPendingHighSurrogate()
+                            if (lineClipped) continue
+                        }
+                    }
+                    if (Character.isHighSurrogate(ch)) {
+                        pendingHighSurrogate = ch
+                        hasPendingHigh = true
+                    } else {
+                        val charBytes = when {
+                            ch.code <= 0x7F -> 1
+                            ch.code <= 0x7FF -> 2
+                            else -> 3
+                        }
+                        if (lineBytes + charBytes <= maxBytes) {
+                            lineBuf.append(ch)
+                            lineBytes += charBytes
+                        } else {
+                            lineClipped = true
+                        }
+                    }
+                }
+            }
+            if (sawAnyCharInLine || hasPendingHigh) {
+                finishLine()
+            }
+            return lines.joinToString("\n")
+        }
+
+        private fun findClosingBracket(line: String): Int {
+            val isWineEscaped = line.regionMatches(1, "Software\\\\", 0, 10, ignoreCase = true)
+            if (!isWineEscaped) {
+                return line.indexOf(']', startIndex = 1)
+            }
+            var i = 1
+            while (i < line.length) {
+                val ch = line[i]
+                if (ch == '\\' && i + 1 < line.length) {
+                    i += 2
+                    continue
+                }
+                if (ch == ']') return i
+                i += 1
+            }
+            return -1
+        }
+
+        private fun unescapeWineRegSection(raw: String): String {
+            val out = StringBuilder(raw.length)
+            var i = 0
+            val len = raw.length
+            while (i < len) {
+                val ch = raw[i++]
+                if (ch != '\\' || i >= len) {
+                    out.append(ch)
+                    continue
+                }
+                val next = raw[i++]
+                when (next) {
+                    '\\' -> out.append('\\')
+                    '[' -> out.append('[')
+                    ']' -> out.append(']')
+                    'x' -> {
+                        val start = i
+                        while (i < len && i - start < 4 && isHexDigit(raw[i])) i++
+                        if (i == start) {
+                            out.append('x')
+                        } else {
+                            out.append(raw.substring(start, i).toInt(16).toChar())
+                        }
+                    }
+                    in '0'..'7' -> {
+                        val start = i - 1
+                        while (i < len && i - start < 3 && raw[i] in '0'..'7') i++
+                        out.append(raw.substring(start, i).toInt(8).toChar())
+                    }
+                    'a' -> out.append('\u0007')
+                    'b' -> out.append('\b')
+                    'e' -> out.append('\u001b')
+                    'f' -> out.append('\u000c')
+                    'n' -> out.append('\n')
+                    'r' -> out.append('\r')
+                    't' -> out.append('\t')
+                    'v' -> out.append('\u000b')
+                    else -> out.append(next)
+                }
+            }
+            return out.toString()
+        }
+
+        private fun isHexDigit(ch: Char): Boolean =
+            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+
+        private fun stripControlChars(text: String): String = buildString(text.length) {
+            for (ch in text) {
+                if (ch >= ' ' && ch != '\u007F') {
+                    append(ch)
+                }
+            }
+        }
+
+        private fun sanitizeSectionName(raw: String): String {
+            val noControls = stripControlChars(raw)
+            val scrubbed = CrashDoctorEngine.scrubSensitivePaths(noControls)
+            return stripControlChars(scrubbed).trim().take(120).trimEnd()
+        }
+
+        internal fun formatLogcatCapture(
+            pid: String,
+            main: LogcatCaptureResult,
+            fallbackCrash: () -> LogcatCaptureResult,
+        ): String {
+            if (main.exitCode == 0 && !main.timedOut && main.output.isNotBlank()) {
+                return main.output
+            }
+            val crash = fallbackCrash()
+            val statusSuffix = "exit=${main.exitCode}${if (main.timedOut) ", timedOut=true" else ""}"
+            val mainHeader = if (main.output.isBlank()) {
+                "(logcat empty for pid=$pid, $statusSuffix)"
+            } else {
+                "(logcat error/incomplete for pid=$pid, $statusSuffix)\n${main.output}"
+            }
+            val crashSection = if (crash.output.isNotBlank()) {
+                "\n--- crash buffer (tail 80) ---\n${crash.output}"
+            } else {
+                "\n(crash buffer empty, exit=${crash.exitCode}${if (crash.timedOut) ", timedOut=true" else ""})"
+            }
+            return mainHeader + crashSection
+        }
+    }
 }

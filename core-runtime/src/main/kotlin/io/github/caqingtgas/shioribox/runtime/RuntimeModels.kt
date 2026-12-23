@@ -124,6 +124,8 @@ data class VnSessionOutcome(
     val lastCanvasSnapshot: CanvasFrameSnapshot? = null,
     val lastX11WindowTree: String? = null,
     val lastThreadSnapshot: String? = null,
+    val runtimeStatusAtExit: RuntimeInstallStatus? = null,
+    val prefixGenerationAtExit: Long = -1L,
 )
 
 data class TouchGestureConfig(
@@ -149,4 +151,5 @@ interface ActiveVnSession {
     fun sendKeyTap(xKeySym: Int)
     fun stopGracefully(reason: String = "USER_STOP")
     fun captureLiveSnapshotReadOnly(includeCanvas: Boolean = true): LiveSessionSnapshot? = null
+    fun prepareExitCanvasBeforeSurfaceDetach(timeoutMs: Long = 140L) = Unit
 }

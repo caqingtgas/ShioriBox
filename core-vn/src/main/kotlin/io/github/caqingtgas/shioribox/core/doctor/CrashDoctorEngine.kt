@@ -14,7 +14,9 @@ object CrashDoctorEngine {
     private val video = Regex("""(?i)\b(?:directshow|dshow|quartz|winegstreamer|gstreamer|mfplat|media foundation|lav(?:video|splitter|audio))\b""")
     private val graphics = Regex("""(?i)\b(?:Vulkan|DXVK|Turnip|vkCreateInstance|vkCreateDevice|freedreno|VK_ERROR_[A-Z_]+)\b""")
     private val driverError = Regex("""(?i)\b(?:turnip|freedreno|vkCreateInstance|vkCreateDevice|VK_ERROR_(?:INCOMPATIBLE_DRIVER|INITIALIZATION_FAILED|DEVICE_LOST)|no (?:suitable )?(?:physical )?device)\b""")
+    private val explicitLocaleOrPathError = Regex("""(?i)(?:invalid (?:byte|character|multibyte)(?: sequence)?|illegal (?:byte|character|multibyte) sequence|invalid (?:file ?name|path)|(?:code ?page|shift[- ]?jis|CP932|CP936|CP950|locale).{0,44}(?:mismatch|not supported|fail|invalid|wrong)|(?:failed to (?:open|find)|no such file).{0,200}[\u0080-\uFFFF]|乱码|文字化け)""")
     private val localeError = Regex("""(?i)(?:invalid (?:byte|character|multibyte)(?: sequence)?|illegal (?:byte|character|multibyte) sequence|invalid (?:file ?name|path)|(?:code ?page|shift[- ]?jis|CP932|CP936|CP950|locale).{0,44}(?:mismatch|not supported|fail|invalid|wrong)|(?:failed to (?:open|find)|no such file).{0,200}[\u0080-\uFFFF]|乱码|文字化け|\uFFFD)""")
+    private val benignWow64InitPeb = Regex("""(?i):err:environ:init_peb\s+starting\b.*\bin experimental wow64 mode\b""")
     private val wantsJapanese = Regex("""(?i)\b(?:cp932|shift[-_ ]?jis|ja[_-]JP|932)\b|[\u3040-\u30ff]""")
     private val x86 = Regex("""(?i)\b(?:i[3-6]86|x86(?![_-]?64)|32[- ]?bit|win32|wow64|PE32(?!\+))\b""")
     private val translator = Regex("""(?i)\b(?:ARM64EC|FEX(?:Core)?|WOWBox64|STATUS_INVALID_IMAGE_FORMAT|c000007b)\b""")
@@ -29,11 +31,41 @@ object CrashDoctorEngine {
     private val rejection = Regex("""(?i)(?:reject|not supported|unsupported|not present|fail|VK_ERROR_(?:EXTENSION_NOT_PRESENT|FEATURE_NOT_PRESENT))""")
     private val missingCdRom = Regex("""(?i)(?:\bno (?:usable |available )?cd[- ]?rom(?: drives?)?\b|\bcd[- ]?rom(?: drive)? (?:not found|not detected|missing)\b|\b(?:cannot|could not|unable to) (?:find|detect) (?:a |the )?cd[- ]?rom(?: drive)?\b|(?:没有|未检测到|找不到|找不着|没有找到)(?:可用的)?(?:光驱|光碟机)|CD[- ]?ROMドライブが見つかりません)""")
     private val regToolBinary = Regex("""(?i)\b(?:regedit|reg)\.exe\b""")
+    private val regToolLogSource = Regex("""(?i)(?:^\s*(?:regedit|reg)(?:\.exe)?\s*:|:(?:err|warn):(?:regedit|reg):)""")
+    private val regToolErrorDetail = Regex("""(?i)\b(?:unable to|invalid|denied|access is denied)\b""")
+    private val d3dCompilerError = Regex("""(?i)\bd3dcompiler:D3DCompile2\b[^\r\n]{0,160}\bFailed to compile shader\b""")
 
     fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
         if (context.terminatedByUser) return emptyList()
         val earlyAbort = context.exitCode != 0 && context.runDurationMs in 0..15_000
         val findings = mutableListOf<DiagnosticFinding>()
+        // Batch-wrapped registry tools commonly run regedit.exe cleanly, print GBK console text
+        // decoded as U+FFFD, and exit 1 from an unprivileged `ping` countdown on Android.
+        // Recognize both trace+loaddll lines and Wine's routine WoW64 init_peb startup banner,
+        // while keeping genuine regedit failures and explicit file-open/path errors unmasked.
+        var regToolExecuted = false
+        var regToolFailed = false
+        var regToolFailureLine: String? = null
+        if (context.isRegistryHelper) {
+            for (raw in logText.lineSequence()) {
+                val line = abbreviateMiddle(raw, LINE_SCAN_LIMIT)
+                if (line.trimStart().startsWith("#")) continue
+                val isBinaryRef = regToolBinary.containsMatchIn(line)
+                val isToolLog = regToolLogSource.containsMatchIn(line)
+                if (!isBinaryRef && !isToolLog) continue
+                val isRealFailure = !benignWow64InitPeb.containsMatchIn(line) && (
+                    failure.containsMatchIn(line) ||
+                        (isToolLog && regToolErrorDetail.containsMatchIn(line))
+                    )
+                if (isRealFailure) {
+                    regToolFailed = true
+                    if (regToolFailureLine == null) regToolFailureLine = raw
+                } else if (isBinaryRef) {
+                    regToolExecuted = true
+                }
+            }
+        }
+        val regToolCleanRun = regToolExecuted && !regToolFailed
         // Match against bounded text, but redact the original line before clipping displayed evidence.
         fun firstEvidence(matches: (String) -> Boolean): String? = logText.lineSequence().firstOrNull {
             val bounded = abbreviateMiddle(it, LINE_SCAN_LIMIT)
@@ -84,23 +116,26 @@ object CrashDoctorEngine {
                 "启用外挂 DLL", RepairActionType.ENABLE_HOOK_DLLS, safeNames.joinToString("、"))
         }
         if (!context.videoSafeMode && earlyAbort) firstEvidence {
-            video.containsMatchIn(it) && failure.containsMatchIn(it)
+            !it.trimStart().startsWith("#") && video.containsMatchIn(it) && failure.containsMatchIn(it)
         }?.let { line ->
             find("op-video-decode", DiagnosisSeverity.HIGH, "片头过场视频解码异常",
                 "游戏在初始化视频时退出。开启视频安全模式再试，游戏原文件不会被改动。",
                 "开启视频安全模式", RepairActionType.ENABLE_VIDEO_SAFE_MODE, line)
         }
-        if (context.exitCode != 0) firstEvidence { localeError.containsMatchIn(it) }?.let { line ->
-            val useJp = when {
-                context.activeLocale == GameLocale.JA_JP -> false
-                wantsJapanese.containsMatchIn(abbreviateMiddle(line, LINE_SCAN_LIMIT)) -> true
-                context.activeLocale in listOf(GameLocale.ZH_TW, GameLocale.EN_US) -> false
-                else -> true
+        if (context.exitCode != 0) {
+            val activeLocaleRegex = if (regToolCleanRun) explicitLocaleOrPathError else localeError
+            firstEvidence { !it.trimStart().startsWith("#") && activeLocaleRegex.containsMatchIn(it) }?.let { line ->
+                val useJp = when {
+                    context.activeLocale == GameLocale.JA_JP -> false
+                    wantsJapanese.containsMatchIn(abbreviateMiddle(line, LINE_SCAN_LIMIT)) -> true
+                    context.activeLocale in listOf(GameLocale.ZH_TW, GameLocale.EN_US) -> false
+                    else -> true
+                }
+                find("locale-or-path", DiagnosisSeverity.MEDIUM, "疑似区域编码或游戏路径不兼容",
+                    "尝试${if (useJp) "日区" else "简体中文"}重试。若仍找不到文件，可先把游戏移到较短、仅含英文字母和数字的目录。",
+                    if (useJp) "切换到日区" else "切换到简体中文",
+                    if (useJp) RepairActionType.SWITCH_LOCALE_JP else RepairActionType.SWITCH_LOCALE_ZH_CN, line)
             }
-            find("locale-or-path", DiagnosisSeverity.MEDIUM, "疑似区域编码或游戏路径不兼容",
-                "尝试${if (useJp) "日区" else "简体中文"}重试。若仍找不到文件，可先把游戏移到较短、仅含英文字母和数字的目录。",
-                if (useJp) "切换到日区" else "切换到简体中文",
-                if (useJp) RepairActionType.SWITCH_LOCALE_JP else RepairActionType.SWITCH_LOCALE_ZH_CN, line)
         }
         if (context.exitCode != 0) {
             fun markerLine(vararg markers: String): String? = logText.lineSequence().firstOrNull { line ->
@@ -118,9 +153,28 @@ object CrashDoctorEngine {
             val zinkLost = markerLine("ZINK: vkQueueSubmit failed", "zink_screen_check_last_finished")
                 ?: if (logText.contains("zink", ignoreCase = true)) markerLine("VK_ERROR_DEVICE_LOST") else null
             zinkLost?.let { line ->
+                if (!context.videoSafeMode && findings.none { it.ruleId == "op-video-decode" } &&
+                    firstEvidence {
+                        !it.trimStart().startsWith("#") &&
+                            (video.containsMatchIn(it) || it.contains("GLXPixmap", ignoreCase = true))
+                    } != null
+                ) {
+                    find(
+                        "op-video-decode", DiagnosisSeverity.HIGH, "过场视频播放触发图形设备丢失",
+                        "游戏在播放视频或过场画面时触发 Zink 图形设备丢失。开启视频安全模式可跳过问题解码路径，游戏原文件不会被改动。",
+                        "开启视频安全模式", RepairActionType.ENABLE_VIDEO_SAFE_MODE, line,
+                    )
+                }
                 find("zink-device-lost", DiagnosisSeverity.HIGH, "Zink 图形驱动丢失 Vulkan 设备",
                     "游戏运行时 Zink 无法继续向显卡提交画面。请导出诊断包，便于判断是否需要调整驱动或渲染设置。",
                     "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+            }
+            firstEvidence { d3dCompilerError.containsMatchIn(it) }?.let { line ->
+                find(
+                    "d3dcompiler-shader-error", DiagnosisSeverity.MEDIUM, "内置着色器编译器无法解析游戏 HLSL 特效",
+                    "Wine 内置 d3dcompiler 编译游戏特效着色器失败，可能导致画面空白、贴图异常或退出。可在游戏详情页尝试切换渲染后端，或在游戏自带配置工具中调整渲染/兼容模式；也可导出诊断包进一步排查。",
+                    "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line,
+                )
             }
         }
         val usingDxvk = context.renderer == RendererBackend.DXVK_MODERN ||
@@ -177,7 +231,10 @@ object CrashDoctorEngine {
                 "在游戏详情页开启「映射为虚拟光驱（E:）」后重新启动，Wine 会以标准虚拟光驱挂载所选游戏目录。",
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
-        if (context.exitCode != 0 && findings.none { it.ruleId == "vulkan-null-pnext" || it.ruleId == "unity-dxvk-blackscreen" }) firstEvidence {
+        if (context.exitCode != 0 && findings.none {
+                it.ruleId == "vulkan-null-pnext" || it.ruleId == "unity-dxvk-blackscreen" || it.ruleId == "zink-device-lost"
+            }
+        ) firstEvidence {
             graphics.containsMatchIn(it) && failure.containsMatchIn(it) && !isRecoverableWglFallback(it)
         }?.let { line ->
             val system = driverError.containsMatchIn(abbreviateMiddle(line, LINE_SCAN_LIMIT)) ||
@@ -191,7 +248,7 @@ object CrashDoctorEngine {
         if (context.wineRuntime == WineRuntimeMode.ARM64EC_FEX && context.exitCode != 0) {
             val bit = firstEvidence { x86.containsMatchIn(it) }
             val transFail = firstEvidence { translator.containsMatchIn(it) && failure.containsMatchIn(it) }
-            if (bit != null && (transFail != null || earlyAbort)) {
+            if (bit != null && (transFail != null || (earlyAbort && !regToolCleanRun))) {
                 find("x86-translation", DiagnosisSeverity.HIGH, "当前运行时与 32 位游戏可能不兼容",
                     "对老旧 32 位游戏，WoW64 + Box64 是更稳妥的默认选项。",
                     "切换到 WoW64 + Box64", RepairActionType.SWITCH_WINE_WOW64_BOX64, transFail ?: bit)
@@ -205,20 +262,11 @@ object CrashDoctorEngine {
                 "程序启动时没找到一个依赖库。先确认游戏文件齐全，再用脱敏日志核对缺失项。",
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
-        if (findings.isEmpty() && earlyAbort) {
-            // Batch-wrapped registry tools (e.g. 注册表恢复.exe) commonly run regedit.exe cleanly
-            // and then exit 1 from an unprivileged `ping` countdown on Android; don't false-alarm,
-            // while ignoring `# ` header metadata lines and failure lines so real errors are never masked.
-            val regToolExecuted = context.isRegistryHelper && logText.lineSequence().any { raw ->
-                val line = abbreviateMiddle(raw, LINE_SCAN_LIMIT)
-                !line.trimStart().startsWith("#") &&
-                    regToolBinary.containsMatchIn(line) &&
-                    !failure.containsMatchIn(line)
-            }
-            if (regToolExecuted) {
+        if (findings.isEmpty() && (earlyAbort || (regToolFailed && context.exitCode != 0))) {
+            if (regToolCleanRun) {
                 return emptyList()
             }
-            val regTool = context.detectedRegistryTool?.trim()
+            val regTool = if (regToolFailed) null else context.detectedRegistryTool?.trim()
                 ?.substringAfterLast('/')?.substringAfterLast('\\')
                 ?.takeIf { it.isNotEmpty() && it.length <= 80 && !it.contains('\n') && !it.contains('\r') }
             if (regTool != null) {
@@ -229,7 +277,13 @@ object CrashDoctorEngine {
                     "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, regTool,
                 )
             } else {
-                val line = firstEvidence { failure.containsMatchIn(it) && !isRecoverableWglFallback(it) }
+                val line = regToolFailureLine
+                    ?: firstEvidence {
+                        !it.trimStart().startsWith("#") &&
+                            failure.containsMatchIn(it) &&
+                            !isRecoverableWglFallback(it) &&
+                            !benignWow64InitPeb.containsMatchIn(it)
+                    }
                     ?: "exitCode=${context.exitCode}, durationMs=${context.runDurationMs}"
                 find("early-exit", DiagnosisSeverity.INFO, "游戏启动后很快退出",
                     "日志没有足够信息定位原因。导出脱敏诊断包便于定位问题。",

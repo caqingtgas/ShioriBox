@@ -34,6 +34,7 @@ import com.winlator.cmod.xserver.XServer;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
@@ -97,6 +98,242 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             this.meanLuma = meanLuma;
             this.captureMs = captureMs;
             this.error = error;
+        }
+    }
+
+    public static final class DrawableLayer {
+        public final int absX, absY, width, height, stride;
+        public final int clipX1, clipY1, clipX2, clipY2;
+        public final String className, title;
+        public final ByteBuffer bgraData;
+
+        public DrawableLayer(int absX, int absY, int width, int height, int stride,
+                int clipX1, int clipY1, int clipX2, int clipY2,
+                String className, String title, ByteBuffer bgraData) {
+            this.absX = absX;
+            this.absY = absY;
+            this.width = width;
+            this.height = height;
+            this.stride = stride;
+            this.clipX1 = clipX1;
+            this.clipY1 = clipY1;
+            this.clipX2 = clipX2;
+            this.clipY2 = clipY2;
+            this.className = className;
+            this.title = title;
+            this.bgraData = bgraData;
+        }
+    }
+
+    public static final class CompositedFrame {
+        public final int[] argbPixels;
+        public final int width, height;
+
+        public CompositedFrame(int[] argbPixels, int width, int height) {
+            this.argbPixels = argbPixels;
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    public static boolean isDesktopShellWindow(String className, String netName, String name) {
+        if (className != null && !className.isEmpty()) {
+            String lower = className.toLowerCase(Locale.ROOT);
+            if (lower.contains("explorer.exe") || lower.contains("desktop")) {
+                return true;
+            }
+            String[] tokens = lower.split("[\u0000\\s]+");
+            for (String token : tokens) {
+                if ("explorer.exe".equals(token)
+                        || "desktop".equals(token)
+                        || "progman".equals(token)
+                        || "workerw".equals(token)
+                        || "shell_traywnd".equals(token)
+                        || "shell_secondarytraywnd".equals(token)) {
+                    return true;
+                }
+            }
+        }
+        return endsWithWineDesktop(netName) || endsWithWineDesktop(name);
+    }
+
+    private static boolean endsWithWineDesktop(String value) {
+        if (value == null) return false;
+        String trimmed = value.trim();
+        int suffixLen = "Wine desktop".length();
+        return trimmed.length() >= suffixLen
+            && trimmed.regionMatches(true, trimmed.length() - suffixLen, "Wine desktop", 0, suffixLen);
+    }
+
+    private static final class LayerCandidate {
+        final int absX, absY, width, height;
+        final int effX1, effY1, effX2, effY2;
+        final boolean desktopShell;
+        final DrawableLayer staticLayer;
+        final Drawable liveDrawable;
+
+        LayerCandidate(int absX, int absY, int width, int height,
+                int effX1, int effY1, int effX2, int effY2,
+                boolean desktopShell, DrawableLayer staticLayer, Drawable liveDrawable) {
+            this.absX = absX;
+            this.absY = absY;
+            this.width = width;
+            this.height = height;
+            this.effX1 = effX1;
+            this.effY1 = effY1;
+            this.effX2 = effX2;
+            this.effY2 = effY2;
+            this.desktopShell = desktopShell;
+            this.staticLayer = staticLayer;
+            this.liveDrawable = liveDrawable;
+        }
+    }
+
+    private static final class SelectedComposition {
+        final List<LayerCandidate> layers;
+        final int minX, minY, bboxW, bboxH, dstW, dstH;
+
+        SelectedComposition(List<LayerCandidate> layers, int minX, int minY,
+                int bboxW, int bboxH, int dstW, int dstH) {
+            this.layers = layers;
+            this.minX = minX;
+            this.minY = minY;
+            this.bboxW = bboxW;
+            this.bboxH = bboxH;
+            this.dstW = dstW;
+            this.dstH = dstH;
+        }
+    }
+
+    private static SelectedComposition selectLayersAndBbox(List<LayerCandidate> candidates,
+            int screenWidth, int screenHeight, int maxDim) {
+        if (candidates == null || candidates.isEmpty()
+                || screenWidth <= 0 || screenHeight <= 0 || maxDim <= 0) {
+            return null;
+        }
+        boolean hasGameLayer = false;
+        for (LayerCandidate c : candidates) {
+            if (!c.desktopShell && c.width >= 48 && c.height >= 32) {
+                hasGameLayer = true;
+                break;
+            }
+        }
+        List<LayerCandidate> selected = new ArrayList<>(candidates.size());
+        int minX = screenWidth;
+        int minY = screenHeight;
+        int maxX = 0;
+        int maxY = 0;
+        for (LayerCandidate c : candidates) {
+            if (hasGameLayer && (c.desktopShell || c.width < 48 || c.height < 32)) {
+                continue;
+            }
+            selected.add(c);
+            if (c.effX1 < minX) minX = c.effX1;
+            if (c.effY1 < minY) minY = c.effY1;
+            if (c.effX2 > maxX) maxX = c.effX2;
+            if (c.effY2 > maxY) maxY = c.effY2;
+        }
+        if (selected.isEmpty()) return null;
+        minX = Math.max(0, minX);
+        minY = Math.max(0, minY);
+        maxX = Math.min(screenWidth, maxX);
+        maxY = Math.min(screenHeight, maxY);
+        int bboxW = maxX - minX;
+        int bboxH = maxY - minY;
+        if (bboxW <= 0 || bboxH <= 0) return null;
+        int[] scaled = computeScaledSize(bboxW, bboxH, maxDim);
+        int dstW = scaled[0];
+        int dstH = scaled[1];
+        if (dstW <= 0 || dstH <= 0) return null;
+        return new SelectedComposition(selected, minX, minY, bboxW, bboxH, dstW, dstH);
+    }
+
+    public static CompositedFrame compositeDrawableLayers(List<DrawableLayer> layers,
+            int screenWidth, int screenHeight, int maxDim) {
+        if (layers == null || layers.isEmpty()
+                || screenWidth <= 0 || screenHeight <= 0 || maxDim <= 0) {
+            return null;
+        }
+        List<LayerCandidate> candidates = new ArrayList<>(layers.size());
+        for (DrawableLayer l : layers) {
+            if (l == null || l.bgraData == null || l.bgraData.capacity() < 4
+                    || l.width <= 0 || l.height <= 0
+                    || l.clipX2 <= l.clipX1 || l.clipY2 <= l.clipY1) {
+                continue;
+            }
+            int effX1 = (int) Math.max(0L, Math.max((long) l.clipX1, (long) l.absX));
+            int effY1 = (int) Math.max(0L, Math.max((long) l.clipY1, (long) l.absY));
+            int effX2 = (int) Math.min((long) screenWidth, Math.min((long) l.clipX2, (long) l.absX + l.width));
+            int effY2 = (int) Math.min((long) screenHeight, Math.min((long) l.clipY2, (long) l.absY + l.height));
+            if (effX2 <= effX1 || effY2 <= effY1) continue;
+            boolean desktopShell = isDesktopShellWindow(l.className, l.title, l.title);
+            candidates.add(new LayerCandidate(
+                l.absX, l.absY, l.width, l.height, effX1, effY1, effX2, effY2, desktopShell, l, null));
+        }
+        SelectedComposition comp = selectLayersAndBbox(candidates, screenWidth, screenHeight, maxDim);
+        if (comp == null) return null;
+        int[] dstArgb = new int[comp.dstW * comp.dstH];
+        Arrays.fill(dstArgb, 0xFF000000);
+        for (LayerCandidate c : comp.layers) {
+            DrawableLayer layer = c.staticLayer;
+            paintBgraLayerOntoArgb(
+                dstArgb, comp.dstW, comp.dstH,
+                comp.minX, comp.minY, comp.bboxW, comp.bboxH,
+                layer.bgraData, layer.absX, layer.absY, layer.width, layer.height, layer.stride,
+                c.effX1, c.effY1, c.effX2, c.effY2);
+        }
+        return new CompositedFrame(dstArgb, comp.dstW, comp.dstH);
+    }
+
+    private static void paintBgraLayerOntoArgb(int[] dstArgb, int dstW, int dstH,
+            int minX, int minY, int bboxW, int bboxH,
+            ByteBuffer bgraData, int absX, int absY, int layerW, int layerH, int stride,
+            int clipX1, int clipY1, int clipX2, int clipY2) {
+        if (bgraData == null || layerW <= 0 || layerH <= 0 || bboxW <= 0 || bboxH <= 0) return;
+        int cap = bgraData.capacity();
+        if (cap < 4) return;
+        int overlapX1 = Math.max(minX, clipX1);
+        int overlapY1 = Math.max(minY, clipY1);
+        int overlapX2 = Math.min(minX + bboxW, clipX2);
+        int overlapY2 = Math.min(minY + bboxH, clipY2);
+        if (overlapX2 <= overlapX1 || overlapY2 <= overlapY1) return;
+
+        int effectiveStride = Math.max(stride, layerW);
+        long relX1 = (long) overlapX1 - minX;
+        long relX2 = (long) overlapX2 - minX;
+        long relY1 = (long) overlapY1 - minY;
+        long relY2 = (long) overlapY2 - minY;
+
+        int dxStart = Math.max(0, (int) ((relX1 * dstW) / bboxW) - 1);
+        int dxEnd = Math.min(dstW, (int) ((relX2 * dstW + bboxW - 1L) / bboxW) + 1);
+        int dyStart = Math.max(0, (int) ((relY1 * dstH) / bboxH) - 1);
+        int dyEnd = Math.min(dstH, (int) ((relY2 * dstH + bboxH - 1L) / bboxH) + 1);
+
+        for (int dy = dyStart; dy < dyEnd; dy++) {
+            long syOff = ((2L * dy + 1L) * bboxH) / (2L * dstH);
+            if (syOff >= bboxH) syOff = bboxH - 1L;
+            long sy = (long) minY + syOff;
+            if (sy < overlapY1 || sy >= overlapY2) continue;
+            long srcY = sy - absY;
+            if (srcY < 0L || srcY >= layerH) continue;
+            long rowBase = srcY * (long) effectiveStride;
+            int dstRow = dy * dstW;
+            for (int dx = dxStart; dx < dxEnd; dx++) {
+                long sxOff = ((2L * dx + 1L) * bboxW) / (2L * dstW);
+                if (sxOff >= bboxW) sxOff = bboxW - 1L;
+                long sx = (long) minX + sxOff;
+                if (sx < overlapX1 || sx >= overlapX2) continue;
+                long srcX = sx - absX;
+                if (srcX < 0L || srcX >= layerW) continue;
+                long offset = (rowBase + srcX) * 4L;
+                if (offset >= 0L && offset + 4L <= cap) {
+                    int idx = (int) offset;
+                    int b = bgraData.get(idx) & 0xFF;
+                    int g = bgraData.get(idx + 1) & 0xFF;
+                    int r = bgraData.get(idx + 2) & 0xFF;
+                    dstArgb[dstRow + dx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            }
         }
     }
 
@@ -492,7 +729,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
 
         try {
-            return captureFromLargestDrawable(clampedMaxDim, startNs, deadlineNs, glFailure);
+            return captureFromCompositedDrawables(clampedMaxDim, startNs, deadlineNs, glFailure);
         } catch (Throwable t) {
             return new FrameCaptureResult(
                 null, 0, 0, "none", -1f, -1f, elapsedCaptureMs(startNs),
@@ -542,8 +779,8 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         target.complete(rgba, readW, readH);
     }
 
-    private FrameCaptureResult captureFromLargestDrawable(int maxDim, long startNs, long deadlineNs, String glFailure) {
-        if (xServer == null || xServer.windowManager == null) {
+    private FrameCaptureResult captureFromCompositedDrawables(int maxDim, long startNs, long deadlineNs, String glFailure) {
+        if (xServer == null || xServer.windowManager == null || xServer.screenInfo == null) {
             return new FrameCaptureResult(null, 0, 0, "none", -1f, -1f, elapsedCaptureMs(startNs),
                 combineErrors(glFailure, "no_xserver"));
         }
@@ -568,38 +805,54 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
                 return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
                     combineErrors(glFailure, "drawable_deadline_exceeded"));
             }
+            int screenW = xServer.screenInfo.width;
+            int screenH = xServer.screenInfo.height;
             Window root = xServer.windowManager.rootWindow;
-            Drawable[] best = new Drawable[]{null};
-            long[] bestArea = new long[]{0L};
-            int[] bestNonBlack = new int[]{-1};
-            findLargestVisibleDrawable(root, root, 0, best, bestArea, bestNonBlack);
+            List<LayerCandidate> candidates = new ArrayList<>();
+            collectLiveDrawableLayers(root, root, root != null ? root.getX() : 0, root != null ? root.getY() : 0,
+                0, 0, screenW, screenH, 0, deadlineNs, candidates);
 
-            Drawable content = best[0];
-            if (content == null) {
-                drawableErr = "no_visible_drawable";
-            } else if (System.nanoTime() >= deadlineNs) {
+            if (System.nanoTime() >= deadlineNs) {
                 return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
                     combineErrors(glFailure, "drawable_deadline_exceeded"));
+            }
+
+            SelectedComposition comp = selectLayersAndBbox(candidates, screenW, screenH, maxDim);
+            if (comp == null) {
+                drawableErr = candidates.isEmpty() ? "no_visible_drawable" : "invalid_drawable_scale";
             } else {
-                synchronized (content.renderLock) {
-                    int srcW = content.width;
-                    int srcH = content.height;
-                    ByteBuffer data = content.getData();
-                    if (srcW <= 0 || srcH <= 0 || data == null || data.capacity() < 4) {
-                        drawableErr = "empty_drawable_data";
-                    } else {
-                        int[] scaled = computeScaledSize(srcW, srcH, maxDim);
-                        dstW = scaled[0];
-                        dstH = scaled[1];
-                        if (dstW <= 0 || dstH <= 0) {
-                            drawableErr = "invalid_drawable_scale";
-                        } else {
-                            Texture tex = content.getTexture();
-                            int gpuStride = (tex instanceof GPUImage) ? (((GPUImage) tex).getStride() & 0xFFFF) : 0;
-                            int stride = gpuStride > 0 ? gpuStride : srcW;
-                            sampledArgb = sampleBgraTopDownToArgb(data, srcW, srcH, stride, dstW, dstH);
-                        }
+                int[] dstArgb = new int[comp.dstW * comp.dstH];
+                Arrays.fill(dstArgb, 0xFF000000);
+                int paintedLayers = 0;
+                for (LayerCandidate c : comp.layers) {
+                    if (System.nanoTime() >= deadlineNs) {
+                        return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                            combineErrors(glFailure, "drawable_deadline_exceeded"));
                     }
+                    Drawable content = c.liveDrawable;
+                    if (content == null) continue;
+                    synchronized (content.renderLock) {
+                        ByteBuffer data = content.getData();
+                        if (data == null || data.capacity() < 4 || content.width <= 0 || content.height <= 0) {
+                            continue;
+                        }
+                        Texture tex = content.getTexture();
+                        int gpuStride = (tex instanceof GPUImage) ? (((GPUImage) tex).getStride() & 0xFFFF) : 0;
+                        int stride = gpuStride > 0 ? gpuStride : content.width;
+                        paintBgraLayerOntoArgb(
+                            dstArgb, comp.dstW, comp.dstH,
+                            comp.minX, comp.minY, comp.bboxW, comp.bboxH,
+                            data, c.absX, c.absY, content.width, content.height, stride,
+                            c.effX1, c.effY1, c.effX2, c.effY2);
+                        paintedLayers++;
+                    }
+                }
+                if (paintedLayers > 0) {
+                    sampledArgb = dstArgb;
+                    dstW = comp.dstW;
+                    dstH = comp.dstH;
+                } else {
+                    drawableErr = "empty_drawable_data";
                 }
             }
         }
@@ -617,36 +870,59 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         return encodeArgbPixelsToJpeg(sampledArgb, dstW, dstH, "drawable", startNs, deadlineNs, glFailure);
     }
 
-    private static void findLargestVisibleDrawable(Window window, Window root, int depth,
-            Drawable[] best, long[] bestArea, int[] bestNonBlack) {
-        if (window == null || depth > 64) return;
+    private static void collectLiveDrawableLayers(Window window, Window root, int absX, int absY,
+            int clipX1, int clipY1, int clipX2, int clipY2, int depth, long deadlineNs,
+            List<LayerCandidate> out) {
+        if (window == null || depth > 64 || System.nanoTime() >= deadlineNs) return;
         if (window.attributes == null || !window.attributes.isMapped()) return;
-        if (window != root) {
+
+        int nextClipX1;
+        int nextClipY1;
+        int nextClipX2;
+        int nextClipY2;
+        if (window == root) {
+            nextClipX1 = clipX1;
+            nextClipY1 = clipY1;
+            nextClipX2 = clipX2;
+            nextClipY2 = clipY2;
+        } else {
+            nextClipX1 = (int) Math.max((long) clipX1, (long) absX);
+            nextClipY1 = (int) Math.max((long) clipY1, (long) absY);
+            nextClipX2 = (int) Math.min((long) clipX2, (long) absX + window.getWidth());
+            nextClipY2 = (int) Math.min((long) clipY2, (long) absY + window.getHeight());
+            if (nextClipX2 <= nextClipX1 || nextClipY2 <= nextClipY1) return;
+
             Drawable content = window.getContent();
             if (content != null && content.width > 0 && content.height > 0) {
-                int nonBlack = -1;
-                boolean hasData = false;
-                synchronized (content.renderLock) {
-                    ByteBuffer data = content.getData();
-                    if (data != null && data.capacity() >= 4) {
-                        hasData = true;
-                        nonBlack = sampleNonBlackPixels(content);
+                int effX1 = (int) Math.max((long) nextClipX1, (long) absX);
+                int effY1 = (int) Math.max((long) nextClipY1, (long) absY);
+                int effX2 = (int) Math.min((long) nextClipX2, (long) absX + content.width);
+                int effY2 = (int) Math.min((long) nextClipY2, (long) absY + content.height);
+                if (effX2 > effX1 && effY2 > effY1) {
+                    boolean hasData;
+                    synchronized (content.renderLock) {
+                        ByteBuffer data = content.getData();
+                        hasData = data != null && data.capacity() >= 4;
                     }
-                }
-                if (hasData) {
-                    long area = (long) content.width * (long) content.height;
-                    if (area > bestArea[0] || (area == bestArea[0] && nonBlack > bestNonBlack[0])) {
-                        best[0] = content;
-                        bestArea[0] = area;
-                        bestNonBlack[0] = nonBlack;
+                    if (hasData) {
+                        boolean desktopShell = isDesktopShellWindow(
+                            window.getClassName(), window.getNetWmName(), window.getName());
+                        out.add(new LayerCandidate(
+                            absX, absY, content.width, content.height,
+                            effX1, effY1, effX2, effY2, desktopShell, null, content));
                     }
                 }
             }
         }
+
         List<Window> children = window.getChildren();
         if (children != null) {
             for (Window child : children) {
-                findLargestVisibleDrawable(child, root, depth + 1, best, bestArea, bestNonBlack);
+                if (child == null) continue;
+                collectLiveDrawableLayers(
+                    child, root, absX + child.getX(), absY + child.getY(),
+                    nextClipX1, nextClipY1, nextClipX2, nextClipY2,
+                    depth + 1, deadlineNs, out);
             }
         }
     }
@@ -682,33 +958,6 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
                     int r = data.get(idx) & 0xFF;
                     int g = data.get(idx + 1) & 0xFF;
                     int b = data.get(idx + 2) & 0xFF;
-                    argb[dstRow + dx] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                } else {
-                    argb[dstRow + dx] = 0xFF000000;
-                }
-            }
-        }
-        return argb;
-    }
-
-    private static int[] sampleBgraTopDownToArgb(ByteBuffer data, int srcW, int srcH, int stride, int dstW, int dstH) {
-        int[] argb = new int[dstW * dstH];
-        int cap = data.capacity();
-        int effectiveStride = Math.max(stride, srcW);
-        for (int dy = 0; dy < dstH; dy++) {
-            int srcY = (int) (((2L * dy + 1L) * srcH) / (2L * dstH));
-            if (srcY >= srcH) srcY = srcH - 1;
-            long rowBase = (long) srcY * (long) effectiveStride;
-            int dstRow = dy * dstW;
-            for (int dx = 0; dx < dstW; dx++) {
-                int srcX = (int) (((2L * dx + 1L) * srcW) / (2L * dstW));
-                if (srcX >= srcW) srcX = srcW - 1;
-                long offset = (rowBase + srcX) * 4L;
-                if (offset >= 0L && offset + 4L <= cap) {
-                    int idx = (int) offset;
-                    int b = data.get(idx) & 0xFF;
-                    int g = data.get(idx + 1) & 0xFF;
-                    int r = data.get(idx + 2) & 0xFF;
                     argb[dstRow + dx] = 0xFF000000 | (r << 16) | (g << 8) | b;
                 } else {
                     argb[dstRow + dx] = 0xFF000000;

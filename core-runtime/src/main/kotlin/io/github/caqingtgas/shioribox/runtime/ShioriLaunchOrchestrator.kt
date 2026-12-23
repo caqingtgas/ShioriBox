@@ -172,7 +172,13 @@ class ShioriLaunchOrchestrator(
         private const val SESSION_ACQUIRE_TIMEOUT_MS = 4_000L
         private const val SESSION_TAP_HOLD_MS = 50L
         private val inFlightCanvasCaptures = AtomicInteger(0)
+        private val prefixMutationGeneration = AtomicLong(0L)
         private const val MAX_INFLIGHT_CANVAS_CAPTURES = 2
+
+        /** Monotonic counter incremented whenever a session cold-prepares or maintains the shared Wine prefix. */
+        fun currentPrefixGeneration(): Long = prefixMutationGeneration.get()
+
+        internal fun recordPrefixMutation(): Long = prefixMutationGeneration.incrementAndGet()
         private val sessionTapExecutor = ScheduledThreadPoolExecutor(1) { work ->
             Thread(work, "shioribox-input-release").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
@@ -605,12 +611,69 @@ class ShioriLaunchOrchestrator(
             warmServer = null
         }
 
+        internal val HEARTBEAT_MILESTONES_MS = longArrayOf(5_000L, 15_000L, 30_000L, 60_000L)
+
         internal fun isVisibleGameWindow(className: String, title: String, width: Int, height: Int): Boolean {
             if (width < 48 || height < 32) return false
             val windowClasses = className.lowercase(Locale.ROOT).split('\u0000', ' ', '\t', '\r', '\n')
             val shellClasses = setOf("explorer.exe", "desktop", "progman", "workerw", "shell_traywnd", "shell_secondarytraywnd")
             return windowClasses.none { it in shellClasses } &&
                 !title.trim().endsWith("Wine desktop", ignoreCase = true)
+        }
+
+        internal fun isEligibleFirstWindow(
+            window: Window,
+            rootWindow: Window?,
+            screenWidth: Int = Int.MAX_VALUE,
+            screenHeight: Int = Int.MAX_VALUE,
+        ): Boolean {
+            if (window === rootWindow || !window.isInputOutput) return false
+            if (window.attributes?.isMapped != true) return false
+            val chain = ArrayList<Window>(8)
+            var cursor: Window? = window
+            var depth = 0
+            while (cursor != null && cursor !== rootWindow && depth < 64) {
+                if (cursor.attributes?.isMapped != true) return false
+                chain.add(cursor)
+                cursor = cursor.parent
+                depth++
+            }
+            if (rootWindow != null && cursor !== rootWindow) return false
+            var parentX = 0
+            var parentY = 0
+            var clipX1 = 0
+            var clipY1 = 0
+            var clipX2 = screenWidth.coerceAtLeast(0)
+            var clipY2 = screenHeight.coerceAtLeast(0)
+            for (i in chain.size - 1 downTo 0) {
+                val node = chain[i]
+                val x = parentX + node.x.toInt()
+                val y = parentY + node.y.toInt()
+                val nx2 = (x.toLong() + node.width.toInt().toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val ny2 = (y.toLong() + node.height.toInt().toLong()).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                clipX1 = maxOf(clipX1, x)
+                clipY1 = maxOf(clipY1, y)
+                clipX2 = minOf(clipX2, nx2)
+                clipY2 = minOf(clipY2, ny2)
+                if (clipX2 <= clipX1 || clipY2 <= clipY1) return false
+                parentX = x
+                parentY = y
+            }
+            val title = window.netWmName.orEmpty().ifBlank { window.name.orEmpty() }
+            return isVisibleGameWindow(window.className.orEmpty(), title, clipX2 - clipX1, clipY2 - clipY1)
+        }
+
+        internal fun shouldReuseRecentGlCanvas(
+            snapshot: CanvasFrameSnapshot?,
+            capturedAtNanos: Long,
+            nowNanos: Long,
+            maxAgeMs: Long = 3_000L,
+        ): Boolean {
+            if (snapshot == null || snapshot.source != "gl" || snapshot.jpegBytes?.isNotEmpty() != true) return false
+            if (capturedAtNanos <= 0L || maxAgeMs < 0L) return false
+            val ageNanos = nowNanos - capturedAtNanos
+            if (ageNanos < 0L) return false
+            return TimeUnit.NANOSECONDS.toMillis(ageNanos) in 0L..maxAgeMs
         }
 
         private fun releaseMaintenanceSlot() {
@@ -816,6 +879,7 @@ class ShioriLaunchOrchestrator(
                 LauncherLogger.info(logsDir, "WarmServer", "Warm miss: $reason")
             }
             check(discardWarmServer(container, logsDir)) { CLEANUP_NOT_CONFIRMED }
+            recordPrefixMutation()
             runtimeManager.ensurePrefixBootstrappedBlocking(preferArm64Ec = useArm64Ec, patchDefaultLocale = false)
             onStage("写入 CJK 字体映射与区域注册表…")
             runtimeManager.restoreWineBuiltinDlls(useArm64Ec, RENDERER_OVERRIDE_DLLS)
@@ -1174,6 +1238,7 @@ class ShioriLaunchOrchestrator(
         val prepareMs: Long
         val firstStdoutMs = AtomicLong(-1)
         val firstWindowMapMs = AtomicLong(-1)
+        val firstVisibleGameWindowNanos = AtomicLong(0L)
         val launchStartNanos = AtomicLong(0)
 
         fun msSince(nanos: Long) = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - nanos).coerceAtLeast(0L)
@@ -1211,10 +1276,37 @@ class ShioriLaunchOrchestrator(
             )
             val screenInfo = runCatching { ScreenInfo(prepared.safeResolution) }.getOrDefault(ScreenInfo(1280, 720))
             xServer = XServer(screenInfo)
+            fun maybeRecordFirstVisibleWindow(window: Window) {
+                val started = launchStartNanos.get()
+                if (started == 0L || firstWindowMapMs.get() >= 0L) return
+                val root = xServer.windowManager.rootWindow
+                val screenW = screenInfo.width.toInt()
+                val screenH = screenInfo.height.toInt()
+                val queue = ArrayDeque<Window>()
+                queue.addLast(window)
+                var visited = 0
+                while (queue.isNotEmpty() && visited < 64 && firstWindowMapMs.get() < 0L) {
+                    val candidate = queue.removeFirst()
+                    visited++
+                    if (candidate.attributes?.isMapped != true) continue
+                    if (isEligibleFirstWindow(candidate, root, screenW, screenH)) {
+                        if (firstWindowMapMs.compareAndSet(-1L, msSince(started))) {
+                            firstVisibleGameWindowNanos.compareAndSet(0L, System.nanoTime())
+                        }
+                        return
+                    }
+                    candidate.children.forEach { queue.addLast(it) }
+                }
+            }
             xServer.windowManager.addOnWindowModificationListener(object : WindowManager.OnWindowModificationListener {
                 override fun onMapWindow(window: Window) {
-                    val started = launchStartNanos.get()
-                    if (started != 0L && window.isInputOutput) firstWindowMapMs.compareAndSet(-1L, msSince(started))
+                    maybeRecordFirstVisibleWindow(window)
+                }
+
+                override fun onUpdateWindowGeometry(window: Window, resized: Boolean) {
+                    if (firstWindowMapMs.get() < 0L) {
+                        maybeRecordFirstVisibleWindow(window)
+                    }
                 }
             })
             XServerTelemetry.log("Init", "ScreenInfo=${screenInfo.width}x${screenInfo.height} vd=${request.virtualDesktop}")
@@ -1296,6 +1388,10 @@ class ShioriLaunchOrchestrator(
         val lastCanvasSnapshot = AtomicReference<CanvasFrameSnapshot?>(null)
         val cachedX11WindowTree = AtomicReference<String?>(null)
         val cachedCanvasSnapshot = AtomicReference<CanvasFrameSnapshot?>(null)
+        val cachedCanvasCapturedAtNanos = AtomicLong(0L)
+        val preExitCanvasSnapshot = AtomicReference<CanvasFrameSnapshot?>(null)
+        val runtimeStatusAtExit = AtomicReference<RuntimeInstallStatus?>(null)
+        val prefixGenerationAtExit = AtomicLong(-1L)
         val sessionClosed = AtomicBoolean(false)
         val stopClaimed = AtomicBoolean(false)
         val stopRequested = AtomicBoolean(false)
@@ -1415,26 +1511,31 @@ class ShioriLaunchOrchestrator(
                         }
                     }
                     if (lastCanvasSnapshot.get() == null) {
-                        val liveCanvas = runBoundedCanvasCapture(220L) {
-                            surfaceHost.captureCanvasSnapshot(640, 200L)
-                        }
-                        val cached = cachedCanvasSnapshot.get()
-                        val chosen = when {
-                            liveCanvas?.jpegBytes?.isNotEmpty() == true -> liveCanvas
-                            cached?.jpegBytes?.isNotEmpty() == true -> cached.copy(
-                                error = listOfNotNull(liveCanvas?.error, "cached_at_heartbeat").joinToString("; "),
-                            )
-                            liveCanvas != null -> liveCanvas
-                            else -> CanvasFrameSnapshot(
-                                jpegBytes = null,
-                                width = 0,
-                                height = 0,
-                                source = "none",
-                                blackRatio = -1f,
-                                meanLuma = -1f,
-                                captureMs = 0L,
-                                error = "process_exited_before_capture",
-                            )
+                        val preExit = preExitCanvasSnapshot.get()?.takeIf { it.jpegBytes?.isNotEmpty() == true }
+                        val chosen = if (preExit != null) {
+                            preExit
+                        } else {
+                            val liveCanvas = runBoundedCanvasCapture(220L) {
+                                surfaceHost.captureCanvasSnapshot(640, 200L)
+                            }
+                            val cached = cachedCanvasSnapshot.get()
+                            when {
+                                liveCanvas?.jpegBytes?.isNotEmpty() == true -> liveCanvas
+                                cached?.jpegBytes?.isNotEmpty() == true -> cached.copy(
+                                    error = listOfNotNull(liveCanvas?.error, "cached_at_heartbeat").joinToString("; "),
+                                )
+                                liveCanvas != null -> liveCanvas
+                                else -> CanvasFrameSnapshot(
+                                    jpegBytes = null,
+                                    width = 0,
+                                    height = 0,
+                                    source = "none",
+                                    blackRatio = -1f,
+                                    meanLuma = -1f,
+                                    captureMs = 0L,
+                                    error = "process_exited_before_capture",
+                                )
+                            }
                         }
                         lastCanvasSnapshot.compareAndSet(null, chosen)
                     }
@@ -1459,6 +1560,8 @@ class ShioriLaunchOrchestrator(
                     userStopped = userStopped,
                     exitCode = exitCode ?: -1,
                 )
+                runtimeStatusAtExit.compareAndSet(null, runCatching { runtimeManager.getStatus() }.getOrNull())
+                prefixGenerationAtExit.compareAndSet(-1L, currentPrefixGeneration())
                 releaseResources(prepared.signature.takeIf { keep })
                 // Headless Wine services may inherit the pipe. Their silence must not stall
                 // teardown; any queued output is still written before the timing footer.
@@ -1498,12 +1601,22 @@ class ShioriLaunchOrchestrator(
                     writer.flush()
 
                     val lineTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
-                    val heartbeatMilestonesMs = longArrayOf(5_000L, 15_000L, 30_000L)
                     var nextHeartbeatIdx = 0
+                    var postFirstWindowSnapshotDone = false
                     var lastFlushMs = System.currentTimeMillis()
                     var linesSinceFlush = 0
                     var finishedStreamWhileAliveAt = 0L
                     var callbackErrorLogged = false
+
+                    fun updateCachedCanvasSnapshot(candidate: CanvasFrameSnapshot?) {
+                        if (candidate == null || candidate.jpegBytes?.isNotEmpty() != true) return
+                        val prev = cachedCanvasSnapshot.get()
+                        val prevIsValidGl = prev != null && prev.source == "gl" && prev.jpegBytes?.isNotEmpty() == true
+                        if (prevIsValidGl && candidate.source != "gl") return
+                        cachedCanvasSnapshot.set(candidate)
+                        cachedCanvasCapturedAtNanos.set(System.nanoTime())
+                    }
+
                     while (true) {
                         val record = lines.poll(100, TimeUnit.MILLISECONDS)
                         if (record != null) {
@@ -1526,11 +1639,37 @@ class ShioriLaunchOrchestrator(
                         }
 
                         if (!resourcesReleased) {
-                            if (request.verboseDiagnostics && nextHeartbeatIdx < heartbeatMilestonesMs.size) {
+                            if (request.verboseDiagnostics && !postFirstWindowSnapshotDone) {
+                                val firstWinNanos = firstVisibleGameWindowNanos.get()
+                                if (firstWinNanos != 0L && msSince(firstWinNanos) >= 2_000L) {
+                                    postFirstWindowSnapshotDone = true
+                                    val started = launchStartNanos.get()
+                                    val elapsedMs = if (started != 0L) msSince(started) else 0L
+                                    val (focusWinId, mappedWindows) = readX11HeartbeatSummary(xServer)
+                                    val visibleGame = runCatching { hasVisibleGameWindowBounded(xServer, 80L) }.getOrDefault(false)
+                                    val heartbeat = "session=$shortId t=firstWin+2s elapsedMs=$elapsedMs procAlive=${process.isAlive} " +
+                                        "firstStdoutMs=${firstStdoutMs.get()} firstWindowMapMs=${firstWindowMapMs.get()} " +
+                                        "hasVisibleGame=$visibleGame focusWinId=$focusWinId mappedWindows=$mappedWindows"
+                                    XServerTelemetry.logForSession(shortId, "Heartbeat", heartbeat)
+                                    LauncherLogger.info(logsDir, "Heartbeat", heartbeat)
+                                    if (visibleGame) {
+                                        runCatching { xServer.dumpWindowTreeAndFocusBounded(80L) }
+                                            .getOrNull()
+                                            ?.takeIf { it.isNotBlank() && !it.startsWith("# x11_window_tree_timeout") }
+                                            ?.let { cachedX11WindowTree.set(it) }
+                                        updateCachedCanvasSnapshot(
+                                            runBoundedCanvasCapture(220L) {
+                                                surfaceHost.captureCanvasSnapshot(640, 200L)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            if (request.verboseDiagnostics && nextHeartbeatIdx < HEARTBEAT_MILESTONES_MS.size) {
                                 val started = launchStartNanos.get()
                                 val elapsedMs = if (started != 0L) msSince(started) else 0L
-                                if (elapsedMs >= heartbeatMilestonesMs[nextHeartbeatIdx]) {
-                                    val sec = heartbeatMilestonesMs[nextHeartbeatIdx] / 1_000L
+                                if (elapsedMs >= HEARTBEAT_MILESTONES_MS[nextHeartbeatIdx]) {
+                                    val sec = HEARTBEAT_MILESTONES_MS[nextHeartbeatIdx] / 1_000L
                                     nextHeartbeatIdx++
                                     val (focusWinId, mappedWindows) = readX11HeartbeatSummary(xServer)
                                     val visibleGame = runCatching { hasVisibleGameWindowBounded(xServer, 80L) }.getOrDefault(false)
@@ -1544,10 +1683,11 @@ class ShioriLaunchOrchestrator(
                                             .getOrNull()
                                             ?.takeIf { it.isNotBlank() && !it.startsWith("# x11_window_tree_timeout") }
                                             ?.let { cachedX11WindowTree.set(it) }
-                                        runBoundedCanvasCapture(220L) {
-                                            surfaceHost.captureCanvasSnapshot(640, 200L)
-                                        }?.takeIf { it.jpegBytes?.isNotEmpty() == true }
-                                            ?.let { cachedCanvasSnapshot.set(it) }
+                                        updateCachedCanvasSnapshot(
+                                            runBoundedCanvasCapture(220L) {
+                                                surfaceHost.captureCanvasSnapshot(640, 200L)
+                                            },
+                                        )
                                     }
                                 }
                             }
@@ -1648,6 +1788,8 @@ class ShioriLaunchOrchestrator(
                         lastCanvasSnapshot = lastCanvasSnapshot.get(),
                         lastX11WindowTree = lastX11WindowTree.get(),
                         lastThreadSnapshot = hangSnapshot.get(),
+                        runtimeStatusAtExit = runtimeStatusAtExit.get(),
+                        prefixGenerationAtExit = prefixGenerationAtExit.get(),
                     ),
                 )
             }
@@ -1711,16 +1853,21 @@ class ShioriLaunchOrchestrator(
                         lastX11WindowTree.compareAndSet(null, tree)
                         XServerTelemetry.logForSession(shortId, "X11Tree", "\n$tree")
                     }
-                    val liveCanvas = runBoundedCanvasCapture(260L) {
-                        surfaceHost.captureCanvasSnapshot(640, 240L)
-                    }
-                    val cached = cachedCanvasSnapshot.get()
-                    val chosenCanvas = when {
-                        liveCanvas?.jpegBytes?.isNotEmpty() == true -> liveCanvas
-                        cached?.jpegBytes?.isNotEmpty() == true -> cached.copy(
-                            error = listOfNotNull(liveCanvas?.error, "cached_at_heartbeat").joinToString("; "),
-                        )
-                        else -> liveCanvas
+                    val preExit = preExitCanvasSnapshot.get()?.takeIf { it.jpegBytes?.isNotEmpty() == true }
+                    val chosenCanvas = if (preExit != null) {
+                        preExit
+                    } else {
+                        val liveCanvas = runBoundedCanvasCapture(260L) {
+                            surfaceHost.captureCanvasSnapshot(640, 240L)
+                        }
+                        val cached = cachedCanvasSnapshot.get()
+                        when {
+                            liveCanvas?.jpegBytes?.isNotEmpty() == true -> liveCanvas
+                            cached?.jpegBytes?.isNotEmpty() == true -> cached.copy(
+                                error = listOfNotNull(liveCanvas?.error, "cached_at_heartbeat").joinToString("; "),
+                            )
+                            else -> liveCanvas
+                        }
                     }
                     if (chosenCanvas != null) {
                         lastCanvasSnapshot.compareAndSet(null, chosenCanvas)
@@ -1741,6 +1888,23 @@ class ShioriLaunchOrchestrator(
                 LauncherLogger.info(logsDir, "Session", "stopGracefully session=$shortId reason=$reason")
                 XServerTelemetry.logForSession(shortId, "Session", "stopGracefully session=$shortId reason=$reason")
                 terminateProcessBounded(process, logsDir, "stopGracefully:$reason:$shortId")
+            }
+
+            override fun prepareExitCanvasBeforeSurfaceDetach(timeoutMs: Long) {
+                if (sessionClosed.get() || !request.verboseDiagnostics || preExitCanvasSnapshot.get() != null) return
+                val cached = cachedCanvasSnapshot.get()
+                if (shouldReuseRecentGlCanvas(cached, cachedCanvasCapturedAtNanos.get(), System.nanoTime())) {
+                    preExitCanvasSnapshot.compareAndSet(null, cached)
+                    return
+                }
+                val budgetMs = timeoutMs.coerceIn(30L, 150L)
+                val innerBudgetMs = (budgetMs - 10L).coerceIn(30L, 140L)
+                val snap = runBoundedCanvasCapture(budgetMs) {
+                    surfaceHost.captureCanvasSnapshot(640, innerBudgetMs)
+                }
+                if (snap?.jpegBytes?.isNotEmpty() == true) {
+                    preExitCanvasSnapshot.compareAndSet(null, snap)
+                }
             }
 
             override fun captureLiveSnapshotReadOnly(includeCanvas: Boolean): LiveSessionSnapshot? {
@@ -1905,6 +2069,7 @@ class ShioriLaunchOrchestrator(
         }
         try {
             withContext(Dispatchers.IO) { reclaimIdleWine(reason) }
+            recordPrefixMutation()
             return block()
         } finally {
             releaseMaintenanceSlot()
