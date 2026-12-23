@@ -349,5 +349,6 @@ Apache License
 - Adreno Vulkan Wrapper & Mesa Zink OpenGL libs (MIT, Winlator-CMOD commit 26f65e9)
 - cnc-ddraw 7.1.0.0 (MIT, FunkyFr3sh/cnc-ddraw)
 - DXVK 1.11.1-sarek & DXVK 2.4.1 (zlib, pythonlover02/DXVK-Sarek & doitsujin/dxvk)
+- Mesa Turnip Vulkan Driver 26.08.28 (MIT, Mesa3D / The412Banner/winlator-contents Rutabaga-26.08.28.zip)
 
 Exact pinned source URLs and SHA-256 digests are listed in THIRD_PARTY_NOTICES.md.

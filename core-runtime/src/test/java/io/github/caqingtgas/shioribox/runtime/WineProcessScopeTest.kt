@@ -247,7 +247,7 @@ class WineProcessScopeTest {
         val base = temp.newFolder("container")
         val proc = temp.newFolder("proc")
         val container = WineContainer(true, File(base, "wine"), File(base, "fs"), base)
-        val game = fakeProcess(proc, 20, 105, "D:\\Download\\KituKituHole\\KituKituHole.exe")
+        val game = fakeProcess(proc, 20, 105, "D:\\Download\\SampleUnity64\\SampleUnity64.exe")
         File(game, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
         File(game, "maps").writeText(
             "7000100000-7000200000 r-xp 00001000 00:00 0 /opt/proton/lib/wine/aarch64-unix/ntdll.so\n"
@@ -255,7 +255,7 @@ class WineProcessScopeTest {
         val taskDir = File(game, "task").apply { mkdirs() }
         for (row in listOf(
             listOf("20", "IdleWorker", "S", "0", "0", "do_sys_poll"),
-            listOf("21", "KituKituHole.ex", "R", "511", "1581", "do_sys_poll"),
+            listOf("21", "SampleUnity64.e", "R", "511", "1581", "do_sys_poll"),
             listOf("22", "PreemptedSpin", "R", "200", "300", "0"),
             listOf("23", "ActiveUser", "R", "150", "100", "0"),
         )) {
@@ -268,7 +268,7 @@ class WineProcessScopeTest {
             when (tid) {
                 "21" -> {
                     File(td, "syscall").writeText("73 0x7f123400 0x1 0x0 0x0 0x0 0x0 0x7ff000 0x7000104abc\n")
-                    File(td, "status").writeText("Name:\tKituKituHole.ex\nvoluntary_ctxt_switches:\t91234\nnonvoluntary_ctxt_switches:\t420\n")
+                    File(td, "status").writeText("Name:\tSampleUnity64.e\nvoluntary_ctxt_switches:\t91234\nnonvoluntary_ctxt_switches:\t420\n")
                 }
                 "22" -> File(td, "syscall").writeText("-1 0x7ffcf52115d0 0x7000104abc\n")
                 "23" -> File(td, "syscall").writeText("running\n")
@@ -285,7 +285,7 @@ class WineProcessScopeTest {
         val snap = scope.captureLiveThreadSnapshot(maxProcesses = 2, maxThreadsPerProcess = 3, sampleDeltaMs = 15L)
         assertTrue(snap.indexOf("PID=20 role=game") < snap.indexOf("PID=12 role=server"))
         // Hot threads sorted descending; 9-token syscall, 3-token `-1 sp pc`, `running`, and HotDelta all formatted cleanly.
-        assertTrue(snap.contains("tid=21 [KituKituHole.ex] state=R utime=511 stime=1581 wchan=do_sys_poll sys=73(0x7f123400,0x1) pc=ntdll.so+0x5abc cs=91234/420"))
+        assertTrue(snap.contains("tid=21 [SampleUnity64.e] state=R utime=511 stime=1581 wchan=do_sys_poll sys=73(0x7f123400,0x1) pc=ntdll.so+0x5abc cs=91234/420"))
         assertTrue(snap.contains("tid=22 [PreemptedSpin] state=R utime=200 stime=300 wchan=0 sys=-1 pc=ntdll.so+0x5abc"))
         assertTrue(snap.contains("tid=23 [ActiveUser] state=R utime=150 stime=100 wchan=0 sys=running"))
         assertTrue(snap.contains("(+1 more threads)"))

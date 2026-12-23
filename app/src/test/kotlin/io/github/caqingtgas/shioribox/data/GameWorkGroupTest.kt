@@ -10,7 +10,7 @@ class GameWorkGroupTest {
         id: String,
         dir: String,
         exe: String,
-        title: String = "wuxianlianjian",
+        title: String = "SampleStory",
         primary: Boolean = false,
         playSec: Long = 0L,
         lastPlayed: Long = 0L,
@@ -38,18 +38,18 @@ class GameWorkGroupTest {
     fun mergesSameDirectoryVariantsIntoSingleCardAndRespectsPrimary() {
         val orig = entry(
             id = "e1",
-            dir = "/storage/emulated/0/Download/wuxianlianjian",
-            exe = "Mugen.exe",
+            dir = "/storage/emulated/0/Download/SampleStory",
+            exe = "Story.exe",
             primary = false,
             playSec = 120L,
             lastPlayed = 500L,
-            icon = "icons/mugen.png",
+            icon = "icons/story.png",
             label = "原版",
         )
         val chs = entry(
             id = "e2",
-            dir = "/storage/emulated/0/Download/wuxianlianjian",
-            exe = "Mugen_CHS_release1.1.exe",
+            dir = "/storage/emulated/0/Download/SampleStory",
+            exe = "Story_CHS_release1.1.exe",
             primary = true,
             playSec = 91L,
             lastPlayed = 900L,
@@ -58,9 +58,9 @@ class GameWorkGroupTest {
         )
         val other = entry(
             id = "e3",
-            dir = "/storage/emulated/0/Download/chugui",
-            exe = "uwaki.exe",
-            title = "chugui",
+            dir = "/storage/emulated/0/Download/SecondStory",
+            exe = "second.exe",
+            title = "SecondStory",
             playSec = 30L,
             lastPlayed = 200L,
             cover = "cover.png",
@@ -70,16 +70,16 @@ class GameWorkGroupTest {
         assertEquals(2, groups.size)
 
         val first = groups[0]
-        assertEquals("wuxianlianjian", first.title)
+        assertEquals("SampleStory", first.title)
         assertEquals("e2", first.activeEntry.id)
         assertEquals(2, first.variants.size)
         assertEquals(211L, first.totalPlayTimeSeconds)
         assertEquals(900L, first.latestPlayedEpochMs)
-        assertEquals("icons/mugen.png", first.extractedIconPath)
+        assertEquals("icons/story.png", first.extractedIconPath)
         assertNull(first.coverRelativePath)
 
         val second = groups[1]
-        assertEquals("chugui", second.title)
+        assertEquals("SecondStory", second.title)
         assertEquals("cover.png", second.coverRelativePath)
     }
 

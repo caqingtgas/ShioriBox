@@ -403,9 +403,9 @@ class RuntimeConfigTest {
     fun toWindowsDosPathMapsExternalStorageToDriveDAndOthersToDriveZ() {
         val extRoot = File("/storage/emulated/0")
         assertEquals(
-            "D:\\Games\\白昼梦的青椒\\Game Start.exe",
+            "D:\\Games\\星辰物语\\Game Start.exe",
             ShioriLaunchOrchestrator.toWindowsDosPath(
-                File("/storage/emulated/0/Games/白昼梦的青椒/Game Start.exe"),
+                File("/storage/emulated/0/Games/星辰物语/Game Start.exe"),
                 extRoot,
             ),
         )

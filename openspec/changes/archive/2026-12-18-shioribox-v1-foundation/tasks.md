@@ -30,6 +30,6 @@
 - [x] 5.3 清整工作区临时文件，推送开源仓库 `https://github.com/caqingtgas/ShioriBox` 并发布 `v0.1.0` GitHub Release（注：`.github/workflows/android-ci.yml` 已配置并经本地 Ubuntu 24.04 等效验真，云端 Actions Runner 因账号计费状态锁定未调度，解除后可直接重跑）
 
 ## 6. 真机验收清单（已在骁龙 8s Gen 3 / Adreno 735 / Android 16 真机完成 v0.1.0 → v0.1.5 闭环验真）
-- [x] 6.1 从 `/srv/inbox/` 与 GitHub Release 侧载安装 `ShioriBox` APK 至 vivo V2352A（Snapdragon 8s Gen 3 / Adreno 735 / Android 16），完成一键在线拉取与黄金容器底座初始化
-- [x] 6.2 实测 5 款本地视觉小说（`wuxianlianjian` 原版 `Mugen.exe` 与 88.7 MB EVB 汉化版 `Mugen_CHS_release1.1.exe`、`jieticharuxinshu` `onsPC.exe`、`AS.exe`、`chugui` Tyrano/Electron、`KituKituHole` Unity x64）：`Mugen.exe`、`Mugen_CHS_release1.1.exe`、`onsPC.exe` 均已真机出画、出声、简中/日区正常显示并持续游玩（`chugui` 已过 `MIT-SHM` 建窗绘帧，`AS.exe` 正常退出码 `0`）
+- [x] 6.1 从预览发行包与 GitHub Release 侧载安装 `ShioriBox` APK 至骁龙 8s Gen 3 / Adreno 735 / Android 16 实测手机，完成一键在线拉取与黄金容器底座初始化
+- [x] 6.2 实测 5 类本地视觉小说样本（LC-ScriptEngine 日文原版与 88.7 MB EVB 汉化加壳版、ONScripter 样本、老光盘验证样本、Tyrano/Electron 样本、64 位 Unity 样本）：经典 2D 原版/EVB 汉化版与 ONScripter 样本均已真机出画、出声、简中/日区正常显示并持续游玩（Tyrano/Electron 样本已过 `MIT-SHM` 建窗绘帧，老光盘样本正常退出码 `0`）
 - [x] 6.3 通过 App 内按会话 X-Ray 诊断包回传完成 `v0.1.1 → v0.1.5` 五轮真机迭代修复，并定位下一轮基线后大推进焦点（Direct Touch 点击按压时长/灵敏度、Unity DXVK `dxgi.dll` 回退、Electron 离屏合成、汉化 EXE 文件名自动优先 `ZH_CN` 与窗口画幅自适应）

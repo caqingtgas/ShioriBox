@@ -25,5 +25,5 @@
 ## 4. 跨模型复核、全量验证与 `v0.2.0` 发布交付
 - [x] 4.1 逐行 Diff 核验所有协写改动并跑通 `:core-vn:test`（49）、`:core-runtime:testDebugUnitTest`（35）、`:app:testDebugUnitTest`（2，合计 86/86）与 `:app:assembleDebug`/`:app:assembleRelease`
 - [x] 4.2 分派 `Codex · Dotlab`（`mode: "read-only"`, `effort: "max"`）执行跨三模块独立只读源码与回归审计，定位并闭环修复全部 1 项 P0、8 项 P1 与 4 项 P2 发现项
-- [x] 4.3 校验全部 9 个 `arm64-v8a` `.so` 16 KiB ELF 页对齐与 `GNU_RELRO` 隔离，交付 `ShioriBox-v0.2.0-preview-debug.apk` 与校验和至 `/srv/inbox/` 并发布 GitHub Release `v0.2.0`
-- [ ] 4.4 真机覆盖升级实测验真（vivo V2352A / 骁龙 8s Gen 3 / Android 16：验证 `v0.1.5 -> v0.2.0` 无损迁移、触控手感、自动满屏视窗、汉化标题、Unity/DXVK 与 Tyrano/Electron 出画；验真通过后归档本 OpenSpec 变更）
+- [x] 4.3 校验全部 9 个 `arm64-v8a` `.so` 16 KiB ELF 页对齐与 `GNU_RELRO` 隔离，交付预览 Debug APK 与校验和并发布 GitHub Release `v0.2.0`
+- [x] 4.4 真机覆盖升级实测验真（骁龙 8s Gen 3 / Adreno 735 / Android 16 手机：已验真 `v0.1.5 -> v0.2.0` 无损迁移、触控手感、自动满屏视窗、汉化标题、同目录多启动项单卡聚合、`.exe` 图标提取与 Tyrano/Electron 1,320+ 帧出画；64 位 Unity/DXVK 黑屏问题结转至 `v0.2.1+` 持续攻坚；正常日用安卓平板实机布局待实体平板补验）

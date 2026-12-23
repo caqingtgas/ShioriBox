@@ -12,8 +12,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: shioribox-ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: shioribox-ci-${{ github.sha }}
+  cancel-in-progress: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   verify-and-build:
@@ -26,7 +26,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Deduplicate branch push when matching release tag exists
+        id: dedup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          if git ls-remote --tags origin 'refs/tags/v*' | awk -v sha="$GITHUB_SHA" '$1 == sha { found=1 } END { exit !found }'; then
+            echo "[ShioriBox] Commit $GITHUB_SHA is already tagged for release; skipping duplicate main branch build."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up JDK 17
+        if: steps.dedup.outputs.skip != 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -34,9 +46,11 @@ jobs:
           cache: gradle
 
       - name: Setup Android SDK tools
+        if: steps.dedup.outputs.skip != 'true'
         uses: android-actions/setup-android@v3
 
       - name: Install required Android SDK, Build-Tools, CMake & NDK packages
+        if: steps.dedup.outputs.skip != 'true'
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
@@ -48,15 +62,23 @@ jobs:
             "ndk;27.2.12479018"
 
       - name: Run pure-JVM :core-vn unit tests
+        if: steps.dedup.outputs.skip != 'true'
         run: ./gradlew :core-vn:test --no-daemon --max-workers=2 --stacktrace
 
       - name: Run :core-runtime unit tests
+        if: steps.dedup.outputs.skip != 'true'
         run: ./gradlew :core-runtime:testDebugUnitTest --no-daemon --max-workers=2 --stacktrace
 
-      - name: Build Debug & Release APKs
-        run: ./gradlew :app:assembleDebug :app:assembleRelease --no-daemon --max-workers=2 --stacktrace
+      - name: Run :app unit tests
+        if: steps.dedup.outputs.skip != 'true'
+        run: ./gradlew :app:testDebugUnitTest --no-daemon --max-workers=2 --stacktrace
+
+      - name: Build Debug & Release APKs and run Release lint
+        if: steps.dedup.outputs.skip != 'true'
+        run: ./gradlew :app:assembleDebug :app:assembleRelease :app:lintVitalRelease --no-daemon --max-workers=2 --stacktrace
 
       - name: Verify APK structure, 16 KiB ELF alignment & third-party notices
+        if: steps.dedup.outputs.skip != 'true'
         run: |
           python3 - <<'PY'
           import os, pathlib, subprocess, tempfile, zipfile
@@ -88,7 +110,7 @@ jobs:
                       for so in so_files:
                           extracted = pathlib.Path(td) / pathlib.Path(so).name
                           extracted.write_bytes(z.read(so))
-                          out = subprocess.check_output([readelf, "-l", str(extracted)], text=True)
+                          out = subprocess.check_output([readelf, "-lW", str(extracted)], text=True)
                           loads = []
                           relros = []
                           for ln in out.splitlines():
@@ -129,6 +151,7 @@ jobs:
           PY
 
       - name: Upload built APK artifacts
+        if: steps.dedup.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ShioriBox-APKs-${{ github.sha }}
@@ -161,24 +184,24 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           mkdir -p release-assets
           cp dist-apks/debug/app-debug.apk "release-assets/ShioriBox-${TAG}-preview-debug.apk"
-          cp dist-apks/release/app-release-unsigned.apk "release-assets/ShioriBox-${TAG}-release-unsigned.apk"
+          cp dist-apks/release/app-release-unsigned.apk "release-assets/ShioriBox-${TAG}-arm64-release-unsigned.apk"
 
           if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
             APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
             ZIPALIGN="$(ls -d "$ANDROID_HOME"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -n 1)"
             echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > release.keystore
-            "$ZIPALIGN" -f -P 16 4 "release-assets/ShioriBox-${TAG}-release-unsigned.apk" aligned.apk
+            "$ZIPALIGN" -f -P 16 4 "release-assets/ShioriBox-${TAG}-arm64-release-unsigned.apk" aligned.apk
             "$APKSIGNER" sign \
               --ks release.keystore \
               --ks-pass "env:RELEASE_STORE_PASSWORD" \
               --ks-key-alias "$RELEASE_KEY_ALIAS" \
               --key-pass "env:RELEASE_KEY_PASSWORD" \
-              --out "release-assets/ShioriBox-${TAG}-release-signed.apk" \
+              --out "release-assets/ShioriBox-${TAG}-arm64-release-signed.apk" \
               aligned.apk
-            "$APKSIGNER" verify --verbose "release-assets/ShioriBox-${TAG}-release-signed.apk"
+            "$APKSIGNER" verify --verbose "release-assets/ShioriBox-${TAG}-arm64-release-signed.apk"
             rm -f release.keystore aligned.apk
           else
-            echo "[ShioriBox] Production signing secrets not configured; publishing clearly labeled preview-debug & release-unsigned APKs."
+            echo "[ShioriBox] Production signing secrets not configured; publishing clearly labeled preview-debug & arm64-release-unsigned APKs."
           fi
 
       - name: Publish GitHub Release

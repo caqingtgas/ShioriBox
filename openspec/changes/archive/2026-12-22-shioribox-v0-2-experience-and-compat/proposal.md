@@ -1,10 +1,10 @@
 # Proposal: ShioriBox v0.2.0 体验跃升与现代引擎兼容大推进
 
 ## 背景与问题
-在 `v0.1.5` 真机基线（vivo V2352A · Snapdragon 8s Gen 3 · Adreno 735 · Android 16）验真后，经典 2D 引擎（含 EVB 汉化加壳）已稳定可玩，但距离“手指一碰就跟手、画面满屏精致、现代引擎稳出画、书架与存档顺手”仍存在五项明确短板：
+在 `v0.1.5` 真机基线（骁龙 8s Gen 3 · Adreno 735 · Android 16 手机）验真后，经典 2D 引擎（含 EVB 汉化加壳）已稳定可玩，但距离“手指一碰就跟手、画面满屏精致、现代引擎稳出画、书架与存档顺手”仍存在五项明确短板：
 1. **直接触控迟钝**：左键/右键按下与抬起在 0ms 内瞬发，导致 30/60Hz 游戏主循环频繁漏检；轻点允许移动阈值写死 36 像素（高分屏仅 ~2mm），自然轻点常被丢弃；手指落屏不提前悬停。
 2. **小窗老游戏未自动填满屏幕**：`640×480`、`800×600` 游戏默认按原始尺寸缩在较大画布内，手机与平板观看体验受限，且误点画面外区域不推进剧情。
-3. **汉化启动程序标题栏乱码**：同目录中以日文文件为主时，类似 `Mugen_CHS_release1.1.exe` 的汉化启动程序仍被自动推荐 `JA_JP`，导致 Win32 ANSI 窗口标题栏按 Shift-JIS 解析乱码。
+3. **汉化启动程序标题栏乱码**：同目录中以日文文件为主时，类似 `Game_CHS_release1.1.exe` 的汉化启动程序仍被自动推荐 `JA_JP`，导致 Win32 ANSI 窗口标题栏按 Shift-JIS 解析乱码。
 4. **现代引擎出画障碍**：
    - Unity 64 位 + DXVK 2.4.1 场景下未写 `user.reg` `[Software\Wine\DllOverrides]` 且仅用 `dxgi=n,b`，同时 `tryStageDxvkComponent` 未兼容 `system32`/`syswow64` 目录布局，引发 `dxgi.dll` 回退 Wine 内置版导致 `CreateSwapChainForHwnd` 报错；
    - Electron / TyranoScript（Chromium）默认启用独立 GPU 进程走 WGL → Mesa Zink 时触发 `GLXPixmap` 离屏绘制并遭遇 `VK_ERROR_DEVICE_LOST` 断言崩溃，同时 X11 `CopyArea` 严格拒绝 24↔32 位色深互通。

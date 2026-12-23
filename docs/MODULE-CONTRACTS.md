@@ -1,6 +1,8 @@
-# ShioriBox（栞匣）模块接口契约（v1 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v2 冻结基线）
 
-本文件冻结 `:core-vn`、`:core-runtime` 与 `:app` 三个 Gradle 模块之间的公开包名、数据模型与函数签名，确保多执行者并行实施时零接口漂移、零合并冲突。
+- **状态**：`v2` 已冻结生效（替代 2026-12-18 `v1` 基线）
+- **基线锚点**：`v0.2.8 @ main/e695446`（2026-12-22）
+- **覆盖范围**：`:core-vn`（纯 JVM Kotlin，61 项单测）、`:core-runtime`（Android Library + NDK，80 项单测）、`:app`（Compose + Room v3，2 项单测）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
 
@@ -11,10 +13,6 @@
 ### 1.1 `model` — 核心共享枚举与值对象 (`io.github.caqingtgas.shioribox.core.model`)
 
 ```kotlin
-package io.github.caqingtgas.shioribox.core.model
-
-import kotlinx.serialization.Serializable
-
 @Serializable
 enum class GameLocale(
     val unixLocale: String,
@@ -32,45 +30,12 @@ enum class GameLocale(
     EN_US("en_US.UTF-8", 1252, 437, "0409", "Noto Sans CJK SC", "en", "西文 (CP1252)")
 }
 
-@Serializable
-enum class PeArchitecture { X86_32, X86_64, ARM64, UNKNOWN }
-
-@Serializable
-enum class RendererBackend(val id: String, val displayNameZh: String) {
-    CNC_DDRAW("cnc-ddraw", "cnc-ddraw（经典 2D 兼容）"),
-    WINED3D("wined3d", "WineD3D（稳态默认）"),
-    DXVK_SAREK("dxvk-1.11.1-sarek", "DXVK Sarek（Adreno 6xx 优化）"),
-    DXVK_MODERN("dxvk-2.4.1", "DXVK 2.4+（现代 DX9–11）")
-}
-
-@Serializable
-enum class VulkanDriverMode(val id: String, val displayNameZh: String) {
-    AUTO("auto", "自动匹配"),
-    TURNIP("turnip", "Mesa Turnip（骁龙开源驱动）"),
-    SYSTEM("system", "系统原生 Adreno 驱动")
-}
-
-@Serializable
-enum class WineRuntimeMode(val id: String, val displayNameZh: String) {
-    WOW64_BOX64("wow64-box64", "Wine x86_64 WoW64 + Box64（32 位稳态首选）"),
-    ARM64EC_FEX("arm64ec-fex", "Proton ARM64EC + FEX/WOWBox64（现代 64 位）")
-}
-
-@Serializable
-enum class TranslatorPreset(val id: String, val displayNameZh: String) {
-    CONSERVATIVE("conservative", "极致稳定（防老引擎闪退）"),
-    COMPATIBILITY("compatibility", "平衡兼容（默认推荐）"),
-    PERFORMANCE("performance", "性能优先")
-}
-
-@Serializable
-enum class AdrenoGeneration {
-    ADRENO_6XX,
-    ADRENO_710_720_732,
-    ADRENO_7XX_TURNIP,
-    ADRENO_8XX,
-    OTHER_GPU
-}
+@Serializable enum class PeArchitecture { X86_32, X86_64, ARM64, UNKNOWN }
+@Serializable enum class RendererBackend(val id: String, val displayNameZh: String) { CNC_DDRAW, WINED3D, DXVK_SAREK, DXVK_MODERN }
+@Serializable enum class VulkanDriverMode(val id: String, val displayNameZh: String) { AUTO, TURNIP, SYSTEM }
+@Serializable enum class WineRuntimeMode(val id: String, val displayNameZh: String) { WOW64_BOX64, ARM64EC_FEX }
+@Serializable enum class TranslatorPreset(val id: String, val displayNameZh: String) { CONSERVATIVE, COMPATIBILITY, PERFORMANCE }
+@Serializable enum class AdrenoGeneration { ADRENO_6XX, ADRENO_710_720_732, ADRENO_7XX_TURNIP, ADRENO_8XX, OTHER_GPU }
 
 @Serializable
 data class PeInspectionResult(
@@ -130,59 +95,93 @@ data class GameInspectionReport(
 )
 ```
 
-### 1.2 `pe` — PE32/PE64 解析器 (`io.github.caqingtgas.shioribox.core.pe`)
+### 1.2 `pe` — PE32/PE64 解析与图标提取 (`io.github.caqingtgas.shioribox.core.pe`)
 - `object PeInspector`:
   - `fun inspect(file: File): PeInspectionResult`
   - `fun inspect(bytes: ByteArray): PeInspectionResult`
+  - `fun isEnigmaVirtualBox(file: File): Boolean`（轻量 COFF 节名检测 `.enigma*`/`enigma1`/`enigma2`，容忍 EVB 虚拟 RVA 重叠）
+  - **架构保留不变量**：当 COFF Machine 与 OptionalHeader 魔数（`0x010b` / `0x020b`）互相校验通过后，若后续节区或导入表校验拒绝封包/补丁二进制，仍保留已验证 `architecture`，同时严格维持 `isValidPe = false`。
+- `data class IconExtractionDiagnostic(val pngBytes: ByteArray?, val reason: String)`
+- `object PeIconExtractor`:
+  - `fun extractBestIconPng(exeFile: File): ByteArray?`
+  - `fun extractBestIconPng(bytes: ByteArray): ByteArray?`
+  - `fun extractBestIconWithDiagnostic(file: File): IconExtractionDiagnostic`（纯 JVM 解析 `.rsrc` `RT_GROUP_ICON`/`RT_ICON`；对内嵌 PNG 校验全部块 CRC32 与首个 IDAT zlib 头，对 1/4/8/24/32bpp DIB 含 `BI_BITFIELDS` 转码 RGBA PNG，兼容 EVB 重叠虚拟段）
 
 ### 1.3 `dll` — 外挂代理 DLL 扫描与覆写合成 (`io.github.caqingtgas.shioribox.core.dll`)
 - `object HookDllScanner`:
-  - `val SAFE_PROXY_WHITELIST: Set<String>`
-  - `val CORE_SYSTEM_BLACKLIST: Set<String>`
+  - `val SAFE_PROXY_WHITELIST: Set<String>`（32 项常见代理库白名单）
+  - `val CORE_SYSTEM_BLACKLIST: Set<String>`（12 项核心系统库 + `api-ms-win-*` / `ext-ms-win-*` 前缀拦截）
   - `fun scanDirectory(gameDir: File): List<HookDllCandidate>`
-  - `fun buildWineDllOverrides(candidates: List<HookDllCandidate>, disabledBaseNames: Set<String> = emptySet(), extraOverrides: Map<String, String> = emptyMap()): String`
+  - `fun buildWineDllOverrides(candidates: List<HookDllCandidate>, disabledBaseNames: Set<String> = emptySet(), extraOverrides: Map<String, String> = emptyMap()): String`（支持单个前导 `*` 全路径覆写键，同时严格拦截核心系统库与用户禁用项）
 
 ### 1.4 `engine` — 引擎指纹、目录体检与骁龙路由 (`io.github.caqingtgas.shioribox.core.engine`)
 - `object EngineFingerprinter`:
   - `fun identify(gameDir: File, pe: PeInspectionResult): EngineMatch`
-  - `fun listSupportedEngineIds(): List<String>` (不少于 22 种)
+  - `fun listSupportedEngineIds(): List<String>`（30 种内置指纹，含 `ai6win`、`kirikiri`、`kirikiri-z`、`artemis`、`bgi`、`siglus`、`catsystem2`、`qlie`、`yu-ris`、`unity`、`tyrano`、`rpg-maker-*` 等）
+  - `fun isChromiumBasedEngine(engineId: String, gameDir: File, pe: PeInspectionResult? = null): Boolean`（覆盖 `tyrano`/`rpg-maker-mv`/`rpg-maker-mz` 及 7 项 Chromium/NW.js/Electron 文件标记，不穿越符号链接）
 - `object AdrenoPresetRouter`:
   - `fun detectAdrenoGeneration(gpuRenderer: String?): AdrenoGeneration`
-  - `fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?): LaunchPreset`
+  - `@JvmOverloads fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?, localeOverride: GameLocale? = null): LaunchPreset`
 - `object GameDirectoryScanner`:
   - `fun discoverExecutables(gameDir: File): List<File>`
+  - `fun discoverPrimaryExecutables(gameDir: File): List<File>`（过滤卸载/配置/乱码配置工具；全为辅助程序时回退完整列表）
+  - `fun deriveDisplayTitle(gameDir: File, fallbackExe: File? = null): String`（对「本篇」「本体」「Disc1」等泛用子目录在非泛用父目录下合成「父目录 · 子目录」）
+  - `fun isRegistryHelper(file: File): Boolean`
+  - `fun findRegistryHelperName(vararg dirs: File): String?`
+  - `fun classifyExecutableLabel(executableFile: File, gameDir: File): String`（返回「注册表工具 / 配置工具 / 启动菜单 / 汉化版 / 繁中版 / 日文版 / 英文版 / 封包版 / 原版 / 主程序 / 备用启动」）
   - `fun inspectGame(gameDir: File, executableFile: File, gpuRenderer: String? = null): GameInspectionReport`
 
-### 1.5 `locale` — CJK 字体映射、`fonts.conf` 与 Wine 注册表直写 (`io.github.caqingtgas.shioribox.core.locale`)
+### 1.5 `locale` — 区域识别、CJK 字体映射、`fonts.conf` 与 Wine 注册表直写 (`io.github.caqingtgas.shioribox.core.locale`)
+- `object CjkLocaleDetector`:
+  - `fun detectFromExecutableName(executableName: String): GameLocale?`（基于分隔符与驼峰边界识别显式简/繁/日/英词元与中文短语，含 `chs`/`chn`/`cn`/`cht`/`jp`/`raw` 等，不从父路径或普通英文词误判）
 - `data class WineRegistryEntry(val section: String, val name: String, val value: String, val type: RegValueType = RegValueType.SZ)`
-- `enum class RegValueType { SZ, DWORD, MULTI_SZ }`
+- `enum class RegValueType { SZ, DWORD, MULTI_SZ, DELETE }`
 - `object CjkProfileGenerator`:
   - `const val NOTO_CJK_FILENAME: String = "NotoSansCJK-Regular.ttc"`
   - `fun resolveEffectiveLocale(requested: GameLocale, engineSuggested: GameLocale? = null): GameLocale`
-  - `fun buildFontReplacements(locale: GameLocale): Map<String, String>` (不少于 35 条)
+  - `fun buildFontReplacements(locale: GameLocale): Map<String, String>`（48 条中日繁常见字体别名）
   - `fun buildSystemLinkEntries(locale: GameLocale): Map<String, List<String>>`
   - `fun buildUserRegPatches(locale: GameLocale): List<WineRegistryEntry>`
   - `fun buildSystemRegPatches(locale: GameLocale): List<WineRegistryEntry>`
-  - `fun buildLocaleEnvVars(locale: GameLocale): Map<String, String>` (包含 `VN_WINE_LOCALE`, `LC_ALL`, `LANG`)
+  - `fun buildArm64EcFexPatches(): List<WineRegistryEntry>`（写入 `Software\Microsoft\Wow64\amd64` → `libarm64ecfex.dll` 与 `x86` → `libwow64fex.dll`）
+  - `fun buildWow64DefaultPatches(): List<WineRegistryEntry>`（删除 `amd64` FEX 默认项并恢复 `x86` → `wow64cpu.dll`）
+  - `fun buildVirtualCdRomPatches(mountCdRom: Boolean): List<WineRegistryEntry>`（写/删 `Software\Wine\Drives` `"e:"="cdrom"`）
+  - `fun buildOfflineServiceTrimPatches(): List<WineRegistryEntry>`（6 项离线非必需服务设 `Start=dword:00000003`）
+  - `fun buildLocaleEnvVars(locale: GameLocale): Map<String, String>`（`VN_WINE_LOCALE`、`LC_ALL`、`LANG`）
 - `object FontConfigGenerator`:
-  - `fun generateFontsConf(wineFontsDir: String, extraFontDirs: List<String>, cacheDir: String, locale: GameLocale): String`
+  - `@JvmOverloads fun generateFontsConf(wineFontsDir: String, extraFontDirs: List<String>, cacheDir: String, locale: GameLocale, includeSystemFonts: Boolean = false): String`（默认排除 `/system/fonts`）
 - `object WineRegistryPatcher`:
-  - `fun patchContent(existingContent: String, patches: List<WineRegistryEntry>): String`
-  - `fun patchFile(regFile: File, patches: List<WineRegistryEntry>)`
+  - `fun patchContent(existingContent: String, patches: List<WineRegistryEntry>): String`（线性 $O(N)$ 分行、保留 `#time`/`#class` 与原行尾符、支持 `DELETE` 与多行 `hex(...)` 续行）
+  - `fun patchFile(regFile: File, patches: List<WineRegistryEntry>)`（拒绝符号链接、内容无变化不落盘、同目录临时文件原子替换）
 
-### 1.6 `doctor` — 人话化闪退诊断与脱敏打包 (`io.github.caqingtgas.shioribox.core.doctor`)
+### 1.6 `doctor` — 人话化闪退诊断与诊断包构建 (`io.github.caqingtgas.shioribox.core.doctor`)
 - `@Serializable enum class RepairActionType { SWITCH_LOCALE_JP, SWITCH_LOCALE_ZH_CN, ENABLE_HOOK_DLLS, ENABLE_VIDEO_SAFE_MODE, SWITCH_RENDERER_WINED3D, SWITCH_DRIVER_SYSTEM, SWITCH_WINE_WOW64_BOX64, INSTALL_VC_REDIST, EXPORT_DIAGNOSTIC_BUNDLE }`
 - `@Serializable enum class DiagnosisSeverity { CRITICAL, HIGH, MEDIUM, INFO }`
 - `@Serializable data class DiagnosticFinding(val ruleId: String, val severity: DiagnosisSeverity, val titleZh: String, val explanationZh: String, val actionLabelZh: String, val actionType: RepairActionType, val matchedEvidence: String)`
-- `@Serializable data class CrashContext(val exitCode: Int, val runDurationMs: Long, val activeLocale: GameLocale, val wineRuntime: WineRuntimeMode, val renderer: RendererBackend, val videoSafeMode: Boolean, val detectedDisabledHookDlls: List<String> = emptyList())`
+- `@Serializable data class CrashContext`:
+  ```kotlin
+  data class CrashContext(
+      val exitCode: Int,
+      val runDurationMs: Long,
+      val activeLocale: GameLocale,
+      val wineRuntime: WineRuntimeMode,
+      val renderer: RendererBackend,
+      val videoSafeMode: Boolean,
+      val detectedDisabledHookDlls: List<String> = emptyList(),
+      val terminatedByUser: Boolean = false,
+      val detectedRegistryTool: String? = null,
+      val isRegistryHelper: Boolean = false,
+  )
+  ```
 - `object CrashDoctorEngine`:
-  - `fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding>`
+  - `fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding>`（`terminatedByUser == true` 返回空；覆盖 `wine-prefix-incomplete`、`enigma-virtual-box`、`missing-vc-redist`、`missing-d3dx9`、`disabled-hook-dlls`、`op-video-decode`、`locale-or-path`、`dxgi-dxvk-mismatch`、`zink-device-lost`、`vulkan-null-pnext`、`unity-dxvk-blackscreen`、`cdrom-missing`、`graphics-init`、`x86-translation`、`missing-import-dll`、`registry-recovery-tool`、`early-exit`，以及批处理注册表工具已正常执行 `regedit.exe`/`reg.exe` 时的免误报逻辑）
   - `fun scrubSensitivePaths(logText: String, gameDirPath: String? = null): String`
 - `object DiagnosticBundleBuilder`:
   - `const val MAX_TOTAL_LOG_BYTES: Long = 32L * 1024L * 1024L`
   - `const val MAX_RETENTION_DAYS: Int = 7`
+  - 内部保序上限：`MAX_EXPORTED_LOGS = 64`、单日志尾部截断 `4 MiB`、元数据上限 `128 KiB`
   - `fun enforceLogQuota(logsDir: File, nowEpochMs: Long = System.currentTimeMillis())`
-  - `fun createSanitizedZip(outputZip: File, sessionId: String, metadataJson: String, rawLogs: Map<String, String>, gameDirPath: String? = null)`
+  - `fun createSanitizedZip(outputZip: File, sessionId: String, metadataJson: String, rawLogs: Map<String, String>, gameDirPath: String? = null, sanitizePaths: Boolean = true)`（`sanitizePaths = false` 供完整调试模式保留原始文件名与路径）
 
 ### 1.7 `saves` — 跨设备存档定位与 `.vnsave.zip` (`io.github.caqingtgas.shioribox.core.saves`)
 - `@Serializable enum class SaveRootType { GAME_DIR, APPDATA_ROAMING, APPDATA_LOCAL, DOCUMENTS, SAVED_GAMES }`
@@ -191,15 +190,15 @@ data class GameInspectionReport(
 - `@Serializable data class SaveArchiveEntry(val rootType: SaveRootType, val relativePath: String, val sizeBytes: Long, val sha256: String)`
 - `object SaveLocator`:
   - `fun locateSaves(gameDir: File, winePrefixDriveC: File, wineUser: String = "xuser", extraHints: List<String> = emptyList()): List<SaveLocationSummary>`
-- `object SaveArchiveManager`:
+- `object SaveArchiveManager`（格式 `shioribox-save-v1`）:
   - `fun exportZip(outputZip: File, gameId: String, gameTitle: String, sourceDevice: String, locations: List<SaveLocationSummary>, rootDirs: Map<SaveRootType, File>): SaveArchiveManifest`
-  - `fun importZip(inputZip: File, targetRootDirs: Map<SaveRootType, File>, backupDir: File): SaveArchiveManifest` (防 Zip Slip 路径穿越 + 写前自动备份)
+  - `fun importZip(inputZip: File, targetRootDirs: Map<SaveRootType, File>, backupDir: File): SaveArchiveManifest`（防 Zip Slip、防符号链接、SHA-256 强校验、写前带时间戳备份与失败回滚）
 
 ### 1.8 `manifest` — 运行时底座包清单与强校验 (`io.github.caqingtgas.shioribox.core.manifest`)
-- `@Serializable enum class RuntimeComponentType { IMAGEFS, WINE_PROTON, BOX64, WOWBOX64, FEXCORE, FONT_CJK, LAV_FILTERS, DXVK, CNC_DDRAW, TURNIP }`
+- `@Serializable enum class RuntimeComponentType { IMAGEFS, WINE_PROTON, BOX64, WOWBOX64, FEXCORE, FONT_CJK, LAV_FILTERS, GRAPHICS_WRAPPER, DXVK, CNC_DDRAW, TURNIP }`
 - `@Serializable data class RuntimeComponentSpec(val id: String, val type: RuntimeComponentType, val displayNameZh: String, val version: String, val requiredForMvp: Boolean, val urls: List<String>, val expectedSha256: String?, val approxSizeBytes: Long, val licenseSpdx: String, val archiveFormat: String)`
 - `object RuntimeCatalog`:
-  - `fun defaultComponents(): List<RuntimeComponentSpec>`
+  - `fun defaultComponents(): List<RuntimeComponentSpec>`（13 项固定 SHA-256 开源组件：7 项必装 `bionic-imagefs` / `proton-10.0-4-x86_64` / `box64-0.4.4` / `noto-sans-cjk` / `lavfilters-0.79.2-x86` / `vulkan-wrapper` / `mesa-zink-gl`；6 项可选 `proton-wine-11.0-7-arm64ec` / `fexcore-2605` / `cnc-ddraw` / `dxvk-1.11.1-sarek` / `dxvk-2.4.1` / `turnip`）
 - `object Sha256Verifier`:
   - `fun sha256Hex(file: File): String`
   - `fun sha256Hex(bytes: ByteArray): String`
@@ -207,39 +206,192 @@ data class GameInspectionReport(
 
 ---
 
-## 二、`:core-runtime` 公开契约（Android Library + NDK）
+## 二、`:core-runtime` 公开契约与核心运行不变量（Android Library + NDK）
 
-基础包名：`io.github.caqingtgas.shioribox.runtime`
+基础包名：`io.github.caqingtgas.shioribox.runtime`（嵌入式 X11/渲染内核位于 `com.winlator.cmod.*`）
 
-- `data class RuntimeInstallStatus(val isReadyToLaunch: Boolean, val installedIds: Set<String>, val missingRequiredIds: List<String>, val imageFsVersion: String?, val wineBinaryPath: String?, val box64BinaryPath: String?, val notoFontInstalled: Boolean, val lavFiltersInstalled: Boolean)`
-- `data class RuntimeProgress(val componentId: String, val stageZh: String, val percent: Int)`
-- `data class VnLaunchRequest(val gameId: String, val gameTitle: String, val gameDir: File, val executableFile: File, val locale: GameLocale, val wineRuntime: WineRuntimeMode, val renderer: RendererBackend, val vulkanDriver: VulkanDriverMode, val translatorPreset: TranslatorPreset, val hookDllCandidates: List<HookDllCandidate>, val disabledHookDlls: Set<String>, val videoSafeMode: Boolean, val resolution: String = "1280x720", val virtualDesktop: Boolean = false)`
-- `data class VnSessionOutcome(val sessionId: String, val exitCode: Int, val durationMs: Long, val logFile: File?, val rawLogSnippet: String, val findings: List<DiagnosticFinding>)`
-- `data class TouchGestureConfig(val directTouchEnabled: Boolean = true, val twoFingerTapRightClick: Boolean = true, val twoFingerVerticalScroll: Boolean = true, val longPressCtrlSkip: Boolean = true, val longPressThresholdMs: Long = 450L, val precisionTrackpadMode: Boolean = false)`
-- `class ShioriRuntimeManager(context: Context)`:
-  - `fun getStatus(): RuntimeInstallStatus`
-  - `fun getImageFsRoot(): File`
-  - `fun getPrefixDir(): File`
-  - `fun getLogsDir(): File`
-  - `fun getBackupsDir(): File`
+### 2.1 `RuntimeModels` — 运行时共享模型与接口
+
+```kotlin
+data class RuntimeInstallStatus(
+    val isReadyToLaunch: Boolean,
+    val installedIds: Set<String>,
+    val missingRequiredIds: List<String>,
+    val imageFsVersion: String?,
+    val wineBinaryPath: String?,
+    val box64BinaryPath: String?,
+    val notoFontInstalled: Boolean,
+    val lavFiltersInstalled: Boolean,
+    val prefixInitialized: Boolean = false,
+    val arm64EcInstalled: Boolean = false,
+    val cncDdrawInstalled: Boolean = false,
+    val dxvkSarekInstalled: Boolean = false,
+    val dxvkModernInstalled: Boolean = false,
+    val unverifiedCustomIds: Set<String> = emptySet(),
+)
+
+data class RuntimeProgress(val componentId: String, val stageZh: String, val percent: Int)
+
+data class VnLaunchRequest(
+    val gameId: String,
+    val gameTitle: String,
+    val gameDir: File,
+    val executableFile: File,
+    val locale: GameLocale,
+    val wineRuntime: WineRuntimeMode,
+    val renderer: RendererBackend,
+    val vulkanDriver: VulkanDriverMode,
+    val translatorPreset: TranslatorPreset,
+    val hookDllCandidates: List<HookDllCandidate>,
+    val disabledHookDlls: Set<String>,
+    val videoSafeMode: Boolean,
+    val resolution: String = "1280x720",
+    val virtualDesktop: Boolean = false,
+    val verboseDiagnostics: Boolean = true,
+    val engineId: String = "",
+    val chromiumSoftwareMode: Boolean = true,
+    val mountVirtualCdRom: Boolean = false,
+)
+
+data class PreparedLaunchPlan(
+    val command: List<String>,
+    val workingDir: File,
+    val environment: Map<String, String>,
+    val effectiveLocale: GameLocale,
+    val wineDllOverrides: String,
+    val fontsConfPath: File,
+    val warmServerReused: Boolean = false,
+)
+
+data class VnSessionOutcome(
+    val sessionId: String,
+    val exitCode: Int,
+    val durationMs: Long,
+    val logFile: File?,
+    val rawLogSnippet: String,
+    val findings: List<DiagnosticFinding>,
+)
+
+data class TouchGestureConfig(
+    val directTouchEnabled: Boolean = true,
+    val twoFingerTapRightClick: Boolean = true,
+    val twoFingerVerticalScroll: Boolean = true,
+    val longPressCtrlSkip: Boolean = true,
+    val longPressThresholdMs: Long = 450L,
+    val precisionTrackpadMode: Boolean = false,
+    val autoFitActiveWindow: Boolean = true,
+)
+
+interface VnDisplaySurfaceHost {
+    fun attachXServer(xServer: XServer?)
+}
+
+interface ActiveVnSession {
+    val sessionId: String
+    fun sendMouseClick(x: Int, y: Int, rightButton: Boolean = false)
+    fun sendMouseScroll(up: Boolean)
+    fun setCtrlHeld(held: Boolean)
+    fun sendKeyTap(xKeySym: Int)
+    fun stopGracefully(reason: String = "USER_STOP")
+}
+```
+
+### 2.2 `ShioriRuntimeManager` — 底座、前缀与跨架构链接管理
+- 目录与状态查询：
+  - `fun getImageFsRoot(): File` / `fun getPrefixDir(): File` / `fun getLogsDir(): File` / `fun getBackupsDir(): File` / `fun getComponentsDir(): File`
+  - `fun getWineRoot(isArm64Ec: Boolean): File`（`opt/proton-arm64ec` / `opt/proton-x86_64`）
+  - `fun findFexCoreDlls(): Pair<File, File>?`（校验并定位 `libarm64ecfex.dll` + `libwow64fex.dll`）
   - `fun getGpuRendererString(): String`
+  - `fun getStatus(): RuntimeInstallStatus`
+- 安装、导入与前缀自举：
   - `suspend fun installComponentOnline(spec: RuntimeComponentSpec, onProgress: (RuntimeProgress) -> Unit): Result<Unit>`
-  - `suspend fun importLocalPackage(uri: Uri, onProgress: (RuntimeProgress) -> Unit): Result<String>` (支持 `.shioripack` / `.wcp` / `.tar.zst` / `.txz` / `.tzst` / `.ttc` / `.zip`，带 Zip Slip 防护)
+  - `suspend fun importLocalPackage(uri: Uri, onProgress: (RuntimeProgress) -> Unit): Result<String>`（支持 `.shioripack`、`.wcp`、`.tar.zst`/`.tzst`/`.txz`/`.tar.gz`、`.ttc`/`.ttf`/`.otf`、`.zip`，全链路安全校验与原子切换）
   - `suspend fun initializePrefixIfNeeded(onProgress: (RuntimeProgress) -> Unit): Result<Unit>`
-- `class ShioriLaunchOrchestrator(context: Context, runtimeManager: ShioriRuntimeManager)`:
-  - `fun prepareEnvironment(request: VnLaunchRequest): PreparedLaunchPlan` (生成 `fonts.conf`、直写 `user.reg`/`system.reg`、组装含 `libvnlocale.so` 的 `LD_PRELOAD` 与 `WINEDLLOVERRIDES`、绝不禁用 `PROTON_VIDEO_CONVERT`/`PROTON_DEMUX`)
-  - `fun startSession(request: VnLaunchRequest, surfaceHost: VnDisplaySurfaceHost, onLogLine: (String) -> Unit, onFinished: (VnSessionOutcome) -> Unit): ActiveVnSession`
-- `interface ActiveVnSession`:
-  - `val sessionId: String`
-  - `fun sendMouseClick(x: Int, y: Int, rightButton: Boolean = false)`
-  - `fun sendMouseScroll(up: Boolean)`
-  - `fun setCtrlHeld(held: Boolean)`
-  - `fun sendKeyTap(xKeySym: Int)`
-  - `fun stopGracefully()`
-- `class VnDirectTouchView(context: Context)`:
-  - 继承 Android `View` / `FrameLayout`，内嵌 X11 显示 Surface 与 `DirectTouch` / 多指手势 / 硬件键鼠与触控笔透传，并实现 `VnDisplaySurfaceHost`。
-  - `fun updateGestureConfig(config: TouchGestureConfig)`
-  - `fun attachSession(session: ActiveVnSession?)`
-  - `fun setCtrlSkipLocked(locked: Boolean)`
-  - `fun triggerRightClickCenter()`
-  - `fun triggerKeyPress(keyCode: Int)`
+  - `fun ensurePrefixBootstrappedBlocking(preferArm64Ec: Boolean = false, patchDefaultLocale: Boolean = true, onProgress: (RuntimeProgress) -> Unit = {})`
+  - `fun restoreWineBuiltinDlls(useArm64Ec: Boolean, dllNames: List<String>)`
+  - `fun writeDynamicVulkanWrapperIcd(imageFs: File): File`
+- **链接与校验不变量**：
+  - `validateWineBinaryInRoot` 放行指向包内普通文件的相对符号链接（如 ARM64EC `bin/wine -> ../lib/wine/aarch64-unix/wine`），拒绝越界/悬空软链；
+  - 切换 `proton-x86_64` ↔ `proton-arm64ec` 时仅清理指向 `imagefs/opt/` 的旧 Wine 内置软链（保留 DXVK / `cnc-ddraw` / FEXCore 等第三方实体文件），并经 `.shiori_dll_links` v2 同步重链 `system32/`、`syswow64/` 与 `system32/drivers/*.sys`（重解 `prefixPack` 时自动失效印戳）。
+
+### 2.3 `ShioriLaunchOrchestrator`、温热容器与核心运行契约
+- 公开入口与维护并发控制：
+  - `sealed class WarmServerResetResult { data object ResetOk; data object DeferredSessionActive; data class CleanupFailed(val detail: String) }`
+  - `fun prepareEnvironment(request: VnLaunchRequest, onStage: (String) -> Unit = {}, sessionId: String = UUID.randomUUID().toString()): PreparedLaunchPlan`
+  - `fun startSession(request: VnLaunchRequest, surfaceHost: VnDisplaySurfaceHost, onLogLine: (String) -> Unit, onFinished: (VnSessionOutcome) -> Unit, onStage: (String) -> Unit = {}): ActiveVnSession`
+  - `fun shutdownWarmWineServer(reason: String = "MANUAL_RESET"): WarmServerResetResult`
+  - `suspend fun <T> withMaintenanceLock(reason: String, block: suspend () -> T): T`（独占会话与维护互斥锁，防止维护期与运行期并发改写前缀）
+  - `companion object { fun toWindowsDosPath(file: File, externalStorageRoot: File?): String }`
+- **硬不变量 D4（`WarmWineServer` & `WineProcessScope` 无损停机）**：
+  - 同配置签名（`WarmServerSignature`）支持温热 `wineserver --persistent=180` 复用（预启等待上限 `WARM_READY_TIMEOUT_MS = 1200L`）；可执行注册表工具（`GameDirectoryScanner.isRegistryHelper`）退出时强制冷落盘，不滞留温热内存；
+  - `WineProcessScope.stopAll` **必须先向在跑 `wineserver` 发送 `wineserver -k15`（`SIGTERM -> flush_registry(); exit(1)`）并轮询确认退服及 POSIX `lock` 锁释放，之后再扫尾非服务端客户端**（兜底循环同样严格先 server 后 clients）；严禁退回 `-k9`、裸 `-k`（`SIGINT`）或先批量强杀后台服务；
+  - Box64 `wineserver` 预启与 `-k15` 独立启用保守 DynaRec（`SAFEFLAGS=2, STRONGMEM=2, BIGBLOCK=0, CALLRET=0, FASTNAN=0, FASTROUND=0, WAIT=0`），不影响游戏本体帧率预设。
+- **硬不变量 D5（图形后端与 `libvulkan_wrapper.so`）**：
+  - `WRAPPER_LOG_LEVEL` 仅使用已反汇编证实有效的 `info,error`（绝不传 `debug`）；
+  - DXVK 路由注入单令牌分号黑名单 `WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id`，仅在双架构均具备完整 `d3d11.dll` + `dxgi.dll` 时启用，并以双架构交集同时同步 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]`；
+  - 始终保持 `PROTON_AUDIO_CONVERT=0`、`PROTON_VIDEO_CONVERT=0`、`PROTON_DEMUX=0` 与 `winemenubuilder.exe=d`；Unity 注入 `-force-gfx-direct -force-d3d11-singlethread` 与 Mono 安全 Box64 参数；Chromium/Electron 注入软件合成参数。
+- **硬不变量 D6（ARM64EC / FEXCore 与虚拟光驱 `E:`）**：
+  - 仅在 `virtualDesktop == true` 时设置 `WINE_NO_DUPLICATE_EXPLORER=1`，无虚拟桌面下从子进程环境显式删除；
+  - 仅在 `hasArm64EcWine()` 与 `findFexCoreDlls()` 同时满足时激活 ARM64EC 路线，部署 `libarm64ecfex.dll`/`libwow64fex.dll`、写入 `Wow64` 注册表并注入 `HODLL=libwow64fex.dll`、`FEX_MONOHACKS=1`、`FEX_SMC_CHECKS=mtrack` 及预设 TSO 参数；回切 `WOW64_BOX64` 时双向还原 `Wow64` 注册表；
+  - 虚拟光驱 `E:` 通过 `.shiori_virtual_cdrom_e` 记录归属目标，遇到外部已有 `dosdevices/e:` 映射时完整保留不覆写。
+- **诊断采集契约（Hang X-Ray v2）**：
+  - `WineProcessScope.captureLiveThreadSnapshot(maxProcesses = 12, maxThreadsPerProcess = 64, sampleDeltaMs = 100L)` 在 `stopGracefully` 终止进程前执行，优先排 `game` 与 `server`，线程按 CPU 降序，解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式（`running`、3 段 `-1 <sp> <pc>`、9 段系统调用）并对照 `/proc/<pid>/maps` 输出 `module+0xoffset`、上下文切换与单次 `HotDelta`。
+
+### 2.4 触控视图与底层基础设施
+- `class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfaceHost`:
+  - `fun setOnCtrlStateChangedListener(listener: ((Boolean) -> Unit)?)`
+  - `fun setOnFirstWindowMappedListener(listener: (() -> Unit)?)`
+  - `fun onHostResume()` / `fun onHostPause()`
+  - `fun updateGestureConfig(config: TouchGestureConfig)` / `fun setAutoFitActiveWindow(enabled: Boolean)`
+  - `fun attachSession(session: ActiveVnSession?)` / `fun setCtrlSkipLocked(locked: Boolean)`
+  - `fun triggerRightClickCenter()` / `fun triggerKeyPress(keyCode: Int)`
+  - **交互契约**：点击与按键采用 `55ms` 可取消驻留、按 dp 缩放触控容差、450ms 轻点时间窗、视窗坐标与 `GLRenderer.ActiveViewportSnapshot` 严格同源、失焦/切后台统一释放按住的软硬键鼠状态。
+- `object LauncherLogger`：滚动持久化 `files/logs/launcher.log`（256 KiB 上限，裁剪保留尾 128 KiB）。
+- `object ArchiveExtractor`：提供 `sanitizeDisplayName`、`validateFlatFileName`、`deleteRecursivelyNoFollow`、`copyTreeSafelyNoFollow`、`assertNoSymlinkAncestors`、`safeWriteTextNoFollow`、`writeTextIfChangedNoFollow`（保留未变文件 `mtime`）、`safeWriteBytesNoFollow`、`safeCopyFileNoFollow`、`validateSymlinkTarget`、`verifyAllSymlinksStayInsideRoot`（最大 16 跳多跳软链越界拦截）、`extractTarSafely`（自动识别 Zstd/XZ/Gzip/raw）、`extractZipSafely`。
+- `class NativeZstdInputStream(source: InputStream)`：JNI 桥接自编译 Meta Zstandard v1.5.7 `libvnzstd.so`。
+- **原生共享库与 16 KiB ELF 红线（D3）**：全部 9 个 `arm64-v8a` `.so`（含 `libvnlocale.so`、`libvnzstd.so`、`libwinlator.so`、4 个 `adrenotools` hook 库、`libc++_shared.so`、`libandroidx.graphics.path.so`）必须同时通过 NDK `llvm-readelf -lW` 校验 `LOAD >= 0x4000` 与 `GNU_RELRO` 不与可写数据共页。
+
+### 2.5 嵌入式 X11 协议与渲染契约（`com.winlator.cmod.*`）
+- **X11 焦点协议**：
+  - `XServerClock`：单调非零 32 位毫秒时钟（防墙钟回拨与 `CurrentTime=0` 误判）；
+  - `WindowRequests.setInputFocus` / `getInputFocus` 与 `WindowManager`：标准 32 字节 `FocusIn`/`FocusOut` 线格式、支持窗口/`None`/`PointerRoot`、换父失可见与销毁前置焦点回退；
+  - `DesktopHelper`：点击子表面向上聚焦应用窗、向支持 `WM_TAKE_FOCUS` 窗口发送带非零单调时间戳的 32 字节 `ClientMessage`、弹窗关闭按 `WM_TRANSIENT_FOR` → `WM_HINTS.window_group` → 顶层窗口顺序归还焦点；同步向 `user.reg` 写入 `Software\Wine\X11 Driver` `UseTakeFocus=N`。
+- **同步、呈现、像素与遥测**：
+  - `SyncExtension`：`AWAIT_FENCE` 在单线程 epoll 下通过 `XConnectorEpoll` `eventfd` 异步暂停/恢复单客户端（2,000ms 有界超时断开），不阻塞整台 X11 服务器；
+  - `PresentExtension`：支持 opcode 0/1/3 及 opcode 4 `QUERY_CAPABILITIES`（标准 32 字节回复）；
+  - `DrawRequests` / `Drawable`：允许 24↔32 位色深 `CopyArea` 并执行 64 位边界裁剪（`clipCopyArea`）；
+  - `GLRenderer`：发布 `ActiveViewportSnapshot`（自动等比居中满屏裁除不可见探针与离屏污染，保留 ≥48×32 可见弹窗）；
+  - `XServerTelemetry`：按会话写入 `xserver_<shortId>.log`（512 KiB 上限）。
+
+---
+
+## 三、`:app` 数据持久化与交互层契约（Kotlin + Compose + Material 3 + Room v3）
+
+基础包名：`io.github.caqingtgas.shioribox`
+
+### 3.1 Room v3 数据库与聚合模型 (`io.github.caqingtgas.shioribox.data`)
+- `ShioriDatabase`（`version = 3`，库名 `shioribox.db`，无损迁移）：
+  - `MIGRATION_1_2`：`games` 表新增 `autoFitWindow`（DEFAULT 1）、`extractedIconPath`、`variantLabel`（DEFAULT `''`）、`isPrimaryLaunch`（DEFAULT 0）；
+  - `MIGRATION_2_3`：`games` 表新增 `mountVirtualCdRom`（DEFAULT 0）。
+- `GameEntryEntity`（`@Entity(tableName = "games")`）：承载单启动项完整配置、体检元数据、游玩统计与 `parsed*()` / `effectiveLocale()` / `displayVariantTitle()` 解析方法。
+- `GameWorkGroup`：`groupEntries(entries)` 将同一 `gameDirPath` 下的多启动项（如原版 / 汉化版）聚合为单张藏书卡片，按 `isPrimaryLaunch` → `lastPlayedEpochMs` → `executableName` 决定默认主启动项，汇总总时长并独立保留各变体配置。
+
+### 3.2 `GameEntryDao` 与 `GameLibraryRepository`
+- `GameEntryDao`：提供 `observeAll()`、`listAll()`、`getById()`、`findByDirPath()`、`findByPath()`、单字段更新方法、事务操作（`setPrimaryVariant`、`upsertBatch`、`deleteAndPromotePrimary`）、不覆盖用户手改标题的条件刷新（`updateEnrichedMetadata`）及按时间保序的 `recordSessionResult`。
+- `GameLibraryRepository`：
+  - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，绝不覆盖用户手动配置）；
+  - 跨 Activity 生命周期保序写盘：`persistAutoFitWindowAsync`（按 `gameId` 互斥串行）与 `recordSessionAsync`（应用级 `persistScope`，避免退出 `VnGameActivity` 取消数据库写盘）；
+  - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`、`applyRepairAction(gameId, action)`；
+  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）。
+
+### 3.3 `AppPreferences` 与 `UserSettings`
+- `data class UserSettings(val themeMode: ThemeMode = ThemeMode.DARK, val gestureConfig: TouchGestureConfig = TouchGestureConfig(), val showCapsuleOnLaunch: Boolean = true, val verboseDiagnostics: Boolean = BuildConfig.DEBUG)`
+- `AppPreferences` 暴露 `val settings: StateFlow<UserSettings>` 及 `updateThemeMode`、`updateGestureConfig`、`updateShowCapsuleOnLaunch`、`updateVerboseDiagnostics`。
+
+---
+
+## 四、跨模块变更与冻结纪律
+
+1. **严格分层**：`:core-vn` 保持零 Android 依赖；`:core-runtime` 仅依赖 `:core-vn`；`:app` 组合前两者并作为唯一 Room/Compose 宿主。
+2. **Android 兼容与合规红线**：侧载基线保持 `compileSdk = 35`、`minSdk = 26`、`targetSdk = 28`、`abiFilters = arm64-v8a`；严禁引入破坏 16 KiB 页对齐的第三方预编译 AAR；公开仓、APK 与测试夹具严禁包含受版权保护游戏资产、私有作品名、个人设备标识或密钥凭据。
+3. **受控回溯**：改动本契约中的公开签名、Room Schema 版本或 D4/D5/D6 运行不变量前，须先递增契约版本号并同步回归三模块全量单测与 16 KiB ELF 校验。

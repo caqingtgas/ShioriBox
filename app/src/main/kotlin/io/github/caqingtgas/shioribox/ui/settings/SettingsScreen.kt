@@ -162,7 +162,7 @@ fun SettingsScreen(
                         onCheckedChange = { onGestureConfigChange(g.copy(longPressCtrlSkip = it)) },
                     )
                     SettingSwitchRow(
-                        title = "进入游戏显示极简侧边胶囊",
+                        title = "进入游戏显示低干扰侧边胶囊",
                         subtitle = "可随时折叠收起，不遮挡底部字幕框",
                         checked = settings.showCapsuleOnLaunch,
                         onCheckedChange = onShowCapsuleChange,

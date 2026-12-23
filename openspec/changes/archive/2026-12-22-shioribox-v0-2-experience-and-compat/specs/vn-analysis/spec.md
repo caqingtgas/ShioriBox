@@ -17,8 +17,8 @@
 系统 MUST 在 `GameDirectoryScanner.inspectGame` 体检游戏时，优先检查所选 `.exe` 文件名中的边界感知语言与汉化标记（如 `CHS`、`CN`、`SC`、`汉化`、`简中`、`中文` 优先推荐 `ZH_CN`；`CHT`、`TC`、`繁中` 优先推荐 `ZH_TW`；`JP`/`JPN`/`原版` 推荐 `JA_JP`），且 MUST NOT 对 `machine.exe`、`scene.exe` 等无关英文单词产生误判。
 
 #### Scenario: 日文目录中选中汉化版启动程序
-- **WHEN** 日文视觉小说目录中同时存在 `Mugen.exe` 与 `Mugen_CHS_release1.1.exe`
-- **THEN** 体检 `Mugen_CHS_release1.1.exe` 推荐区域为 `ZH_CN`，而体检 `Mugen.exe` 仍推荐 `JA_JP`
+- **WHEN** 日文视觉小说目录中同时存在 `Game.exe` 与 `Game_CHS_release1.1.exe`
+- **THEN** 体检 `Game_CHS_release1.1.exe` 推荐区域为 `ZH_CN`，而体检 `Game.exe` 仍推荐 `JA_JP`
 
 ### Requirement: Chromium / Electron / NW.js 视觉小说引擎识别
 系统 MUST 提供 `EngineFingerprinter.isChromiumBasedEngine` 静态检测接口，准确识别 `tyrano`、`rpg-maker-mv`、`rpg-maker-mz` 以及目录内含 `chrome_elf.dll`、`nw.dll`、`electron.asar`、`resources/app.asar` 或 `v8_context_snapshot.bin` 的 Chromium 壳视觉小说。

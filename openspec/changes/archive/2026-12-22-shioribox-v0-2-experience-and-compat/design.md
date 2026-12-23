@@ -53,7 +53,7 @@
      - `variantLabel TEXT NOT NULL DEFAULT ''`
      - `isPrimaryLaunch INTEGER NOT NULL DEFAULT 0`
    - 已有 `v0.1.5` 书架零丢失自动升级；同目录多条记录（如原版与汉化版）自动聚合成单张 **`GameWorkGroup`** 卡片！
-   - 首次启动升级时在后台静默执行一次元数据补齐：为缺少图标的既有游戏提取 `.exe` PNG 缓存至 `filesDir/icons/`，并对 `selectedLocale == AUTO` 的记录刷新 `recommendedLocale` 与 `variantLabel`（使已导入的 `Mugen_CHS_release1.1.exe` 立刻自动获得简中推荐与图标）。
+   - 首次启动升级时在后台静默执行一次元数据补齐：为缺少图标的既有游戏提取 `.exe` PNG 缓存至 `filesDir/icons/`，并对 `selectedLocale == AUTO` 的记录刷新 `recommendedLocale` 与 `variantLabel`（使已导入的 `Game_CHS_release1.1.exe` 类汉化主程序立刻自动获得简中推荐与图标）。
 2. **多启动项交互与视觉质感**
    - 导入含多个主程序候选的目录时，提供「一键收录全部启动项（合并为同一卡片，推荐）」以及单独点选入口。
    - 书架卡片按目录聚合，封面优先级：目录封面图（`ContentScale.Crop` 全出血） > 提取的 `.exe` 图标（柔光氛围底板 + 居中 64dp 精致图标徽章，严禁拉伸糊图） > 首字母书签底板；多启动项卡片显示简洁数量标记（如 `2 个启动项`）。

@@ -357,6 +357,7 @@ The following standalone open-source binary packages are **NOT embedded in this 
 | `cnc-ddraw` | `7.1.0.0` | MIT (`FunkyFr3sh/cnc-ddraw`, tag `v7.1.0.0`) | `https://github.com/FunkyFr3sh/cnc-ddraw/releases/download/v7.1.0.0/cnc-ddraw.zip` | `0b13ab89a64c9918189b1dadd449ef6ed3cb3b7b19cabd96d8adbd95505bb908` |
 | `dxvk-1.11.1-sarek` | `1.11.1-sarek` | zlib (`pythonlover02/DXVK-Sarek`) | `https://raw.githubusercontent.com/utkarshdalal/GameNative/master/app/src/main/assets/dxwrapper/dxvk-1.11.1-sarek.tzst` | `ce37f7d779e1f9ec51bc01997a7bedc31ad5e5c16f96c26840f9389f034fe3f2` |
 | `dxvk-2.4.1` | `2.4.1` | zlib (`doitsujin/dxvk`, tag `v2.4.1`) | `https://github.com/doitsujin/dxvk/releases/download/v2.4.1/dxvk-2.4.1.tar.gz` | `7b23db4e1386b5d9a3ec0d83daa8b06096b758639185c11a673373a5ae478d54` |
+| `turnip` | `26.08.28` | MIT (`Mesa Turnip` via `The412Banner/winlator-contents`) | `https://github.com/The412Banner/winlator-contents/releases/download/rutabaga-drivers-v1/Rutabaga-26.08.28.zip` | `1a24b144cec7eef905060599b4e0db34a64c1ecafcfb5e75c6d2f22dca0ab3b7` |
 
 Note on copyleft runtime packages (`Wine/Proton` LGPL-2.1, `LAV Filters` GPL-2.0, `Noto Sans CJK` OFL-1.1): if you redistribute a pre-assembled `.shioripack` binary bundle publicly, you must accompany it with the corresponding upstream license texts and written source-offer / upstream source correspondence per LGPL-2.1, GPL-2.0, and SIL OFL 1.1.
 

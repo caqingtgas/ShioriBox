@@ -2,15 +2,15 @@ schema: spec-driven
 
 context: |
   正文使用自然中文，保留 OpenSpec 结构标题与 SHALL/MUST、WHEN/THEN 关键词。
-  本项目（暂定名 vn-emulator）为面向一般主流骁龙 Android 手机与正常日用安卓平板的视觉小说（Visual Novel / Galgame）专用万用模拟器独立研发工作区。
-  先读 README.md、AGENTS.md、docs/意图与产品蓝图.md、docs/参考项目矩阵与生态图谱.md、docs/架构与待调研清单.md 与 docs/路线图与里程碑.md。
+  本项目 **ShioriBox（栞匣）**（公开 MIT 仓库 `caqingtgas/ShioriBox`，包名 `io.github.caqingtgas.shioribox`）为面向一般主流骁龙 Android 手机与正常日用安卓平板的视觉小说（Visual Novel / Galgame）专用 Windows 兼容运行器。
+  先读 README.md、AGENTS.md（本地三主规范）、docs/意图与产品蓝图.md、docs/ADR-001-架构决策记录.md、docs/MODULE-CONTRACTS.md 与 docs/路线图与里程碑.md（Phase 1 生态调研文档作为历史只读参考留存）。
   核心架构与产品约束：
-  - 底层逻辑与 Winlator 同源（Android Windows 兼容层：Wine + Box64/FEX + 图形与音视频转译 + 定制容器），以通用覆盖任意 PC `.exe` 视觉小说为第一目标，不分散精力为几十种私有引擎重写原生解释器；
+  - 底层逻辑与 Winlator 同源（Android Bionic Windows 兼容层：Proton/Wine + Box64/FEXCore + 图形与音视频转译 + 定制容器），以通用覆盖任意 PC `.exe` 视觉小说为第一目标，不分散精力为几十种私有引擎重写原生解释器；
   - 面向一般骁龙（Adreno）手机与正常日用安卓平板双端，优先保证稳定、省电、高兼容，不以牺牲稳态去盲目追逐 3D 大作极限帧率；
-  - 彻底根治用户在原版及鲁大师版 Winlator 中踩过的痛点：真实 CJK Locale + 开源字体（如 Noto CJK）+ 完整 Wine 注册表字体与代码页映射（支持单游戏简中/日区/繁中无损切换）、目录静态扫描自动识别外挂补丁 DLL 并配置 WINEDLLOVERRIDES、常见 AVG 引擎指纹自动匹配渲染与兼容预设、VC++/DX9/DDraw/LAV Filters 等黄金运行库与视频解码兜底、以及人话化闪退日志诊断与一键修复；
-  - 交互面向非专业普通玩家，默认零容器术语、Direct Touch 指哪点哪、视觉小说专属手势与侧边极简胶囊，践行图底分离的丰盈克制美学与零废话文案，并内置跨设备（手机↔平板）存档导入导出；
-  - 严守开源与合规底线：仅作为通用合法本地运行器，严禁包含受版权保护的游戏资产、下载源、DRM 绕过逻辑或违规专有文件；
-  - 正视服务端 6 vCPU / 8 GiB RAM / 无直连物理机约束：重型底层组件优先复用上游预编译/CI 产物，逻辑层在服务端完整自动化单测，最终以真实骁龙设备实测与诊断闭环为最高验收判据。
+  - 彻底根治 CJK 字体与编码痛点：自研 `libvnlocale.so` 双通道拦截 + 开源 Noto Sans CJK 字体 + 受控动态 `fonts.conf` + 毫秒级 Wine 注册表直写（单游戏简中/日区/繁中无损切换）、目录静态扫描自动识别外挂补丁 DLL 并配置 WINEDLLOVERRIDES、24+ AVG 引擎指纹自动匹配渲染与兼容预设、LAV Filters 视频解码与无损 OP 安全模式、以及人话化闪退诊断与一键修复；
+  - 交互面向非专业普通玩家，默认零容器术语、Direct Touch 指哪点哪、视觉小说专属手势与低干扰侧边悬浮胶囊，践行图底分离的丰盈质感美学与零废话文案，并内置跨设备（手机↔平板）存档导入导出；
+  - 严守开源与合规底线：仅作为通用合法本地运行器，严禁包含受版权保护的游戏资产、下载源、DRM 绕过逻辑或违规专有文件，公开规格与文档不得写入私有测试作品名、个人具体机型或宿主机内部路径；
+  - 正视服务端 6 vCPU / 7.8 GiB RAM / ~69 GiB 可用磁盘且无直连物理机约束：重型底层组件复用上游预编译/SHA-256 锁定产物，本地 Gradle 构建经 `/usr/local/bin/run-heavy-build` 单路控内存运行，最终以真实骁龙设备实测与诊断闭环为最高验收判据。
 
 rules:
   proposal:
@@ -28,4 +28,4 @@ operations:
       - 任何涉及 Wine 注册表、DLL 覆盖、视频解码或构建打包的改动，均须附带可复现校验脚本或单测，并在交付真机 APK 前核验签名、权限与包体结构。
   archive:
     guidance:
-      - 仅将经真实构建与实测验证通过的规格同步至 openspec/specs/，同步刷新 README 与决策文档中的当前阶段和已知兼容边界。
+      - 仅将经真实构建与实测验证通过（且与现行硬决策锁无冲突）的规格同步至 openspec/specs/，同步刷新 README 与路线图文档中的当前阶段和已知兼容边界；未完成真机验真的条目必须保留明确待验标记。

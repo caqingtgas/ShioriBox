@@ -13,7 +13,7 @@
 - **`PresentExtension`**：新增 `QUERY_CAPABILITIES = 4`（跳过 4 字节 windowId 后返回标准 32 字节回复，`capabilities = 0`）。
 - **Unity & DXVK**：
   - 对 `engineId == "unity"` 在安全窗口模式下自动附带 `-popupwindow -screen-fullscreen 0`（除非用户已在虚拟桌面或明确关闭），避免 Unity 抢占 `Exclusive FS: 1` 导致交换链挂死；
-  - 启用 `DXVK_ASYNC=1` 与 `DXVK_GPLASYNCCACHE=1` 缓解首帧着色器卡顿；在 `verboseDiagnostics` 模式下将 `WRAPPER_LOG_LEVEL` 设为 `debug`，完整记录 Adreno 系统驱动扩展协商详情；
+  - 启用 `DXVK_ASYNC=1` 与 `DXVK_GPLASYNCCACHE=1` 缓解首帧着色器卡顿；在 `verboseDiagnostics` 模式下将 `WRAPPER_LOG_LEVEL` 设为真实受支持的 `info,error`（注：`v0.2.2` 反汇编 `libvulkan_wrapper.so` 证实其仅识别 `info,error,shader,validation,bcn`、不识别 `debug`，故按决策锁 D5 纠偏，并配合 `WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id`），完整记录 Adreno 系统驱动扩展协商详情；
   - 为 `CrashDoctorEngine` 新增 `vulkan-null-pnext` / `unity-dxvk-blackscreen` 与 `cdrom-missing` 规则（指引玩家开启 Sarek 或虚拟光驱）。
 
 ## 3. 合规标准 Wine 虚拟光驱（`E:`）

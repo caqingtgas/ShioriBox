@@ -477,7 +477,7 @@ private fun VnGameScreen(
             }
         }
 
-        // 右上侧极简半透明可折叠悬浮胶囊
+        // 右上侧低干扰半透明可折叠悬浮胶囊
         Box(
             modifier = Modifier
                 .align(Alignment.TopEnd)

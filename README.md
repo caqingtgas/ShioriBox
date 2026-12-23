@@ -13,7 +13,7 @@
 </p>
 
 > **当前版本：`v0.2.8`（Box64 `wineserver` 防崩落盘顺序修正与 Syscall/PC 级 Hang X-Ray v2 版 · 待真机覆写验真）**  
-> 本版基于 `v0.2.7` 真机诊断包揪出的两项一线实证直击根因：1）`v0.2.7` 中 `注册表恢复.exe` 退出时先批量强杀 5 个 Box64 后台服务，导致 Box64 下的 `wineserver` 在 `-k15` 抵达前即触发 `SIGSEGV`（`wineserver crashed`）未能写盘；`v0.2.8` 将 `WarmWineServer.stopAll` 调整为**先对健康在跑的 `wineserver` 发 `wineserver -k15`（`SIGTERM`）并等待最多 400ms 原子写盘退服、最后再扫尾残留客户端**，同时将 Box64 `wineserver` 单独切换为高稳健保守 DynaRec 参数（不影响游戏本体帧率），并在日志中输出写盘前后 `.reg` 字节数与时间戳；2）`v0.2.7` 的 `[HangXRay]` 首次证实《KituKituHole》并非死锁，而是主线程 100% 忙等 `do_sys_poll`（`state=R, utime=511, stime=1581`），`v0.2.8` 升级 `HangXRay v2`（优先纳入 `wineserver` 与全量 64 线程按 CPU 降序排前，并解析热线程的 `/proc/<pid>/task/<tid>/syscall`、`/proc/<pid>/maps` 模块+偏移、上下文切换次数与 100ms 增量采样），一次复现即可精确定位忙等模块与系统调用。服务端全量单元测试 **143/143 通过**、9 个 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> 本版基于 `v0.2.7` 真机诊断包揪出的两项一线实证直击根因：1）`v0.2.7` 中中文注册表修复辅助工具退出时先批量强杀 5 个 Box64 后台服务，导致 Box64 下的 `wineserver` 在 `-k15` 抵达前即触发 `SIGSEGV`（`wineserver crashed`）未能写盘；`v0.2.8` 将 `WarmWineServer.stopAll` 调整为**先对健康在跑的 `wineserver` 发 `wineserver -k15`（`SIGTERM`）并等待最多 400ms 原子写盘退服、最后再扫尾残留客户端**，同时将 Box64 `wineserver` 单独切换为高稳健保守 DynaRec 参数（不影响游戏本体帧率），并在日志中输出写盘前后 `.reg` 字节数与时间戳；2）`v0.2.7` 的 `[HangXRay]` 首次证实 64 位 Unity 2021 样本并非死锁，而是主线程 100% 忙等 `do_sys_poll`（`state=R, utime=511, stime=1581`），`v0.2.8` 升级 `HangXRay v2`（优先纳入 `wineserver` 与全量 64 线程按 CPU 降序排前，并解析热线程的 `/proc/<pid>/task/<tid>/syscall`、`/proc/<pid>/maps` 模块+偏移、上下文切换次数与 100ms 增量采样），一次复现即可精确定位忙等模块与系统调用。服务端全量单元测试 **143/143 通过**、9 个 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 
@@ -117,9 +117,10 @@ flowchart TB
 ## 文档导航
 
 - [意图与产品蓝图](docs/意图与产品蓝图.md)
-- [生态源码深研与架构选型报告](docs/生态源码深研与架构选型报告.md)
+- [路线图与里程碑](docs/路线图与里程碑.md)
 - [ADR-001 架构决策记录](docs/ADR-001-架构决策记录.md)
 - [模块接口契约](docs/MODULE-CONTRACTS.md)
+- [生态源码深研与架构选型报告](docs/生态源码深研与架构选型报告.md)
 - [第三方开源归属与许可声明](THIRD_PARTY_NOTICES.md)
 - [贡献指南](CONTRIBUTING.md)
 

@@ -1,12 +1,12 @@
 # vn-analysis Specification
 
 ## Purpose
-定义 ShioriBox 本地视觉小说目录静态体检能力，包括 PE32/PE64 与导入表解析、外挂代理 DLL 安全白名单自动覆盖，以及 22+ 主流 AVG 引擎指纹识别与骁龙 Adreno 分代稳态预设路由。
+定义 ShioriBox 本地视觉小说目录静态体检能力，包括 PE32/PE64 与导入表解析、PE 图标资源提取、外挂代理 DLL 安全白名单自动覆盖、基于文件名的汉化区域识别，以及 24+ 主流 AVG 引擎指纹识别与骁龙 Adreno 分代稳态预设路由。
 
 ## Requirements
 
 ### Requirement: PE32/PE64 二进制与导入表静态解析
-系统 MUST 在纯 JVM 环境下无外部二进制依赖地解析 Windows PE 可执行文件（`.exe`），准确识别架构位宽（32 位 `I386` / 64 位 `AMD64`）、是否含 `.NET CLR` 头以及导入目录表（Import Directory Table）中的关键运行时 DLL（如 `msvcp*`、`vcruntime*`、`d3dx9_*`、`ddraw`、`d3d9`、`d3d11`、`UnityPlayer`）。
+系统 MUST 在纯 JVM 环境下无外部二进制依赖地解析 Windows PE 可执行文件（`.exe`），准确识别架构位宽（32 位 `I386` / 64 位 `AMD64`）、是否含 `.NET CLR` 头、是否经 EVB（Enigma Virtual Box）虚拟化加壳，以及导入目录表（Import Directory Table）中的关键运行时 DLL（如 `msvcp*`、`vcruntime*`、`d3dx9_*`、`ddraw`、`d3d9`、`d3d11`、`UnityPlayer`）；当 COFF 与 OptionalHeader 魔数自洽但导入表受加壳或截断影响时，MUST 保留已验证架构同时严守 `isValidPe = false`。
 
 #### Scenario: 解析 32 位传统视觉小说可执行文件
 - **WHEN** 扫描器读取合法的 PE32（`0x014c`）`.exe` 并包含指向 `d3d9.dll` 与 `msvcp140.dll` 的导入表
@@ -16,8 +16,19 @@
 - **WHEN** 扫描器读取截断文件、空文件或非 `MZ`/`PE\0\0` 文件
 - **THEN** 返回结构化的未知/无效解析结果且不抛出未捕获异常
 
+### Requirement: 纯 JVM PE 可执行文件图标提取
+系统 MUST 提供纯 JVM 无外部依赖的 `PeIconExtractor`，解析 Windows PE32/PE32+ 资源目录中的 `RT_GROUP_ICON` 与 `RT_ICON`，选择最高分辨率与色深的图标并输出可供 Android `BitmapFactory` 直接解码的标准 PNG 字节数组（原始 PNG 图标直通返回，BMP/DIB 图标解码为 32-bit RGBA PNG，并提供失败原因诊断辅助）；面对 EVB 虚拟化加壳、无图标或损坏 PE 文件 MUST 安全返回 `null` 而不抛出异常。
+
+#### Scenario: 提取 32 位透明 DIB 图标为 PNG
+- **WHEN** `PeIconExtractor.extractBestIconPng` 解析包含 32×32 32bpp DIB `RT_ICON` 的合法 PE32 文件
+- **THEN** 返回以标准 PNG 文件头（`89 50 4E 47 0D 0A 1A 0A`）开头的非空字节数组，宽高与原图标一致
+
+#### Scenario: 处理损坏或无资源目录的 PE
+- **WHEN** 输入文件缺少 `.rsrc` 或数据截断
+- **THEN** 安全返回 `null` 且不抛出未捕获异常
+
 ### Requirement: 外挂补丁 DLL 安全白名单自动识别与 `WINEDLLOVERRIDES` 合成
-系统 MUST 扫描主 `.exe` 同目录中的 `.dll` 文件，自动识别命中安全代理白名单的外挂/汉化补丁 DLL（如 `version`、`winmm`、`dinput8`、`d3d9`、`ddraw`、`dsound`、`usp10`、`dbghelp`、`opengl32`、`msimg32`、`winhttp`），默认生成 `<name>=n,b` 覆盖规则；并 MUST 拒绝自动将核心系统 DLL（`ntdll`、`kernel32`、`kernelbase`、`user32`、`gdi32`、`advapi32`、`msvcrt`、`ucrtbase`）设为自动 native 覆盖。
+系统 MUST 扫描主 `.exe` 同目录中的 `.dll` 文件，自动识别命中安全代理白名单的外挂/汉化补丁 DLL（如 `version`、`winmm`、`dinput8`、`d3d9`、`ddraw`、`dsound`、`usp10`、`dbghelp`、`opengl32`、`msimg32`、`winhttp`），默认生成 `<name>=n,b` 覆盖规则；`extraOverrides` 允许使用单个前导 `*`（如 `*dxgi=n`）以强制覆盖全路径加载；并 MUST 拒绝自动将核心系统 DLL（`ntdll`、`kernel32`、`kernelbase`、`user32`、`gdi32`、`advapi32`、`msvcrt`、`ucrtbase`，含带 `*` 前缀形式）设为 native 覆盖。
 
 #### Scenario: 检测到汉化外挂 `version.dll` 与 `winmm.dll`
 - **WHEN** 游戏根目录同时存在 `game.exe`、`version.dll`、`winmm.dll` 与危险同名 `kernel32.dll`
@@ -27,12 +38,27 @@
 - **WHEN** 用户在单游戏设置中取消勾选 `d3d9.dll` 覆盖
 - **THEN** 最终生成的 `WINEDLLOVERRIDES` 字符串不包含 `d3d9=n,b`，但保留其余已启用覆盖与基础视频/音频覆写规则
 
-### Requirement: AVG 引擎指纹识别与骁龙 Adreno 稳态预设路由
-系统 MUST 支持通过目录文件后缀、特征文件名与 PE 导入特征识别不少于 22 种主流视觉小说引擎，并结合设备 Adreno GPU 型号自动给出稳态优先的默认运行预设（渲染后端、驱动策略、转译器及预设档位）。
+#### Scenario: 合成带通配符前导的 DXVK 强覆盖且仍拦截核心系统库
+- **WHEN** `extraOverrides` 传入 `*dxgi=n`、`*d3d11=n` 与 `*kernel32=n`
+- **THEN** 结果包含 `*dxgi=n` 与 `*d3d11=n`，同时严格拦截 `*kernel32`
 
-#### Scenario: 识别 KiriKiri2 / Artemis / BGI / SiglusEngine 等 32 位 2D 引擎
-- **WHEN** 游戏目录包含 `.xp3`（KiriKiri）或 `.pfs`（Artemis）或 `Scene.pck`（SiglusEngine）且主程序为 32 位
+### Requirement: 基于所选启动程序文件名的汉化与区域优先识别
+系统 MUST 在 `GameDirectoryScanner.inspectGame` 体检游戏时，优先检查所选 `.exe` 文件名中的边界感知语言与汉化标记（如 `CHS`、`CHN`、`CN`、`SC`、`汉化`、`简中`、`中文` 优先推荐 `ZH_CN`；`CHT`、`TC`、`繁中` 优先推荐 `ZH_TW`；`JP`/`JPN`/`原版` 推荐 `JA_JP`），且 MUST NOT 对 `machine.exe`、`scene.exe`、`RawStory.exe` 等无关英文单词产生误判。
+
+#### Scenario: 日文目录中选中汉化版启动程序
+- **WHEN** 日文视觉小说目录中同时存在 `Game.exe` 与 `Game_CHS_release1.1.exe`（或 `SampleChn.exe`）
+- **THEN** 体检汉化启动程序推荐区域为 `ZH_CN`，而体检原版 `Game.exe` 仍推荐 `JA_JP`
+
+### Requirement: AVG 引擎指纹识别、目录语义补全与骁龙 Adreno 稳态预设路由
+系统 MUST 支持通过目录文件后缀、特征文件名与 PE 导入特征识别不少于 24 种主流视觉小说引擎（含 `AI6WIN / elf` 与 `EngineFingerprinter.isChromiumBasedEngine` 覆盖的 Tyrano/Electron/NW.js/RPG Maker MV/MZ），并结合设备 Adreno GPU 型号自动给出稳态优先的默认运行预设。`GameDirectoryScanner` MUST 自动将「本篇」「本体」「Disc1」等泛用子目录名补全为「父目录 · 子目录」，合理识别并降权注册表修复与配置辅助工具（`isRegistryHelper` / `findRegistryHelperName`）。
+
+#### Scenario: 识别 KiriKiri2 / Artemis / BGI / SiglusEngine / AI6WIN 等 32 位 2D 引擎
+- **WHEN** 游戏目录包含 `.xp3`、`.pfs`、`Scene.pck` 或 `ai6win.exe`/`ai6win_cn.exe` 且主程序为 32 位
 - **THEN** 引擎指纹准确命中对应引擎，默认路由至 `Proton/Wine x86_64 WoW64 + Box64(COMPATIBILITY)` 与稳态 `WineD3D`（老旧 DirectDraw 引擎路由至 `cnc-ddraw`）
+
+#### Scenario: 识别 TyranoScript Electron 目录与泛用子目录标题
+- **WHEN** 目录包含 `resources/app/tyrano/tyrano.js` 或 `chrome_elf.dll`，或作品位于 `作品名/本篇` 子目录
+- **THEN** `isChromiumBasedEngine` 返回 `true`，泛用子目录标题自动补全为 `作品名 · 本篇`
 
 #### Scenario: 中端骁龙 Adreno 710/720/732 运行 64 位 Unity 视觉小说
 - **WHEN** 检测到 64 位 Unity 游戏（含 `UnityPlayer.dll`）且设备 GPU 字符串为 `Adreno (TM) 710` 或 `720` 或 `732`

@@ -6,14 +6,14 @@
 ## Requirements
 
 ### Requirement: 精炼 Bionic 运行时内核与原生库编译
-系统 MUST 基于 MIT `Winlator-CMOD` 裁剪出独立 `:core-runtime` 模块，彻底移除 OpenXR/VR、旧商城与旧 Fragment UI 代码，通过 NDK CMake 独立编译 `arm64-v8a` 架构的 `libwinlator.so`（含 `adrenotools`）与 `libvnlocale.so`。
+系统 MUST 基于 MIT `Winlator-CMOD` 裁剪出独立 `:core-runtime` 模块，彻底移除 OpenXR/VR、旧商城与旧 Fragment UI 代码，通过 NDK CMake 独立编译 `arm64-v8a` 架构的 `libwinlator.so`（含 `adrenotools`）、`libvnlocale.so` 与 `libvnzstd.so`（Meta Zstandard v1.5.7）；全部 `arm64-v8a` 原生共享库 MUST 同时满足 Android 16 16 KiB ELF 页对齐（`LOAD >= 0x4000`）与 `GNU_RELRO` 不与可写段共页（侧载版 `targetSdk = 28` 允许 `filesDir` `execve()`）。
 
 #### Scenario: 在限制内存环境下完成 `:core-runtime` NDK 与 AAR 构建
-- **WHEN** 在 Android NDK 27 + CMake 3.22.1 环境下执行 Gradle 汇编
-- **THEN** 成功产出包含 `lib/arm64-v8a/libwinlator.so` 与 `lib/arm64-v8a/libvnlocale.so` 的构建产物，且不包含任何 VR/OpenXR 原生依赖
+- **WHEN** 在 Android NDK 27 + CMake 3.22.1 环境下执行 Gradle 汇编并通过 `llvm-readelf -lW` 校验
+- **THEN** 成功产出包含全部 9 个 `arm64-v8a` `.so`（含 `libwinlator.so`、`libvnlocale.so`、`libvnzstd.so`）的构建产物，均满足 16 KiB `LOAD` 对齐与 `GNU_RELRO` 隔离，且不包含任何 VR/OpenXR 原生依赖
 
 ### Requirement: SHA-256 强校验的在线下载与离线底座包导入
-系统 MUST 支持将 AVG 黄金运行时底座（`imagefs`、Proton/Wine `.wcp`、Box64/FEX `.wcp`、Noto Sans CJK 开源字体、LAV Filters、cnc-ddraw/DXVK/Turnip）以**一键在线拉取**或**本地离线包（`.shioripack` / 单组件 `.wcp`/`.tar.zst`/`.ttc`/`.zip`）导入**两种方式安装，所有受管组件 MUST 经过 SHA-256 校验（本地自定义覆盖包须给出明确来源标识），解压过程 MUST 防路径穿越。
+系统 MUST 支持将 AVG 黄金运行时底座（`imagefs`、Proton/Wine `.wcp`/`.tar.zst`、Box64/FEXCore、Noto Sans CJK 开源字体、LAV Filters、Vulkan Wrapper / Mesa Zink、cnc-ddraw/DXVK/Turnip）以**一键在线拉取**或**本地离线包（`.shioripack` / 单组件 `.wcp`/`.tar.zst`/`.ttc`/`.zip`）导入**两种方式安装，所有受管组件 MUST 经过 SHA-256 校验（本地自定义覆盖包须给出明确来源标识），解压与软链校验过程 MUST 防路径穿越与越界符号链接。
 
 #### Scenario: 校验失败拒绝污染容器
 - **WHEN** 在线或离线组件文件校验和与清单声明不符
@@ -25,3 +25,71 @@
 #### Scenario: 开启单游戏 OP 视频安全模式
 - **WHEN** 用户对某款片头黑屏的游戏开启“视频安全模式”并重新启动
 - **THEN** 启动器在环境变量中启用软解/DirectShow 兜底覆盖，游戏目录内原始 `.wmv`/`.mpg`/`.mp4` 文件保持字节级原样不动
+
+### Requirement: DXVK 全布局部署与 `dxgi`/`d3d11` 同源一致性保障
+系统 MUST 在部署 DXVK 组件（`dxvk-2.4.1`、`dxvk-1.11.1-sarek` 等）时同时支持 `x64`/`x32` 与 `system32`/`syswow64` 两种目录结构，完整复制存在的 `d3d8`、`d3d9`、`d3d10`、`d3d10_1`、`d3d10core`、`d3d11`、`dxgi` 至对应架构系统目录，同步将 `[Software\Wine\DllOverrides]` 写入 `user.reg` 并在 `WINEDLLOVERRIDES` 中启用严格 `dxgi=n`、`*dxgi=n`、`d3d11=n`、`*d3d11=n`（防止 `d3d11` 走 DXVK 而 `dxgi` 静默回退 Wine 内置版），同时配置可写的 `DXVK_STATE_CACHE_PATH`。切换回 `WINED3D` 时 MUST 恢复内置符号链接并将对应注册表覆写复位为 `builtin`（保留用户启用的同目录外挂补丁）。
+
+#### Scenario: 同时兼容 `x64/x32` 与 `system32/syswow64` DXVK 包结构
+- **WHEN** 分别安装 `x64/x32` 布局的 DXVK 2.4.1 与 `system32/syswow64` 布局的 DXVK Sarek 并准备启动环境
+- **THEN** 两种布局均将 64 位与 32 位 `d3d11.dll`、`dxgi.dll` 准确写入 `system32/` 与 `syswow64/`，`user.reg` `[Software\Wine\DllOverrides]` 与 `WINEDLLOVERRIDES` 均强制 `dxgi` 与 `d3d11` 为 native
+
+### Requirement: Chromium / Electron 视觉小说软件合成安全启动与 X11 色深兼容
+系统 MUST 对命中 `isChromiumBasedEngine` 且开启软件合成兼容模式（默认开启）的视觉小说在启动命令中自动附加 `--no-sandbox --disable-gpu --disable-gpu-compositing --disable-gpu-sandbox`，避开 Wine + Mesa Zink 独立 GPU 进程崩溃与黑屏；同时 X11 `DrawRequests.copyArea` MUST 兼容 24 位与 32 位 `Drawable` 互拷而不抛 `BadMatch`。
+
+#### Scenario: 启动 TyranoScript / Electron 视觉小说
+- **WHEN** 启动 `engineId = "tyrano"` 或含 `chrome_elf.dll` 的游戏且处于默认软件合成兼容模式
+- **THEN** 生成的 Wine 启动命令包含 `--no-sandbox`、`--disable-gpu`、`--disable-gpu-compositing` 与 `--disable-gpu-sandbox`
+
+#### Scenario: X11 `CopyArea` 在 32 位与 24 位 Drawable 间拷贝
+- **WHEN** 客户端请求将 depth=32 的 Drawable 拷贝至 depth=24 的窗口 Drawable
+- **THEN** `DrawRequests.copyArea` 正常完成像素拷贝而非抛出 `BadMatch`
+
+### Requirement: X11 `Sync` 栅栏无死锁等待与 `PresentQueryCapabilities` 协议兼容
+系统 MUST 保证 `SyncExtension.awaitFence` 不在持有锁时死循环空转，而是通过单客户端异步暂停/恢复与 `eventfd` 唤醒（含超时保护）安全响应 `setTriggered`/`triggerFence`/`destroyFence`；`PresentExtension` MUST 支持 `QUERY_CAPABILITIES`（minor opcode 4）并返回标准 32 字节 X11 回复而非 `BadImplementation`。
+
+#### Scenario: 多线程触发与等待 X11 Sync Fence 不死锁
+- **WHEN** 一个客户端线程调用 `awaitFence` 等待尚未触发的 Fence，另一线程随后调用 `setTriggered` 触发该 Fence
+- **THEN** 等待线程被及时唤醒并正常完成，不发生持锁死锁
+
+#### Scenario: 客户端查询 Present 能力（opcode 4）
+- **WHEN** Vulkan WSI / Mesa 客户端向 `PresentExtension` 发送 minor opcode `4`（`QueryCapabilities`）
+- **THEN** 服务端返回标准 32 字节成功回复而非 `BadImplementation`
+
+### Requirement: 嵌入式 X11 标准焦点协议与单调服务器时钟
+嵌入式 XServer MUST 完整支持标准焦点协议：`WindowRequests.setInputFocus` 正确解析目标 `windowId`、基于单调时钟 `XServerClock` 发送合规非零时间戳的 `WM_TAKE_FOCUS`、发送标准 32 字节 `FocusIn`/`FocusOut` 与 ICCCM `ClientMessage`、在子窗口销毁或换父后优先向 owner 归还焦点，并向 `user.reg` 写入 `Software\Wine\X11 Driver` `UseTakeFocus=N`。
+
+#### Scenario: 主窗口与所属弹窗间焦点流转
+- **WHEN** 用户点击主窗口或其 Vulkan 子表面，随后弹出并关闭带 `window_group` 的对话框
+- **THEN** XServer 向上聚焦主应用并发送标准 `FocusIn`/`FocusOut` 事件，弹窗关闭后焦点自动归还 owner 窗口，不产生悬空窗口 ID
+
+### Requirement: 零妥协 Wine 温热复用、无损冷启瘦身与标准虚拟光驱挂载
+系统 MUST 在不削减诊断能力与不丢失配置隔离的前提下，支持同配置签名的 `wineserver` 短时温热复用（`--persistent=180`）与冷启动无损瘦身（包括 `winemenubuilder.exe=d`、离线无用服务按需启动 `Start=3`、`fonts.conf` 内容未变保活 `mtime` 与高效稳态 Box64 兼容档）；同时 MUST 支持单游戏标准 Wine 虚拟光驱挂载（`dosdevices/e:` 带 `.shiori_virtual_cdrom_e` 归属保护指向游戏目录，并在 `system.reg` 写入 `[Software\Wine\Drives] "e:"="cdrom"`，关闭时自动清理，零 DRM 绕过逻辑）。
+
+#### Scenario: 同签名连续启动复用温热容器，切换配置自动冷重启
+- **WHEN** 两场游戏具有完全一致的容器签名（运行时、区域、渲染器、虚拟桌面、分辨率、虚拟光驱、视频安全模式、FEX 组件态）且温热 `wineserver` 存活
+- **THEN** 第二场启动跳过离线注册表重写与后台冷启，并记录 `warmServerHit=true`；一旦任一签名字段变更，则自动执行完整清理并重写注册表
+
+#### Scenario: 开启与关闭单游戏标准 Wine 虚拟光驱
+- **WHEN** 某作品开启 `mountVirtualCdRom = true` 启动，随后另一作品以 `mountVirtualCdRom = false` 启动
+- **THEN** 前者在容器创建指向游戏目录的 `dosdevices/e:` 符号链接并写入 `"e:"="cdrom"`，后者自动移除 `dosdevices/e:` 与对应注册表键值
+
+### Requirement: Unity 窗口安全参数与 `libvulkan_wrapper.so` 实测约束（D5）
+系统 MUST 在启动 `engineId == "unity"` 作品时附带安全非独占窗口参数（含 `-force-gfx-direct -force-d3d11-singlethread` 与 Mono 安全 Box64 档），在 DXVK 环境下启用 `DXVK_ASYNC=1` 与单令牌分号黑名单 `WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id`，并在详细诊断模式下设置受 `libvulkan_wrapper.so` 实测识别的 `WRAPPER_LOG_LEVEL=info,error`（仅认 `info,error,shader,validation,bcn`，严禁传 `debug`）与全阶段 `# Timing:` 耗时打点，异步缓冲写盘不阻塞进程输出管道。
+
+#### Scenario: 启动 Unity + DXVK 作品并遵守 Wrapper 日志与黑名单约束
+- **WHEN** 以详细诊断模式启动 Unity 视觉小说
+- **THEN** 启动命令包含非独占与单线程 D3D11 参数，环境包含 `DXVK_ASYNC=1`、`WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id` 与 `WRAPPER_LOG_LEVEL=info,error`，会话日志包含 `# Timing:` 阶段耗时汇总
+
+### Requirement: Proton ARM64EC + FEXCore 2605 双路线协同与驱动重链（D6）
+系统 MUST 在 `Proton Wine 11.0-7 ARM64EC` 与 `FEXCore 2605`（`libarm64ecfex.dll` + `libwow64fex.dll`）双齐备时方激活 ARM64EC 路线，放行包内合法相对符号链接并补全 `+x`；仅在 `virtualDesktop == true` 时注入 `WINE_NO_DUPLICATE_EXPLORER=1`，无虚拟桌面下 MUST 从子进程环境显式清除该键；在 `proton-x86_64`（WoW64）与 `proton-arm64ec` 间切换时，MUST 重链 `drive_c/windows/system32/drivers/*.sys`（`.shiori_dll_links` v2，仅清理旧 Wine 内置软链、保留第三方实体 DLL）并双向还原 `system.reg` `[Software\Microsoft\Wow64\x86]` 与 `[Software\Microsoft\Wow64\amd64]`。
+
+#### Scenario: ARM64EC 与 32 位 WoW64 双向无缝互切
+- **WHEN** 用户先以 ARM64EC + FEXCore 启动 64 位作品，随后切回 WoW64 + Box64 启动 32 位经典作品
+- **THEN** 两次切换均自动重链 `system32/drivers/*.sys` 并双向恢复 `Wow64` 注册表映射，不发生 `MountMgr`/`SharedGpuResources` `c0000142` 加载失败或无虚拟桌面 `explorer.exe` 秒退
+
+### Requirement: `wineserver` 无损注册表落盘与保守 Box64 守护配置（D4 · `v0.2.8` 待真机验真）
+`WarmWineServer.stopAll` MUST 先向健康在跑的 `wineserver` 发送 `-k15`（`SIGTERM -> flush_registry()`）并轮询最多 400ms 确认退服与 `.reg` 写盘，随后再清扫残留客户端；Box64 `wineserver` 单独启用保守 DynaRec（`STRONGMEM=2, BIGBLOCK=0, CALLRET=0, FASTNAN=0`），注册表工具退出强制冷落盘；MUST NOT 退回 `-k9`、裸 `-k` 或先杀客户端再停服。（`v0.2.8` 已过服务端单测与隔离实调，待真机覆写补证。）
+
+#### Scenario: 注册表工具退出时安全写盘且不触发 Box64 `wineserver` 崩溃
+- **WHEN** 可执行注册表辅助工具写入键值后退出并触发 `WarmWineServer.stopAll`
+- **THEN** 停服流程先向 `wineserver` 发送 `-k15` 触发原子 `flush_registry()` 并记录写盘前后 `.reg` 字节数与时间戳，再清扫残留后台服务，注册表写入持久保留

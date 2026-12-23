@@ -101,11 +101,11 @@ class CrashDoctorTest {
             .any { it.ruleId == "cdrom-missing" && "虚拟光驱（E:）" in it.explanationZh })
         val regFinding = CrashDoctorEngine.diagnose(
             "",
-            launch.copy(detectedRegistryTool = "注册表恢复.exe"),
+            launch.copy(detectedRegistryTool = "注册表修复工具.exe"),
         ).single()
         assertEquals("registry-recovery-tool", regFinding.ruleId)
-        assertTrue("注册表恢复.exe" in regFinding.explanationZh)
-        assertTrue(CrashDoctorEngine.diagnose("", launch.copy(detectedRegistryTool = "注册表恢复.exe", terminatedByUser = true)).isEmpty())
+        assertTrue("注册表修复工具.exe" in regFinding.explanationZh)
+        assertTrue(CrashDoctorEngine.diagnose("", launch.copy(detectedRegistryTool = "注册表修复工具.exe", terminatedByUser = true)).isEmpty())
         // Registry helper that ran regedit.exe cleanly and exited 1 from ping countdown must not raise an early-exit alarm.
         assertTrue(
             CrashDoctorEngine.diagnose(
@@ -259,10 +259,10 @@ class CrashDoctorTest {
             metadataJson = """{"gpuRenderer":"Adreno (TM) 735","androidSdk":36}""",
             rawLogs = mapOf(
                 "xserver.log" to "GL onSurfaceCreated renderer=Adreno 735",
-                "env_snapshot.txt" to "path=/storage/emulated/0/Games/chugui/Game.exe",
+                "env_snapshot.txt" to "path=/storage/emulated/0/Games/SampleNovel/Game.exe",
                 "session_c516d8c1.log" to "Failed to open /etc/machine-id, error No such file",
             ),
-            gameDirPath = "/storage/emulated/0/Games/chugui",
+            gameDirPath = "/storage/emulated/0/Games/SampleNovel",
             sanitizePaths = false,
         )
         ZipFile(zipFile).use { zip ->
@@ -270,7 +270,7 @@ class CrashDoctorTest {
             assertTrue("logs/xserver.log" in entries)
             assertTrue("logs/env_snapshot.txt" in entries)
             assertTrue("logs/session_c516d8c1.log" in entries)
-            assertTrue("/storage/emulated/0/Games/chugui/Game.exe" in entries.getValue("logs/env_snapshot.txt"))
+            assertTrue("/storage/emulated/0/Games/SampleNovel/Game.exe" in entries.getValue("logs/env_snapshot.txt"))
             assertTrue("/etc/machine-id" in entries.getValue("logs/session_c516d8c1.log"))
         }
     }

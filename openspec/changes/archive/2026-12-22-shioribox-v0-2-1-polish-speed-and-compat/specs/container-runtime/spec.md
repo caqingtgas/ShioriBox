@@ -25,8 +25,8 @@
 - **THEN** 前者在容器创建指向游戏目录的 `dosdevices/e:` 符号链接并写入 `"e:"="cdrom"`，后者自动移除 `dosdevices/e:` 与对应注册表键值
 
 ### Requirement: Unity 窗口安全参数与 DXVK/Vulkan 调试增强
-系统 MUST 在启动 `engineId == "unity"` 作品时附带安全非独占窗口参数（避免独占全屏交换链挂死），在 DXVK 环境下启用 `DXVK_ASYNC=1` 并在详细诊断模式下开启 `WRAPPER_LOG_LEVEL=debug` 与全阶段 `# Timing:` 耗时打点，且异步缓冲写盘不阻塞进程输出管道。
+系统 MUST 在启动 `engineId == "unity"` 作品时附带安全非独占窗口参数（避免独占全屏交换链挂死），在 DXVK 环境下启用 `DXVK_ASYNC=1` 与单令牌分号黑名单 `WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id`，并在详细诊断模式下开启受 `libvulkan_wrapper.so` 实测识别的 `WRAPPER_LOG_LEVEL=info,error`（严禁传无效值 `debug`）与全阶段 `# Timing:` 耗时打点，且异步缓冲写盘不阻塞进程输出管道。
 
 #### Scenario: 启动 Unity + DXVK 作品并生成完整耗时与图形诊断
 - **WHEN** 以详细诊断模式启动 Unity 视觉小说
-- **THEN** 启动命令包含非独占窗口参数，环境包含 `DXVK_ASYNC=1` 与 `WRAPPER_LOG_LEVEL=debug`，会话日志包含 `# Timing:` 阶段耗时汇总
+- **THEN** 启动命令包含非独占窗口参数，环境包含 `DXVK_ASYNC=1`、`WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id` 与 `WRAPPER_LOG_LEVEL=info,error`，会话日志包含 `# Timing:` 阶段耗时汇总
