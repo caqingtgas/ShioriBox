@@ -34,6 +34,7 @@ import kotlin.math.hypot
 class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfaceHost {
 
     private var xServer: XServer? = null
+    @Volatile
     private var xServerView: XServerView? = null
     private var session: ActiveVnSession? = null
     private var config: TouchGestureConfig = TouchGestureConfig()
@@ -177,6 +178,28 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
             }
             runCatching { latch.await(2, TimeUnit.SECONDS) }
         }
+    }
+
+    override fun captureCanvasSnapshot(maxDimension: Int, timeoutMs: Long): CanvasFrameSnapshot? {
+        val renderer = xServerView?.renderer ?: return null
+        val effectiveTimeout = if (Looper.myLooper() == Looper.getMainLooper()) {
+            minOf(timeoutMs, 150L)
+        } else {
+            timeoutMs
+        }
+        val result = runCatching {
+            renderer.captureFrameThumbnail(maxDimension, effectiveTimeout)
+        }.getOrNull() ?: return null
+        return CanvasFrameSnapshot(
+            jpegBytes = result.jpegBytes,
+            width = result.width,
+            height = result.height,
+            source = result.source ?: "none",
+            blackRatio = result.blackRatio,
+            meanLuma = result.meanLuma,
+            captureMs = result.captureMs,
+            error = result.error,
+        )
     }
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {

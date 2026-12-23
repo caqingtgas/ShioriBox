@@ -1,0 +1,327 @@
+package io.github.caqingtgas.shioribox.diag
+
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
+import android.content.Context
+import android.os.Build
+import androidx.annotation.RequiresApi
+import io.github.caqingtgas.shioribox.BuildConfig
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class PendingCrashReport(
+    val crashReportText: String?,
+    val exitReasonsText: String?,
+    val crashTimestampEpochMs: Long,
+    internal val sourceCrashFiles: List<File> = emptyList(),
+    internal val candidateLastExitTs: Long = 0L,
+)
+
+object AppCrashTracker {
+    private const val PREFS_NAME = "shioribox_crash_tracker"
+    private const val KEY_LAST_SEEN_EXIT_TS = "last_seen_exit_ts"
+    private const val PENDING_PREFIX = "pending_crash_"
+    private const val PENDING_SUFFIX = ".txt"
+    private const val MAX_STACK_CHARS = 64 * 1024
+    private const val MAX_COMBINED_CRASH_CHARS = 128 * 1024
+    private const val MAX_EXIT_TRACE_BYTES = 64 * 1024
+    private const val MAX_TRACE_SCAN_BYTES = 4 * 1024 * 1024
+
+    private val installed = AtomicBoolean(false)
+    private val consumeLock = Any()
+
+    fun install(context: Context) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        if (!installed.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                writePendingCrashSafely(appContext, thread, throwable)
+            } catch (_: Throwable) {
+                // Never throw from the crash handler or swallow the original crash.
+            } finally {
+                previous?.uncaughtException(thread, throwable)
+            }
+        }
+    }
+
+    /**
+     * Reads pending crash files and new historical exit reasons WITHOUT deleting source files or
+     * advancing the cursor yet. Call [acknowledgePendingCrashReport] only after the bundle has been
+     * durably enqueued into [TelemetryQueueStore].
+     */
+    fun peekPendingCrashReport(context: Context): PendingCrashReport? {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return null
+        synchronized(consumeLock) {
+            val appContext = context.applicationContext
+            val crashPeek = peekPendingCrashFiles(appContext)
+            val exitPeek = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { peekHistoricalExitReasonsApi30(appContext) }.getOrNull()
+            } else {
+                null
+            }
+            val crashText = crashPeek.text
+            val exitText = exitPeek?.text
+
+            if (crashText.isNullOrBlank() && exitText.isNullOrBlank()) {
+                // Still advance cursor if there were only benign normal exits since last boot.
+                if (exitPeek != null && exitPeek.maxSeenTs > exitPeek.previousSeenTs) {
+                    advanceExitCursorLocked(appContext, exitPeek.maxSeenTs)
+                }
+                return null
+            }
+            val ts = maxOf(crashPeek.latestTs, exitPeek?.latestAbnormalTs ?: 0L)
+                .takeIf { it > 0L } ?: System.currentTimeMillis()
+            return PendingCrashReport(
+                crashReportText = crashText?.takeIf { it.isNotBlank() },
+                exitReasonsText = exitText?.takeIf { it.isNotBlank() },
+                crashTimestampEpochMs = ts,
+                sourceCrashFiles = crashPeek.files,
+                candidateLastExitTs = exitPeek?.maxSeenTs ?: 0L,
+            )
+        }
+    }
+
+    /**
+     * Commits consumption of a previously peeked [PendingCrashReport] after durable enqueue.
+     */
+    fun acknowledgePendingCrashReport(context: Context, report: PendingCrashReport) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        synchronized(consumeLock) {
+            val appContext = context.applicationContext
+            for (file in report.sourceCrashFiles) {
+                runCatching { Files.deleteIfExists(file.toPath()) }
+            }
+            if (report.candidateLastExitTs > 0L) {
+                advanceExitCursorLocked(appContext, report.candidateLastExitTs)
+            }
+        }
+    }
+
+    fun consumePendingCrashReport(context: Context): PendingCrashReport? {
+        val report = peekPendingCrashReport(context) ?: return null
+        acknowledgePendingCrashReport(context, report)
+        return report
+    }
+
+    private fun advanceExitCursorLocked(appContext: Context, candidateTs: Long) {
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getLong(KEY_LAST_SEEN_EXIT_TS, 0L)
+        if (candidateTs > existing) {
+            prefs.edit().putLong(KEY_LAST_SEEN_EXIT_TS, candidateTs).apply()
+        }
+    }
+
+    private fun writePendingCrashSafely(appContext: Context, thread: Thread, throwable: Throwable) {
+        val nowMs = System.currentTimeMillis()
+        val logsDir = File(appContext.filesDir, "logs")
+        if (!logsDir.exists()) {
+            logsDir.mkdirs()
+        }
+        val target = File(logsDir, "$PENDING_PREFIX$nowMs$PENDING_SUFFIX")
+        val sw = StringWriter(4096)
+        PrintWriter(sw).use { pw ->
+            throwable.printStackTrace(pw)
+            pw.flush()
+        }
+        val stack = sw.toString().let {
+            if (it.length > MAX_STACK_CHARS) it.take(MAX_STACK_CHARS) + "\n... [stack trace truncated]\n" else it
+        }
+        val content = buildString {
+            appendLine("=== ShioriBox Uncaught Exception ===")
+            appendLine("timestampUtc=${formatUtc(nowMs)}")
+            appendLine("timestampEpochMs=$nowMs")
+            appendLine("appVersion=${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("device=${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLine("android=${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+            appendLine("abi=${Build.SUPPORTED_ABIS.joinToString(",")}")
+            appendLine("thread=${thread.name} (id=${thread.id})")
+            appendLine("exception=${throwable.javaClass.name}: ${throwable.message.orEmpty()}")
+            appendLine("--- Stack Trace ---")
+            append(stack)
+            if (!stack.endsWith('\n')) append('\n')
+        }
+        FileOutputStream(target).use { fos ->
+            fos.write(content.toByteArray(Charsets.UTF_8))
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+    }
+
+    private data class CrashFilePeek(val text: String?, val latestTs: Long, val files: List<File>)
+
+    private fun peekPendingCrashFiles(appContext: Context): CrashFilePeek {
+        val logsDir = File(appContext.filesDir, "logs")
+        if (!Files.isDirectory(logsDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            return CrashFilePeek(null, 0L, emptyList())
+        }
+        val pendingFiles = logsDir.listFiles { f ->
+            f.name.startsWith(PENDING_PREFIX) &&
+                f.name.endsWith(PENDING_SUFFIX) &&
+                Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)
+        }?.sortedBy { it.lastModified() }.orEmpty()
+        if (pendingFiles.isEmpty()) return CrashFilePeek(null, 0L, emptyList())
+
+        val combined = StringBuilder()
+        var latestTs = 0L
+        for (file in pendingFiles) {
+            val parsedTs = file.name
+                .removePrefix(PENDING_PREFIX)
+                .removeSuffix(PENDING_SUFFIX)
+                .toLongOrNull()
+                ?: file.lastModified()
+            if (parsedTs > latestTs) latestTs = parsedTs
+
+            val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+            if (text.isNotBlank() && combined.length < MAX_COMBINED_CRASH_CHARS) {
+                if (combined.isNotEmpty()) combined.append("\n")
+                val remaining = MAX_COMBINED_CRASH_CHARS - combined.length
+                if (text.length <= remaining) {
+                    combined.append(text)
+                } else {
+                    combined.append(text.take(remaining)).append("\n... [crash report truncated]\n")
+                }
+            }
+        }
+        val result = combined.toString().takeIf { it.isNotBlank() }
+        return CrashFilePeek(result, latestTs, pendingFiles)
+    }
+
+    private data class ExitReasonsPeek(
+        val text: String?,
+        val latestAbnormalTs: Long,
+        val previousSeenTs: Long,
+        val maxSeenTs: Long,
+    )
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun peekHistoricalExitReasonsApi30(appContext: Context): ExitReasonsPeek? {
+        val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+        val history = am.getHistoricalProcessExitReasons(appContext.packageName, 0, 5)
+        if (history.isEmpty()) return null
+
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastSeenTs = prefs.getLong(KEY_LAST_SEEN_EXIT_TS, 0L)
+
+        var maxSeenTs = lastSeenTs
+        for (info in history) {
+            if (info.timestamp > maxSeenTs) {
+                maxSeenTs = info.timestamp
+            }
+        }
+
+        val abnormalReasons = setOf(
+            ApplicationExitInfo.REASON_CRASH,
+            ApplicationExitInfo.REASON_CRASH_NATIVE,
+            ApplicationExitInfo.REASON_ANR,
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            ApplicationExitInfo.REASON_SIGNALED,
+            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
+        )
+        val matched = history
+            .filter { it.timestamp > lastSeenTs && it.reason in abnormalReasons }
+            .sortedBy { it.timestamp }
+        if (matched.isEmpty()) {
+            return ExitReasonsPeek(null, 0L, lastSeenTs, maxSeenTs)
+        }
+
+        val sb = StringBuilder()
+        sb.appendLine("=== Historical Process Exit Reasons (API ${Build.VERSION.SDK_INT}) ===")
+        sb.appendLine("package=${appContext.packageName} count=${matched.size}")
+        for (info in matched) {
+            sb.appendLine()
+            sb.appendLine("--- Exit Event ---")
+            sb.appendLine("timestampUtc=${formatUtc(info.timestamp)}")
+            sb.appendLine("timestampEpochMs=${info.timestamp}")
+            sb.appendLine("pid=${info.pid} process=${info.processName}")
+            sb.appendLine("reason=${exitReasonLabelApi30(info.reason)} (${info.reason})")
+            sb.appendLine("status=${info.status} importance=${info.importance}")
+            sb.appendLine("pssKiB=${info.pss} rssKiB=${info.rss}")
+            sb.appendLine("description=${info.description.orEmpty()}")
+            val trace = runCatching {
+                info.traceInputStream?.use { stream -> readStreamTailUtf8(stream, MAX_EXIT_TRACE_BYTES) }
+            }.getOrNull()
+            if (!trace.isNullOrBlank()) {
+                sb.appendLine("--- Trace Tail (<= 64 KiB) ---")
+                sb.append(trace)
+                if (!trace.endsWith('\n')) sb.append('\n')
+            }
+        }
+        return ExitReasonsPeek(sb.toString(), matched.last().timestamp, lastSeenTs, maxSeenTs)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun exitReasonLabelApi30(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_CRASH -> "REASON_CRASH"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "REASON_CRASH_NATIVE"
+        ApplicationExitInfo.REASON_ANR -> "REASON_ANR"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "REASON_LOW_MEMORY"
+        ApplicationExitInfo.REASON_SIGNALED -> "REASON_SIGNALED"
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "REASON_EXCESSIVE_RESOURCE_USAGE"
+        else -> "REASON_$reason"
+    }
+
+    internal fun readStreamTailUtf8(input: InputStream, maxBytes: Int = MAX_EXIT_TRACE_BYTES): String {
+        if (maxBytes <= 0) return ""
+        val ring = ByteArray(maxBytes)
+        val buf = ByteArray(8192)
+        var writePos = 0
+        var totalRead = 0L
+        var truncated = false
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            var offset = 0
+            var remaining = n
+            while (remaining > 0) {
+                val chunk = minOf(remaining, maxBytes - writePos)
+                System.arraycopy(buf, offset, ring, writePos, chunk)
+                writePos = (writePos + chunk) % maxBytes
+                offset += chunk
+                remaining -= chunk
+            }
+            totalRead += n
+            if (totalRead >= MAX_TRACE_SCAN_BYTES) {
+                truncated = true
+                break
+            }
+        }
+        if (totalRead == 0L) return ""
+        val ordered = if (totalRead <= maxBytes) {
+            ring.copyOf(totalRead.toInt())
+        } else {
+            truncated = true
+            ByteArray(maxBytes).also { out ->
+                val tailLen = maxBytes - writePos
+                System.arraycopy(ring, writePos, out, 0, tailLen)
+                System.arraycopy(ring, 0, out, tailLen, writePos)
+            }
+        }
+        var start = 0
+        if (truncated) {
+            // Skip any leading UTF-8 continuation bytes after tail slice.
+            while (start < ordered.size && (ordered[start].toInt() and 0xC0) == 0x80) {
+                start++
+            }
+        }
+        val body = String(ordered, start, ordered.size - start, Charsets.UTF_8)
+        return if (truncated) "[earlier trace omitted; tail ${ordered.size - start}B]\n$body" else body
+    }
+
+    private fun formatUtc(epochMs: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date(epochMs))
+    }
+}

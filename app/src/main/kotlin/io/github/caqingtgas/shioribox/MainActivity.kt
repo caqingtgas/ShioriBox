@@ -25,6 +25,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import io.github.caqingtgas.shioribox.diag.DebugTelemetryDeepLinkParser
+import io.github.caqingtgas.shioribox.diag.DeepLinkParseResult
 import io.github.caqingtgas.shioribox.ui.MainViewModel
 import io.github.caqingtgas.shioribox.ui.ShioriAppRoot
 import io.github.caqingtgas.shioribox.ui.game.VnGameActivity
@@ -82,6 +84,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            handleTelemetryDeepLink(intent)
+        }
 
         setContent {
             val settings by viewModel.settings.collectAsState()
@@ -131,9 +136,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleTelemetryDeepLink(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.refreshRuntimeStatus()
+    }
+
+    private fun handleTelemetryDeepLink(intent: Intent?) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        when (val result = DebugTelemetryDeepLinkParser.parse(intent)) {
+            DeepLinkParseResult.NotTelemetryLink -> Unit
+            is DeepLinkParseResult.Valid -> viewModel.proposeTelemetryDeepLink(result.pending)
+            is DeepLinkParseResult.Invalid -> {
+                Toast.makeText(this, "诊断配置链接无效：${result.reasonZh}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     private fun ensureStorageAccessThenPickDirectory() {

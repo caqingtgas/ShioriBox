@@ -64,6 +64,55 @@ data class PreparedLaunchPlan(
     val warmServerReused: Boolean = false,
 )
 
+data class CanvasFrameSnapshot(
+    val jpegBytes: ByteArray?,
+    val width: Int,
+    val height: Int,
+    val source: String, // "gl" | "drawable" | "none"
+    val blackRatio: Float, // 0f..1f, -1f if unavailable
+    val meanLuma: Float, // 0f..255f, -1f if unavailable
+    val captureMs: Long,
+    val error: String? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is CanvasFrameSnapshot) return false
+        if (jpegBytes != null) {
+            if (other.jpegBytes == null || !jpegBytes.contentEquals(other.jpegBytes)) return false
+        } else if (other.jpegBytes != null) {
+            return false
+        }
+        return width == other.width &&
+            height == other.height &&
+            source == other.source &&
+            blackRatio == other.blackRatio &&
+            meanLuma == other.meanLuma &&
+            captureMs == other.captureMs &&
+            error == other.error
+    }
+
+    override fun hashCode(): Int {
+        var result = jpegBytes?.contentHashCode() ?: 0
+        result = 31 * result + width
+        result = 31 * result + height
+        result = 31 * result + source.hashCode()
+        result = 31 * result + blackRatio.hashCode()
+        result = 31 * result + meanLuma.hashCode()
+        result = 31 * result + captureMs.hashCode()
+        result = 31 * result + (error?.hashCode() ?: 0)
+        return result
+    }
+}
+
+data class LiveSessionSnapshot(
+    val sessionId: String,
+    val capturedAtEpochMs: Long,
+    val durationMs: Long,
+    val x11WindowTree: String,
+    val threadSnapshot: String,
+    val canvasSnapshot: CanvasFrameSnapshot?,
+)
+
 data class VnSessionOutcome(
     val sessionId: String,
     val exitCode: Int,
@@ -71,6 +120,10 @@ data class VnSessionOutcome(
     val logFile: File?,
     val rawLogSnippet: String,
     val findings: List<DiagnosticFinding>,
+    val stopReason: String = "PROCESS_EXITED",
+    val lastCanvasSnapshot: CanvasFrameSnapshot? = null,
+    val lastX11WindowTree: String? = null,
+    val lastThreadSnapshot: String? = null,
 )
 
 data class TouchGestureConfig(
@@ -85,6 +138,7 @@ data class TouchGestureConfig(
 
 interface VnDisplaySurfaceHost {
     fun attachXServer(xServer: XServer?)
+    fun captureCanvasSnapshot(maxDimension: Int = 640, timeoutMs: Long = 500L): CanvasFrameSnapshot? = null
 }
 
 interface ActiveVnSession {
@@ -94,4 +148,5 @@ interface ActiveVnSession {
     fun setCtrlHeld(held: Boolean)
     fun sendKeyTap(xKeySym: Int)
     fun stopGracefully(reason: String = "USER_STOP")
+    fun captureLiveSnapshotReadOnly(includeCanvas: Boolean = true): LiveSessionSnapshot? = null
 }

@@ -13,6 +13,27 @@ val signingProps = if (signingPropsFile.exists()) {
     Properties().apply { signingPropsFile.inputStream().use(::load) }
 } else null
 
+val telemetryPropsFile = rootProject.file("telemetry.properties")
+val telemetryProps = if (telemetryPropsFile.exists()) {
+    Properties().apply { telemetryPropsFile.inputStream().use(::load) }
+} else null
+
+fun readTelemetryProperty(vararg keys: String): String {
+    val props = telemetryProps ?: return ""
+    for (key in keys) {
+        val value = props.getProperty(key)?.trim()
+        if (!value.isNullOrEmpty()) return value
+    }
+    return ""
+}
+
+fun escapeBuildConfig(value: String): String =
+    value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+
 android {
     namespace = "io.github.caqingtgas.shioribox"
     compileSdk = 35
@@ -23,8 +44,8 @@ android {
         // Sideload container compatibility: targetSdk 28 allows execve() of Bionic Wine/Box64 binaries in app filesDir.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 15
-        versionName = "0.2.8"
+        versionCode = 16
+        versionName = "0.2.9"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -51,9 +72,27 @@ android {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             isMinifyEnabled = false
+            val defaultTelemetryUrl = readTelemetryProperty(
+                "telemetry.url",
+                "TELEMETRY_URL",
+                "telemetryUrl",
+                "url",
+            )
+            val defaultTelemetryToken = readTelemetryProperty(
+                "telemetry.token",
+                "TELEMETRY_TOKEN",
+                "telemetryToken",
+                "token",
+            )
+            buildConfigField("boolean", "TELEMETRY_CAPABLE", "true")
+            buildConfigField("String", "DEFAULT_TELEMETRY_URL", "\"${escapeBuildConfig(defaultTelemetryUrl)}\"")
+            buildConfigField("String", "DEFAULT_TELEMETRY_TOKEN", "\"${escapeBuildConfig(defaultTelemetryToken)}\"")
         }
         release {
             isMinifyEnabled = false
+            buildConfigField("boolean", "TELEMETRY_CAPABLE", "false")
+            buildConfigField("String", "DEFAULT_TELEMETRY_URL", "\"\"")
+            buildConfigField("String", "DEFAULT_TELEMETRY_TOKEN", "\"\"")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -119,6 +158,7 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.okhttp)
 
     testImplementation(libs.junit4)
 }

@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.8"><img src="https://img.shields.io/badge/Release-v0.2.8-5B8DEF.svg?style=flat-square" alt="Release: v0.2.8" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.9"><img src="https://img.shields.io/badge/Release-v0.2.9-5B8DEF.svg?style=flat-square" alt="Release: v0.2.9" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.8`（Box64 `wineserver` 防崩落盘顺序修正与 Syscall/PC 级 Hang X-Ray v2 版 · 待真机覆写验真）**  
-> 本版基于 `v0.2.7` 真机诊断包揪出的两项一线实证直击根因：1）`v0.2.7` 中中文注册表修复辅助工具退出时先批量强杀 5 个 Box64 后台服务，导致 Box64 下的 `wineserver` 在 `-k15` 抵达前即触发 `SIGSEGV`（`wineserver crashed`）未能写盘；`v0.2.8` 将 `WarmWineServer.stopAll` 调整为**先对健康在跑的 `wineserver` 发 `wineserver -k15`（`SIGTERM`）并等待最多 400ms 原子写盘退服、最后再扫尾残留客户端**，同时将 Box64 `wineserver` 单独切换为高稳健保守 DynaRec 参数（不影响游戏本体帧率），并在日志中输出写盘前后 `.reg` 字节数与时间戳；2）`v0.2.7` 的 `[HangXRay]` 首次证实 64 位 Unity 2021 样本并非死锁，而是主线程 100% 忙等 `do_sys_poll`（`state=R, utime=511, stime=1581`），`v0.2.8` 升级 `HangXRay v2`（优先纳入 `wineserver` 与全量 64 线程按 CPU 降序排前，并解析热线程的 `/proc/<pid>/task/<tid>/syscall`、`/proc/<pid>/maps` 模块+偏移、上下文切换次数与 100ms 增量采样），一次复现即可精确定位忙等模块与系统调用。服务端全量单元测试 **143/143 通过**、9 个 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.9`（Debug 诊断 5 维深化抓取与可选自动回传版 · 待真机覆写验真）**  
+> 本版在严格保留 `v0.2.8` 核心运行基线（`wineserver -k15` 无损落盘顺序、保守 Box64 `wineserver` 配置与 Unity 启动参数零改动）的前提下，围绕远程真机高效排障增量引入两项能力：1）**Debug 构建期可选本地注入自动回传与 Release 物理零遥测**：通过 `debug`/`release` 双 SourceSet 物理隔离，仅 `debug` 变体可选读取本地 `.gitignore` 忽略的 `telemetry.properties` 或经显式确认的仅 Debug HTTPS 深链启用单局增量包、幂等去重、非阻塞异步队列与游玩悬浮胶囊一键上报；`release` APK 物理零遥测、零调试深链、零预设域名/令牌，且原生 `.so` 统一启用 `-ffile-prefix-map` 与 `--strip-debug` 路径脱敏；2）**5 维只读深化诊断抓取**：新增 JVM 崩溃栈与 Android 11+ `ApplicationExitInfo` 退因、画布缩略与黑屏率采样 + X11 窗口树、多引擎运行日志与只读目录浅清单（零版权资产/零存档打包）、`5s`/`15s`/`30s` 运行态心跳、以及 `HangXRay v2` SELinux `/proc` 读错显式化与 `user.reg`/`system.reg` 前后段 Diff。服务端全量单元测试 **181/181 通过**（`:core-vn` 61 + `:core-runtime` 88 + `:app` 32）、双包 9 个 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、Release APK 全量 571 条目通过零遥测核验。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

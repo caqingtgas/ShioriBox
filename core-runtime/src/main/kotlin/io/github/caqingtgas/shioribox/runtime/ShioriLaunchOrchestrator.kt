@@ -47,11 +47,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -169,9 +171,69 @@ class ShioriLaunchOrchestrator(
         private const val DLL_OVERRIDE_SECTION = "Software\\Wine\\DllOverrides"
         private const val SESSION_ACQUIRE_TIMEOUT_MS = 4_000L
         private const val SESSION_TAP_HOLD_MS = 50L
+        private val inFlightCanvasCaptures = AtomicInteger(0)
+        private const val MAX_INFLIGHT_CANVAS_CAPTURES = 2
         private val sessionTapExecutor = ScheduledThreadPoolExecutor(1) { work ->
             Thread(work, "shioribox-input-release").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
+
+        /**
+         * Hard caller-side deadline wrapper around [VnDisplaySurfaceHost.captureCanvasSnapshot] so
+         * even an uninterruptible monitor lock (e.g. `Drawable.renderLock`) or slow JPEG compression
+         * can NEVER delay session teardown, HangXRay, or starting the next game.
+         */
+        internal fun runBoundedCanvasCapture(
+            totalTimeoutMs: Long,
+            capture: () -> CanvasFrameSnapshot?,
+        ): CanvasFrameSnapshot? {
+            val budgetMs = totalTimeoutMs.coerceIn(30L, 500L)
+            if (inFlightCanvasCaptures.incrementAndGet() > MAX_INFLIGHT_CANVAS_CAPTURES) {
+                inFlightCanvasCaptures.decrementAndGet()
+                return CanvasFrameSnapshot(
+                    jpegBytes = null,
+                    width = 0,
+                    height = 0,
+                    source = "timeout",
+                    blackRatio = -1f,
+                    meanLuma = -1f,
+                    captureMs = 0L,
+                    error = "capture_worker_busy",
+                )
+            }
+            val startNs = System.nanoTime()
+            val latch = CountDownLatch(1)
+            val resultRef = AtomicReference<CanvasFrameSnapshot?>(null)
+            val worker = Thread({
+                try {
+                    resultRef.set(runCatching(capture).getOrNull())
+                } finally {
+                    latch.countDown()
+                    inFlightCanvasCaptures.decrementAndGet()
+                }
+            }, "shioribox-canvas-snap").apply { isDaemon = true }
+            worker.start()
+            val completed = try {
+                latch.await(budgetMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+            if (!completed) {
+                worker.interrupt()
+                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs).coerceAtLeast(0L)
+                return CanvasFrameSnapshot(
+                    jpegBytes = null,
+                    width = 0,
+                    height = 0,
+                    source = "timeout",
+                    blackRatio = -1f,
+                    meanLuma = -1f,
+                    captureMs = elapsed,
+                    error = "capture_caller_timeout",
+                )
+            }
+            return resultRef.get()
+        }
 
         /** Installs the ordinary files for each architecture; safe copy replaces prefix symlinks. */
         internal fun stageDxvkFromDirectory(
@@ -1230,6 +1292,11 @@ class ShioriLaunchOrchestrator(
         val registryToolLaunch = GameDirectoryScanner.isRegistryHelper(request.executableFile)
         val terminalReason = AtomicReference<String?>(null)
         val hangSnapshot = AtomicReference<String?>(null)
+        val lastX11WindowTree = AtomicReference<String?>(null)
+        val lastCanvasSnapshot = AtomicReference<CanvasFrameSnapshot?>(null)
+        val cachedX11WindowTree = AtomicReference<String?>(null)
+        val cachedCanvasSnapshot = AtomicReference<CanvasFrameSnapshot?>(null)
+        val sessionClosed = AtomicBoolean(false)
         val stopClaimed = AtomicBoolean(false)
         val stopRequested = AtomicBoolean(false)
         val logSnippet = StringBuilder()
@@ -1338,6 +1405,50 @@ class ShioriLaunchOrchestrator(
                 val userStopped = terminalReason.get() != "PROCESS_EXITED"
                 exitCode = runCatching { process.exitValue() }.getOrDefault(-1)
                 durationMs = msSince(launchStartNanos.get())
+                if (request.verboseDiagnostics && !userStopped) {
+                    if (lastX11WindowTree.get() == null) {
+                        val tree = runCatching { xServer.dumpWindowTreeAndFocusBounded(150L) }.getOrNull()
+                            ?.takeIf { it.isNotBlank() && !it.startsWith("# x11_window_tree_timeout") }
+                            ?: cachedX11WindowTree.get()
+                        if (!tree.isNullOrBlank() && lastX11WindowTree.compareAndSet(null, tree)) {
+                            XServerTelemetry.logForSession(shortId, "X11Tree", "\n$tree")
+                        }
+                    }
+                    if (lastCanvasSnapshot.get() == null) {
+                        val liveCanvas = runBoundedCanvasCapture(220L) {
+                            surfaceHost.captureCanvasSnapshot(640, 200L)
+                        }
+                        val cached = cachedCanvasSnapshot.get()
+                        val chosen = when {
+                            liveCanvas?.jpegBytes?.isNotEmpty() == true -> liveCanvas
+                            cached?.jpegBytes?.isNotEmpty() == true -> cached.copy(
+                                error = listOfNotNull(liveCanvas?.error, "cached_at_heartbeat").joinToString("; "),
+                            )
+                            liveCanvas != null -> liveCanvas
+                            else -> CanvasFrameSnapshot(
+                                jpegBytes = null,
+                                width = 0,
+                                height = 0,
+                                source = "none",
+                                blackRatio = -1f,
+                                meanLuma = -1f,
+                                captureMs = 0L,
+                                error = "process_exited_before_capture",
+                            )
+                        }
+                        lastCanvasSnapshot.compareAndSet(null, chosen)
+                    }
+                    if (hangSnapshot.get() == null) {
+                        val liveThreads = runCatching {
+                            wineScope.captureLiveThreadSnapshot(sampleDeltaMs = 0L)
+                        }.getOrNull().orEmpty()
+                        val recordedThreads = liveThreads.ifBlank {
+                            "# no live wine processes at natural exit (exitCode=$exitCode durationMs=$durationMs)"
+                        }
+                        hangSnapshot.compareAndSet(null, recordedThreads)
+                    }
+                }
+                sessionClosed.set(true)
                 runCatching { mouseTap.close() }
                 runCatching { keyTap.close() }
                 XServerTelemetry.logForSession(shortId, "Session",
@@ -1387,6 +1498,8 @@ class ShioriLaunchOrchestrator(
                     writer.flush()
 
                     val lineTimeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.ROOT)
+                    val heartbeatMilestonesMs = longArrayOf(5_000L, 15_000L, 30_000L)
+                    var nextHeartbeatIdx = 0
                     var lastFlushMs = System.currentTimeMillis()
                     var linesSinceFlush = 0
                     var finishedStreamWhileAliveAt = 0L
@@ -1413,6 +1526,31 @@ class ShioriLaunchOrchestrator(
                         }
 
                         if (!resourcesReleased) {
+                            if (request.verboseDiagnostics && nextHeartbeatIdx < heartbeatMilestonesMs.size) {
+                                val started = launchStartNanos.get()
+                                val elapsedMs = if (started != 0L) msSince(started) else 0L
+                                if (elapsedMs >= heartbeatMilestonesMs[nextHeartbeatIdx]) {
+                                    val sec = heartbeatMilestonesMs[nextHeartbeatIdx] / 1_000L
+                                    nextHeartbeatIdx++
+                                    val (focusWinId, mappedWindows) = readX11HeartbeatSummary(xServer)
+                                    val visibleGame = runCatching { hasVisibleGameWindowBounded(xServer, 80L) }.getOrDefault(false)
+                                    val heartbeat = "session=$shortId t=${sec}s procAlive=${process.isAlive} " +
+                                        "firstStdoutMs=${firstStdoutMs.get()} firstWindowMapMs=${firstWindowMapMs.get()} " +
+                                        "hasVisibleGame=$visibleGame focusWinId=$focusWinId mappedWindows=$mappedWindows"
+                                    XServerTelemetry.logForSession(shortId, "Heartbeat", heartbeat)
+                                    LauncherLogger.info(logsDir, "Heartbeat", heartbeat)
+                                    if (sec >= 15L && visibleGame) {
+                                        runCatching { xServer.dumpWindowTreeAndFocusBounded(80L) }
+                                            .getOrNull()
+                                            ?.takeIf { it.isNotBlank() && !it.startsWith("# x11_window_tree_timeout") }
+                                            ?.let { cachedX11WindowTree.set(it) }
+                                        runBoundedCanvasCapture(220L) {
+                                            surfaceHost.captureCanvasSnapshot(640, 200L)
+                                        }?.takeIf { it.jpegBytes?.isNotEmpty() == true }
+                                            ?.let { cachedCanvasSnapshot.set(it) }
+                                    }
+                                }
+                            }
                             when {
                                 !process.isAlive -> {
                                     val launcherExit = process.exitValue()
@@ -1506,6 +1644,10 @@ class ShioriLaunchOrchestrator(
                         logFile = logFile.takeIf { it.isFile },
                         rawLogSnippet = logSnippet.toString(),
                         findings = findings,
+                        stopReason = finalReason,
+                        lastCanvasSnapshot = lastCanvasSnapshot.get(),
+                        lastX11WindowTree = lastX11WindowTree.get(),
+                        lastThreadSnapshot = hangSnapshot.get(),
                     ),
                 )
             }
@@ -1549,16 +1691,47 @@ class ShioriLaunchOrchestrator(
             }
 
             override fun stopGracefully(reason: String) {
-                // Claim shutdown once and capture the live /proc thread snapshot BEFORE signaling
+                // Claim shutdown once and capture the live diagnostics BEFORE signaling
                 // terminalReason/stopRequested so monitorThread (e.g. during launcher handoff)
-                // cannot race ahead, kill processes, and write the session footer without it.
+                // cannot race ahead, kill processes, and write the session footer without them.
                 // Bail out immediately if the session already exited naturally (PROCESS_EXITED).
                 if (terminalReason.get() != null || !stopClaimed.compareAndSet(false, true)) return
                 if (request.verboseDiagnostics) {
+                    // Preserve original HangXRay priority: collect /proc thread snapshot and bounded X11
+                    // window tree first so a stuck render surface can never delay HangXRay or termination.
                     val captured = runCatching { wineScope.captureLiveThreadSnapshot() }.getOrNull()
                     if (!captured.isNullOrBlank()) {
                         hangSnapshot.set(captured)
                         XServerTelemetry.logForSession(shortId, "HangXRay", "\n$captured")
+                    }
+                    val tree = runCatching { xServer.dumpWindowTreeAndFocusBounded(150L) }.getOrNull()
+                        ?.takeIf { it.isNotBlank() && !it.startsWith("# x11_window_tree_timeout") }
+                        ?: cachedX11WindowTree.get()
+                    if (!tree.isNullOrBlank()) {
+                        lastX11WindowTree.compareAndSet(null, tree)
+                        XServerTelemetry.logForSession(shortId, "X11Tree", "\n$tree")
+                    }
+                    val liveCanvas = runBoundedCanvasCapture(260L) {
+                        surfaceHost.captureCanvasSnapshot(640, 240L)
+                    }
+                    val cached = cachedCanvasSnapshot.get()
+                    val chosenCanvas = when {
+                        liveCanvas?.jpegBytes?.isNotEmpty() == true -> liveCanvas
+                        cached?.jpegBytes?.isNotEmpty() == true -> cached.copy(
+                            error = listOfNotNull(liveCanvas?.error, "cached_at_heartbeat").joinToString("; "),
+                        )
+                        else -> liveCanvas
+                    }
+                    if (chosenCanvas != null) {
+                        lastCanvasSnapshot.compareAndSet(null, chosenCanvas)
+                        XServerTelemetry.logForSession(
+                            shortId,
+                            "CanvasSnap",
+                            "source=${chosenCanvas.source} size=${chosenCanvas.width}x${chosenCanvas.height} " +
+                                "blackRatio=${"%.3f".format(Locale.ROOT, chosenCanvas.blackRatio)} " +
+                                "meanLuma=${"%.1f".format(Locale.ROOT, chosenCanvas.meanLuma)} " +
+                                "captureMs=${chosenCanvas.captureMs} err=${chosenCanvas.error ?: "none"}",
+                        )
                     }
                 }
                 if (!terminalReason.compareAndSet(null, reason)) return
@@ -1569,6 +1742,27 @@ class ShioriLaunchOrchestrator(
                 XServerTelemetry.logForSession(shortId, "Session", "stopGracefully session=$shortId reason=$reason")
                 terminateProcessBounded(process, logsDir, "stopGracefully:$reason:$shortId")
             }
+
+            override fun captureLiveSnapshotReadOnly(includeCanvas: Boolean): LiveSessionSnapshot? {
+                if (sessionClosed.get()) return null
+                val started = launchStartNanos.get()
+                val elapsedMs = if (started != 0L) msSince(started) else 0L
+                val x11Tree = runCatching { xServer.dumpWindowTreeAndFocusBounded(200L) }.getOrDefault("")
+                val threads = runCatching { wineScope.captureLiveThreadSnapshot(sampleDeltaMs = 80L) }.getOrDefault("")
+                val canvas = if (includeCanvas) {
+                    runBoundedCanvasCapture(420L) {
+                        surfaceHost.captureCanvasSnapshot(640, 400L)
+                    }
+                } else null
+                return LiveSessionSnapshot(
+                    sessionId = sessionId,
+                    capturedAtEpochMs = System.currentTimeMillis(),
+                    durationMs = elapsedMs,
+                    x11WindowTree = x11Tree,
+                    threadSnapshot = threads,
+                    canvasSnapshot = canvas,
+                )
+            }
         }
         activeSessionHolder.set(activeSession)
         readerThread.start()
@@ -1576,11 +1770,15 @@ class ShioriLaunchOrchestrator(
         return activeSession
     }
 
-    private fun hasVisibleGameWindow(xServer: XServer): Boolean {
+    private fun hasVisibleGameWindow(xServer: XServer): Boolean =
+        hasVisibleGameWindowBounded(xServer, timeoutMs = 150L)
+
+    private fun hasVisibleGameWindowBounded(xServer: XServer, timeoutMs: Long): Boolean {
         data class Bounds(val x1: Int, val y1: Int, val x2: Int, val y2: Int)
         data class Descendant(val window: Window, val parentX: Int, val parentY: Int, val clip: Bounds)
 
-        xServer.lock(XServer.Lockable.WINDOW_MANAGER).use {
+        val lock = xServer.tryLock(timeoutMs, XServer.Lockable.WINDOW_MANAGER) ?: return false
+        lock.use {
             val screen = Bounds(0, 0, xServer.screenInfo.width.toInt(), xServer.screenInfo.height.toInt())
             val pending = ArrayDeque<Descendant>()
             xServer.windowManager.rootWindow.children.forEach { pending.addLast(Descendant(it, 0, 0, screen)) }
@@ -1600,6 +1798,28 @@ class ShioriLaunchOrchestrator(
             }
         }
         return false
+    }
+
+    private fun readX11HeartbeatSummary(xServer: XServer): Pair<Int, Int> {
+        var focusWinId = 0
+        var mappedWindows = 0
+        runCatching {
+            val lock = xServer.tryLock(80L, XServer.Lockable.WINDOW_MANAGER) ?: return -1 to -1
+            lock.use {
+                focusWinId = xServer.windowManager.focusWindowId
+                val root = xServer.windowManager.rootWindow
+                val stack = ArrayDeque<Window>()
+                root.children.forEach { stack.addLast(it) }
+                var visited = 0
+                while (stack.isNotEmpty() && visited < 256) {
+                    val win = stack.removeLast()
+                    visited++
+                    if (win.attributes.isMapped) mappedWindows++
+                    win.children.forEach { stack.addLast(it) }
+                }
+            }
+        }
+        return focusWinId to mappedWindows
     }
 
     private fun acquireSessionSlotOrThrow(logsDir: File, onStage: (String) -> Unit) {

@@ -4,6 +4,16 @@ project(shioribox_runtime LANGUAGES C CXX)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O2 -Wno-unused-function -Wimplicit-function-declaration")
 
+# Remap host workspace paths out of compiled binaries & strip DWARF debug sections in Release/RelWithDebInfo
+# while preserving Debug symbols in Debug builds and keeping Android 15+ 16 KiB ELF alignment intact.
+add_compile_options(
+        $<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=shioribox/cpp>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=shioribox/build>
+)
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    add_link_options(-Wl,--strip-debug)
+endif()
+
 # Enforce Android 15+ 16 KiB ELF page alignment across all shared objects (winlator, vnlocale, adrenotools hooks)
 add_link_options(-Wl,-z,max-page-size=16384)
 

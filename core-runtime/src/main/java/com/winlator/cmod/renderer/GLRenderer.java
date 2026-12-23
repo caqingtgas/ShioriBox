@@ -6,6 +6,8 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.opengl.EGL14;
+import android.opengl.EGLContext;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
 import android.util.Log;
@@ -29,10 +31,14 @@ import com.winlator.cmod.xserver.WindowManager;
 import com.winlator.cmod.xserver.XLock;
 import com.winlator.cmod.xserver.XServer;
 
+import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
@@ -66,6 +72,97 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     private int lastLoggedWindowCount = -1;
     private int updateContentCount = 0;
     private volatile boolean surfaceActive = false;
+    private volatile Thread glThread = null;
+    private final AtomicReference<PendingFrameCapture> pendingFrameCapture = new AtomicReference<>(null);
+    private static final int CAPTURE_JPEG_QUALITY = 72;
+    private static final long MAX_GL_READ_PIXELS = 16L * 1024L * 1024L;
+
+    public static final class FrameCaptureResult {
+        public final byte[] jpegBytes;
+        public final int width;
+        public final int height;
+        public final String source;
+        public final float blackRatio;
+        public final float meanLuma;
+        public final long captureMs;
+        public final String error;
+
+        public FrameCaptureResult(byte[] jpegBytes, int width, int height, String source,
+                float blackRatio, float meanLuma, long captureMs, String error) {
+            this.jpegBytes = jpegBytes;
+            this.width = width;
+            this.height = height;
+            this.source = source;
+            this.blackRatio = blackRatio;
+            this.meanLuma = meanLuma;
+            this.captureMs = captureMs;
+            this.error = error;
+        }
+    }
+
+    private static final class PendingFrameCapture {
+        final CountDownLatch latch = new CountDownLatch(1);
+        volatile ByteBuffer rgbaBuffer;
+        volatile int width;
+        volatile int height;
+        volatile String error;
+
+        void complete(ByteBuffer rgbaBuffer, int width, int height) {
+            this.width = width;
+            this.height = height;
+            this.error = null;
+            this.rgbaBuffer = rgbaBuffer;
+            latch.countDown();
+        }
+
+        void fail(String reason) {
+            this.width = 0;
+            this.height = 0;
+            this.error = reason;
+            this.rgbaBuffer = null;
+            latch.countDown();
+        }
+    }
+
+    public static int[] computeScaledSize(int srcW, int srcH, int maxDim) {
+        if (srcW <= 0 || srcH <= 0 || maxDim <= 0) {
+            return new int[]{0, 0};
+        }
+        int longest = Math.max(srcW, srcH);
+        if (longest <= maxDim) {
+            return new int[]{srcW, srcH};
+        }
+        if (srcW >= srcH) {
+            int dstW = maxDim;
+            int dstH = Math.max(1, Math.round((float) srcH * maxDim / (float) srcW));
+            return new int[]{dstW, dstH};
+        } else {
+            int dstH = maxDim;
+            int dstW = Math.max(1, Math.round((float) srcW * maxDim / (float) srcH));
+            return new int[]{dstW, dstH};
+        }
+    }
+
+    public static float[] computePixelLumaStats(int[] argbPixels) {
+        if (argbPixels == null || argbPixels.length == 0) {
+            return new float[]{-1f, -1f};
+        }
+        int blackCount = 0;
+        long lumaSum = 0L;
+        for (int px : argbPixels) {
+            int r = (px >> 16) & 0xFF;
+            int g = (px >> 8) & 0xFF;
+            int b = px & 0xFF;
+            int luma = (77 * r + 150 * g + 29 * b) >> 8;
+            if (luma < 12) {
+                blackCount++;
+            }
+            lumaSum += luma;
+        }
+        float blackRatio = (float) blackCount / (float) argbPixels.length;
+        float meanLuma = (float) lumaSum / (float) argbPixels.length;
+        return new float[]{blackRatio, meanLuma};
+    }
 
     public static final class WindowRect {
         public final int x, y, width, height;
@@ -251,6 +348,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        glThread = Thread.currentThread();
         surfaceActive = true;
         GPUImage.checkIsSupported();
         String vendor = GLES20.glGetString(GLES20.GL_VENDOR);
@@ -274,6 +372,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     @Override
     public void onSurfaceChanged(GL10 gl, int width, int height) {
+        glThread = Thread.currentThread();
         surfaceWidth = width;
         surfaceHeight = height;
         surfaceActive = true;
@@ -292,12 +391,21 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     public void onSurfaceDetached() {
         surfaceActive = false;
+        PendingFrameCapture pending = pendingFrameCapture.getAndSet(null);
+        if (pending != null) {
+            pending.fail("surface_detached");
+        }
         XServerTelemetry.log("GL", "onSurfaceDetached");
     }
 
     @Override
     public void onDrawFrame(GL10 gl) {
-        if (!surfaceActive || surfaceWidth <= 0 || surfaceHeight <= 0) return;
+        glThread = Thread.currentThread();
+        if (!surfaceActive || surfaceWidth <= 0 || surfaceHeight <= 0) {
+            PendingFrameCapture pending = pendingFrameCapture.getAndSet(null);
+            if (pending != null) pending.fail("surface_inactive");
+            return;
+        }
         if (toggleFullscreen) {
             fullscreen = !fullscreen;
             toggleFullscreen = false;
@@ -305,6 +413,349 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
 
         drawFrame();
+        fulfillPendingFrameCaptureIfAny(activeViewportSnapshot);
+    }
+
+    public FrameCaptureResult captureFrameThumbnail(int maxDimension, long timeoutMs) {
+        long startNs = System.nanoTime();
+        int clampedMaxDim = Math.max(64, Math.min(1024, maxDimension));
+        long clampedTimeoutMs = Math.max(50L, Math.min(500L, timeoutMs));
+        long deadlineNs = startNs + TimeUnit.MILLISECONDS.toNanos(clampedTimeoutMs);
+        String glFailure = null;
+
+        try {
+            if (surfaceActive) {
+                if (Thread.currentThread() == glThread) {
+                    EGLContext ctx = EGL14.eglGetCurrentContext();
+                    ActiveViewportSnapshot snap = activeViewportSnapshot;
+                    if (ctx != null && ctx != EGL14.EGL_NO_CONTEXT && snap != null && drawnFrameCount > 0) {
+                        PendingFrameCapture direct = new PendingFrameCapture();
+                        readGlPixelsInto(snap, direct);
+                        if (direct.rgbaBuffer != null && direct.width > 0 && direct.height > 0) {
+                            if (System.nanoTime() < deadlineNs) {
+                                FrameCaptureResult glResult = encodeRgbaBottomUpToJpeg(
+                                    direct.rgbaBuffer, direct.width, direct.height, clampedMaxDim, startNs, deadlineNs);
+                                if (glResult != null) return glResult;
+                            }
+                            glFailure = System.nanoTime() >= deadlineNs ? "gl_deadline_exceeded" : "gl_encode_failed";
+                        } else {
+                            glFailure = direct.error != null ? direct.error : "gl_direct_read_failed";
+                        }
+                    } else {
+                        glFailure = "gl_thread_no_context";
+                    }
+                } else if (xServerView != null) {
+                    PendingFrameCapture pending = new PendingFrameCapture();
+                    if (pendingFrameCapture.compareAndSet(null, pending)) {
+                        try {
+                            xServerView.requestRender();
+                            long remainingForGl = remainingMs(deadlineNs);
+                            // Reserve a small tail for fallback/encoding when total budget permits.
+                            long glWaitMs = Math.min(Math.max(10L, remainingForGl - 60L), Math.min(clampedTimeoutMs, 260L));
+                            boolean signaled = glWaitMs > 0L && pending.latch.await(glWaitMs, TimeUnit.MILLISECONDS);
+                            if (!signaled && pending.rgbaBuffer == null && pending.error == null) {
+                                glFailure = "gl_timeout";
+                            }
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            glFailure = "gl_interrupted";
+                        } finally {
+                            pendingFrameCapture.compareAndSet(pending, null);
+                        }
+                        if (pending.rgbaBuffer != null && pending.width > 0 && pending.height > 0) {
+                            if (System.nanoTime() < deadlineNs) {
+                                FrameCaptureResult glResult = encodeRgbaBottomUpToJpeg(
+                                    pending.rgbaBuffer, pending.width, pending.height, clampedMaxDim, startNs, deadlineNs);
+                                if (glResult != null) return glResult;
+                            }
+                            glFailure = System.nanoTime() >= deadlineNs ? "gl_deadline_exceeded" : "gl_encode_failed";
+                        } else if (glFailure == null) {
+                            glFailure = pending.error != null ? pending.error : "gl_no_pixels";
+                        }
+                    } else {
+                        glFailure = "gl_capture_busy";
+                    }
+                } else {
+                    glFailure = "no_xserver_view";
+                }
+            } else {
+                glFailure = "surface_inactive";
+            }
+        } catch (Throwable t) {
+            glFailure = "gl_exception:" + t.getClass().getSimpleName();
+        }
+
+        if (remainingMs(deadlineNs) < 20L) {
+            return new FrameCaptureResult(
+                null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                combineErrors(glFailure, "capture_deadline_exceeded"));
+        }
+
+        try {
+            return captureFromLargestDrawable(clampedMaxDim, startNs, deadlineNs, glFailure);
+        } catch (Throwable t) {
+            return new FrameCaptureResult(
+                null, 0, 0, "none", -1f, -1f, elapsedCaptureMs(startNs),
+                combineErrors(glFailure, "drawable_exception:" + t.getClass().getSimpleName()));
+        }
+    }
+
+    private void fulfillPendingFrameCaptureIfAny(ActiveViewportSnapshot snap) {
+        PendingFrameCapture pending = pendingFrameCapture.getAndSet(null);
+        if (pending == null) return;
+        try {
+            readGlPixelsInto(snap, pending);
+        } catch (Throwable t) {
+            pending.fail("gl_read_exception:" + t.getClass().getSimpleName());
+        }
+    }
+
+    private static void readGlPixelsInto(ActiveViewportSnapshot snap, PendingFrameCapture target) {
+        if (snap == null || snap.surfaceWidth <= 0 || snap.surfaceHeight <= 0
+                || snap.viewWidth <= 0 || snap.viewHeight <= 0) {
+            target.fail("no_active_viewport");
+            return;
+        }
+        int readX = Math.max(0, snap.viewOffsetX);
+        int glYRaw = snap.surfaceHeight - snap.viewOffsetY - snap.viewHeight;
+        int readY = Math.max(0, glYRaw);
+        int readW = Math.min(snap.viewWidth - (readX - snap.viewOffsetX), snap.surfaceWidth - readX);
+        int readH = Math.min(snap.viewHeight - (readY - glYRaw), snap.surfaceHeight - readY);
+        if (readW <= 0 || readH <= 0) {
+            target.fail("empty_gl_viewport");
+            return;
+        }
+        long pixelCount = (long) readW * (long) readH;
+        if (pixelCount > MAX_GL_READ_PIXELS) {
+            target.fail("gl_viewport_too_large");
+            return;
+        }
+        ByteBuffer rgba = ByteBuffer.allocateDirect((int) (pixelCount * 4L));
+        GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 4);
+        GLES20.glReadPixels(readX, readY, readW, readH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rgba);
+        int glErr = GLES20.glGetError();
+        if (glErr != GLES20.GL_NO_ERROR) {
+            target.fail("glReadPixels_err_0x" + Integer.toHexString(glErr));
+            return;
+        }
+        rgba.rewind();
+        target.complete(rgba, readW, readH);
+    }
+
+    private FrameCaptureResult captureFromLargestDrawable(int maxDim, long startNs, long deadlineNs, String glFailure) {
+        if (xServer == null || xServer.windowManager == null) {
+            return new FrameCaptureResult(null, 0, 0, "none", -1f, -1f, elapsedCaptureMs(startNs),
+                combineErrors(glFailure, "no_xserver"));
+        }
+
+        long lockBudgetMs = Math.min(remainingMs(deadlineNs), 120L);
+        if (lockBudgetMs <= 0L) {
+            return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                combineErrors(glFailure, "drawable_deadline_exceeded"));
+        }
+
+        int[] sampledArgb = null;
+        int dstW = 0;
+        int dstH = 0;
+        String drawableErr = null;
+
+        try (XLock lock = xServer.tryLock(lockBudgetMs, XServer.Lockable.WINDOW_MANAGER, XServer.Lockable.DRAWABLE_MANAGER)) {
+            if (lock == null) {
+                return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                    combineErrors(glFailure, "xserver_lock_timeout"));
+            }
+            if (System.nanoTime() >= deadlineNs) {
+                return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                    combineErrors(glFailure, "drawable_deadline_exceeded"));
+            }
+            Window root = xServer.windowManager.rootWindow;
+            Drawable[] best = new Drawable[]{null};
+            long[] bestArea = new long[]{0L};
+            int[] bestNonBlack = new int[]{-1};
+            findLargestVisibleDrawable(root, root, 0, best, bestArea, bestNonBlack);
+
+            Drawable content = best[0];
+            if (content == null) {
+                drawableErr = "no_visible_drawable";
+            } else if (System.nanoTime() >= deadlineNs) {
+                return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                    combineErrors(glFailure, "drawable_deadline_exceeded"));
+            } else {
+                synchronized (content.renderLock) {
+                    int srcW = content.width;
+                    int srcH = content.height;
+                    ByteBuffer data = content.getData();
+                    if (srcW <= 0 || srcH <= 0 || data == null || data.capacity() < 4) {
+                        drawableErr = "empty_drawable_data";
+                    } else {
+                        int[] scaled = computeScaledSize(srcW, srcH, maxDim);
+                        dstW = scaled[0];
+                        dstH = scaled[1];
+                        if (dstW <= 0 || dstH <= 0) {
+                            drawableErr = "invalid_drawable_scale";
+                        } else {
+                            Texture tex = content.getTexture();
+                            int gpuStride = (tex instanceof GPUImage) ? (((GPUImage) tex).getStride() & 0xFFFF) : 0;
+                            int stride = gpuStride > 0 ? gpuStride : srcW;
+                            sampledArgb = sampleBgraTopDownToArgb(data, srcW, srcH, stride, dstW, dstH);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (sampledArgb == null || dstW <= 0 || dstH <= 0) {
+            return new FrameCaptureResult(null, 0, 0, "none", -1f, -1f, elapsedCaptureMs(startNs),
+                combineErrors(glFailure, drawableErr != null ? drawableErr : "drawable_capture_failed"));
+        }
+
+        if (System.nanoTime() >= deadlineNs) {
+            return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                combineErrors(glFailure, "encode_deadline_exceeded"));
+        }
+
+        return encodeArgbPixelsToJpeg(sampledArgb, dstW, dstH, "drawable", startNs, deadlineNs, glFailure);
+    }
+
+    private static void findLargestVisibleDrawable(Window window, Window root, int depth,
+            Drawable[] best, long[] bestArea, int[] bestNonBlack) {
+        if (window == null || depth > 64) return;
+        if (window.attributes == null || !window.attributes.isMapped()) return;
+        if (window != root) {
+            Drawable content = window.getContent();
+            if (content != null && content.width > 0 && content.height > 0) {
+                int nonBlack = -1;
+                boolean hasData = false;
+                synchronized (content.renderLock) {
+                    ByteBuffer data = content.getData();
+                    if (data != null && data.capacity() >= 4) {
+                        hasData = true;
+                        nonBlack = sampleNonBlackPixels(content);
+                    }
+                }
+                if (hasData) {
+                    long area = (long) content.width * (long) content.height;
+                    if (area > bestArea[0] || (area == bestArea[0] && nonBlack > bestNonBlack[0])) {
+                        best[0] = content;
+                        bestArea[0] = area;
+                        bestNonBlack[0] = nonBlack;
+                    }
+                }
+            }
+        }
+        List<Window> children = window.getChildren();
+        if (children != null) {
+            for (Window child : children) {
+                findLargestVisibleDrawable(child, root, depth + 1, best, bestArea, bestNonBlack);
+            }
+        }
+    }
+
+    private static FrameCaptureResult encodeRgbaBottomUpToJpeg(ByteBuffer rgba, int srcW, int srcH,
+            int maxDim, long startNs, long deadlineNs) {
+        if (System.nanoTime() >= deadlineNs) return null;
+        int[] scaled = computeScaledSize(srcW, srcH, maxDim);
+        int dstW = scaled[0];
+        int dstH = scaled[1];
+        if (dstW <= 0 || dstH <= 0) return null;
+        int[] argb = sampleRgbaBottomUpToArgb(rgba, srcW, srcH, dstW, dstH);
+        if (System.nanoTime() >= deadlineNs) return null;
+        FrameCaptureResult result = encodeArgbPixelsToJpeg(argb, dstW, dstH, "gl", startNs, deadlineNs, null);
+        return result.jpegBytes != null ? result : null;
+    }
+
+    private static int[] sampleRgbaBottomUpToArgb(ByteBuffer data, int srcW, int srcH, int dstW, int dstH) {
+        int[] argb = new int[dstW * dstH];
+        int cap = data.capacity();
+        for (int dy = 0; dy < dstH; dy++) {
+            int srcYTopDown = (int) (((2L * dy + 1L) * srcH) / (2L * dstH));
+            if (srcYTopDown >= srcH) srcYTopDown = srcH - 1;
+            int srcYGl = (srcH - 1) - srcYTopDown;
+            long rowBase = (long) srcYGl * (long) srcW;
+            int dstRow = dy * dstW;
+            for (int dx = 0; dx < dstW; dx++) {
+                int srcX = (int) (((2L * dx + 1L) * srcW) / (2L * dstW));
+                if (srcX >= srcW) srcX = srcW - 1;
+                long offset = (rowBase + srcX) * 4L;
+                if (offset >= 0L && offset + 4L <= cap) {
+                    int idx = (int) offset;
+                    int r = data.get(idx) & 0xFF;
+                    int g = data.get(idx + 1) & 0xFF;
+                    int b = data.get(idx + 2) & 0xFF;
+                    argb[dstRow + dx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                } else {
+                    argb[dstRow + dx] = 0xFF000000;
+                }
+            }
+        }
+        return argb;
+    }
+
+    private static int[] sampleBgraTopDownToArgb(ByteBuffer data, int srcW, int srcH, int stride, int dstW, int dstH) {
+        int[] argb = new int[dstW * dstH];
+        int cap = data.capacity();
+        int effectiveStride = Math.max(stride, srcW);
+        for (int dy = 0; dy < dstH; dy++) {
+            int srcY = (int) (((2L * dy + 1L) * srcH) / (2L * dstH));
+            if (srcY >= srcH) srcY = srcH - 1;
+            long rowBase = (long) srcY * (long) effectiveStride;
+            int dstRow = dy * dstW;
+            for (int dx = 0; dx < dstW; dx++) {
+                int srcX = (int) (((2L * dx + 1L) * srcW) / (2L * dstW));
+                if (srcX >= srcW) srcX = srcW - 1;
+                long offset = (rowBase + srcX) * 4L;
+                if (offset >= 0L && offset + 4L <= cap) {
+                    int idx = (int) offset;
+                    int b = data.get(idx) & 0xFF;
+                    int g = data.get(idx + 1) & 0xFF;
+                    int r = data.get(idx + 2) & 0xFF;
+                    argb[dstRow + dx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                } else {
+                    argb[dstRow + dx] = 0xFF000000;
+                }
+            }
+        }
+        return argb;
+    }
+
+    private static FrameCaptureResult encodeArgbPixelsToJpeg(int[] argb, int width, int height,
+            String source, long startNs, long deadlineNs, String priorError) {
+        float[] stats = computePixelLumaStats(argb);
+        if (System.nanoTime() >= deadlineNs) {
+            return new FrameCaptureResult(null, 0, 0, "timeout", stats[0], stats[1],
+                elapsedCaptureMs(startNs), combineErrors(priorError, "encode_deadline_exceeded"));
+        }
+        Bitmap bitmap = null;
+        try {
+            bitmap = Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888);
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(16 * 1024);
+            boolean ok = bitmap.compress(Bitmap.CompressFormat.JPEG, CAPTURE_JPEG_QUALITY, baos);
+            byte[] jpeg = ok ? baos.toByteArray() : null;
+            if (!ok || jpeg == null || jpeg.length == 0) {
+                return new FrameCaptureResult(null, 0, 0, "none", stats[0], stats[1],
+                    elapsedCaptureMs(startNs), combineErrors(priorError, "jpeg_compress_failed"));
+            }
+            return new FrameCaptureResult(jpeg, width, height, source, stats[0], stats[1],
+                elapsedCaptureMs(startNs), null);
+        } finally {
+            if (bitmap != null && !bitmap.isRecycled()) {
+                bitmap.recycle();
+            }
+        }
+    }
+
+    private static long remainingMs(long deadlineNs) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()));
+    }
+
+    private static long elapsedCaptureMs(long startNs) {
+        return Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs));
+    }
+
+    private static String combineErrors(String first, String second) {
+        if (first == null || first.isEmpty()) return second;
+        if (second == null || second.isEmpty()) return first;
+        return first + "; " + second;
     }
 
     public void drawFrame() {

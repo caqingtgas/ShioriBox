@@ -4,6 +4,7 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
@@ -16,6 +17,7 @@ import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.data.UserSettings
+import io.github.caqingtgas.shioribox.diag.*
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
@@ -62,6 +64,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val preferences = app.preferences
 
     private val runtimeTaskBusy = AtomicBoolean(false)
+    private val telemetryTestBusy = AtomicBoolean(false)
+    private val telemetryFlushBusy = AtomicBoolean(false)
     private val saveDialogTokenCounter = AtomicLong(0L)
     private val _pendingPrimaryByDir = MutableStateFlow<Map<String, String>>(emptyMap())
 
@@ -81,6 +85,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val settings: StateFlow<UserSettings> = preferences.settings
+
+    val telemetryConfig: StateFlow<TelemetryConfig> = preferences.telemetryConfig
+    val telemetryQueueStatus: StateFlow<TelemetryQueueStatus> = app.telemetryCoordinator.queueStatus
+    val hasBuildDefaultTelemetry: Boolean
+        get() = preferences.hasBuildDefaultTelemetry()
+
+    private val _isTestingTelemetry = MutableStateFlow(false)
+    val isTestingTelemetry: StateFlow<Boolean> = _isTestingTelemetry.asStateFlow()
+
+    private val _isFlushingTelemetry = MutableStateFlow(false)
+    val isFlushingTelemetry: StateFlow<Boolean> = _isFlushingTelemetry.asStateFlow()
+
+    private val _pendingTelemetryDeepLink = MutableStateFlow<PendingTelemetryDeepLink?>(null)
+    val pendingTelemetryDeepLink: StateFlow<PendingTelemetryDeepLink?> = _pendingTelemetryDeepLink.asStateFlow()
 
     private val _selectedGroupDirPath = MutableStateFlow<String?>(null)
     val selectedGroupDirPath: StateFlow<String?> = _selectedGroupDirPath.asStateFlow()
@@ -577,4 +595,200 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setGestureConfig(config: TouchGestureConfig) = preferences.updateGestureConfig(config)
     fun setShowCapsuleOnLaunch(show: Boolean) = preferences.updateShowCapsuleOnLaunch(show)
     fun setVerboseDiagnostics(enabled: Boolean) = preferences.updateVerboseDiagnostics(enabled)
+
+    fun proposeTelemetryDeepLink(pending: PendingTelemetryDeepLink) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        _pendingTelemetryDeepLink.value = pending
+    }
+
+    fun confirmTelemetryDeepLink() {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        val pending = _pendingTelemetryDeepLink.value ?: return
+        _pendingTelemetryDeepLink.value = null
+
+        val urlErr = validateEndpointUrlError(pending.endpointUrl)
+        val normalizedUrl = normalizeHttpsEndpointUrl(pending.endpointUrl)
+        if (urlErr != null || normalizedUrl.isEmpty()) {
+            _messages.tryEmit(urlErr ?: "远程诊断地址必须以 https:// 开头")
+            return
+        }
+        val currentCfg = telemetryConfig.value
+        val currentOrigin = endpointOrigin(currentCfg.endpointUrl)
+        val targetOrigin = endpointOrigin(normalizedUrl)
+        val sameOrigin = currentOrigin != null && currentOrigin == targetOrigin
+        val rawToken = pending.bearerToken?.trim()
+        if (!rawToken.isNullOrEmpty()) {
+            val tokenErr = validateBearerTokenError(rawToken)
+            if (tokenErr != null) {
+                _messages.tryEmit(tokenErr)
+                return
+            }
+        }
+        val resolvedToken = when {
+            !rawToken.isNullOrEmpty() -> rawToken
+            sameOrigin -> currentCfg.bearerToken
+            else -> ""
+        }
+        if (!sameOrigin) {
+            app.telemetryCoordinator.holdExistingQueueForManualOnly()
+        }
+        val effectiveEnable = pending.enableAfterApply && resolvedToken.isNotBlank()
+        preferences.updateTelemetryConfig(
+            enabled = effectiveEnable,
+            endpointUrl = normalizedUrl,
+            bearerToken = resolvedToken,
+        )
+        val hasQueuedHistory = telemetryQueueStatus.value.pendingCount > 0
+        when {
+            !sameOrigin && resolvedToken.isBlank() ->
+                _messages.tryEmit("已切换跨源诊断地址；未复用旧凭据，请在设置中填写新访问令牌")
+            !sameOrigin && hasQueuedHistory ->
+                _messages.tryEmit("已切换跨源诊断通道（历史待传包不会自动发送，请按需在设置中手动补传或清空）")
+            effectiveEnable -> {
+                _messages.tryEmit("已切换远程诊断通道并开启自动上传")
+                app.telemetryCoordinator.onAutoUploadPreferenceChanged()
+            }
+            else ->
+                _messages.tryEmit("已更新远程诊断通道配置（当前保持关闭）")
+        }
+    }
+
+    fun dismissTelemetryDeepLink() {
+        _pendingTelemetryDeepLink.value = null
+    }
+
+    fun setTelemetryEnabled(enabled: Boolean) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        preferences.setTelemetryEnabled(enabled)
+        app.telemetryCoordinator.onAutoUploadPreferenceChanged()
+        if (enabled && !preferences.telemetryConfig.value.isConfigured) {
+            _messages.tryEmit("已开启开关，请先配置 HTTPS 地址与凭据")
+        }
+    }
+
+    fun saveTelemetryConfig(endpointUrl: String, bearerToken: String, enabled: Boolean) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        val trimmedUrl = endpointUrl.trim()
+        val urlErr = validateEndpointUrlError(trimmedUrl)
+        if (urlErr != null) {
+            _messages.tryEmit(urlErr)
+            return
+        }
+        val trimmedToken = bearerToken.trim()
+        val tokenErr = validateBearerTokenError(trimmedToken)
+        if (tokenErr != null) {
+            _messages.tryEmit(tokenErr)
+            return
+        }
+        val normalizedUrl = if (trimmedUrl.isEmpty()) "" else normalizeHttpsEndpointUrl(trimmedUrl)
+        val oldOrigin = endpointOrigin(telemetryConfig.value.endpointUrl)
+        val newOrigin = endpointOrigin(normalizedUrl)
+        if (oldOrigin != null && newOrigin != null && oldOrigin != newOrigin) {
+            app.telemetryCoordinator.holdExistingQueueForManualOnly()
+        }
+        preferences.updateTelemetryConfig(
+            enabled = enabled,
+            endpointUrl = normalizedUrl,
+            bearerToken = trimmedToken,
+        )
+        app.telemetryCoordinator.onAutoUploadPreferenceChanged()
+        _messages.tryEmit("远程诊断配置已保存")
+    }
+
+    fun resetTelemetryToBuildDefault() {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        preferences.resetTelemetryToBuildDefault()
+        app.telemetryCoordinator.onAutoUploadPreferenceChanged()
+        _messages.tryEmit(
+            if (preferences.hasBuildDefaultTelemetry()) "已恢复构建默认诊断通道" else "已重置远程诊断配置",
+        )
+    }
+
+    fun testTelemetryConnection(endpointUrl: String) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        val trimmedUrl = endpointUrl.trim()
+        if (trimmedUrl.isEmpty()) {
+            _messages.tryEmit("请先配置远程诊断 HTTPS 地址")
+            return
+        }
+        val urlErr = validateEndpointUrlError(trimmedUrl)
+        if (urlErr != null) {
+            _messages.tryEmit(urlErr)
+            return
+        }
+        val normalizedUrl = normalizeHttpsEndpointUrl(trimmedUrl)
+        if (!telemetryTestBusy.compareAndSet(false, true)) return
+        _isTestingTelemetry.value = true
+        viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    app.telemetryCoordinator.testConnection(normalizedUrl)
+                }
+                _messages.tryEmit(formatHealthCheckMessage(result))
+            } catch (t: Throwable) {
+                _messages.tryEmit("连接测试失败：${t.message ?: "网络异常"}")
+            } finally {
+                _isTestingTelemetry.value = false
+                telemetryTestBusy.set(false)
+            }
+        }
+    }
+
+    fun flushTelemetryQueueNow() {
+        launchFlushTelemetryQueue(emitWhenEmpty = true)
+    }
+
+    private fun launchFlushTelemetryQueue(emitWhenEmpty: Boolean) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        if (!telemetryFlushBusy.compareAndSet(false, true)) return
+        _isFlushingTelemetry.value = true
+        val pendingBefore = telemetryQueueStatus.value.pendingCount
+        viewModelScope.launch {
+            try {
+                val resultMsg = withContext(Dispatchers.IO) {
+                    app.telemetryCoordinator.flushQueueNow()
+                }
+                val pendingAfter = telemetryQueueStatus.value.pendingCount
+                if (emitWhenEmpty || pendingBefore > 0 || pendingAfter != pendingBefore) {
+                    _messages.tryEmit(resultMsg.ifBlank { "补传完成" })
+                }
+            } catch (t: Throwable) {
+                _messages.tryEmit("补传失败：${t.message ?: "网络异常"}")
+            } finally {
+                _isFlushingTelemetry.value = false
+                telemetryFlushBusy.set(false)
+            }
+        }
+    }
+
+    fun clearTelemetryQueue() {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    app.telemetryCoordinator.clearQueue()
+                }
+            }.onSuccess { removed ->
+                _messages.tryEmit(
+                    if (removed > 0) "已清空 $removed 份待补传诊断包" else "当前没有待补传诊断包",
+                )
+            }.onFailure { err ->
+                _messages.tryEmit("清空队列失败：${err.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    private fun formatHealthCheckMessage(result: HealthCheckResult): String {
+        val metaParts = buildList {
+            result.httpCode?.let { add("HTTP $it") }
+            if (result.latencyMs >= 0L) add("${result.latencyMs}ms")
+        }
+        val meta = if (metaParts.isNotEmpty()) "（${metaParts.joinToString(" · ")}）" else ""
+        val detail = result.messageZh.trim().takeIf { it.isNotEmpty() }
+        return if (result.reachable) {
+            if (detail != null) "通道可达$meta：$detail" else "通道可达$meta"
+        } else {
+            if (detail != null) "通道不可达$meta：$detail" else "通道不可达$meta"
+        }
+    }
 }

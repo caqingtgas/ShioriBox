@@ -12,22 +12,31 @@ import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FitScreen
@@ -38,10 +47,15 @@ import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,6 +70,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
@@ -63,14 +79,19 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
+import io.github.caqingtgas.shioribox.diag.RegistryBaselineSnapshot
+import io.github.caqingtgas.shioribox.diag.ReportPhenomenonTag
 import io.github.caqingtgas.shioribox.runtime.ActiveVnSession
 import io.github.caqingtgas.shioribox.runtime.VnDirectTouchView
 import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
 import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -84,7 +105,10 @@ class VnGameActivity : ComponentActivity() {
     private val activityClosed = AtomicBoolean(false)
     private var touchView: VnDirectTouchView? = null
     private var currentGame: GameEntryEntity? = null
+    @Volatile
+    private var sessionRegBaseline: RegistryBaselineSnapshot? = null
     private val launchInProgress = AtomicBoolean(false)
+    private val manualReportInFlight = AtomicBoolean(false)
 
     private val isLaunchingState = mutableStateOf(true)
     private val launchBannerState = mutableStateOf("正在装配 CJK 字体、区域与兼容环境…")
@@ -164,6 +188,8 @@ class VnGameActivity : ComponentActivity() {
                         touchView?.updateGestureConfig(updated)
                     },
                     onToggleSoftKeyboard = { showSoftKeyboard() },
+                    onSubmitManualReport = { tags, note -> submitManualCapsuleReport(tags, note) },
+                    onReportCardClosed = { enterImmersiveMode() },
                     onDismissLaunchBanner = { isLaunchingState.value = false },
                     onSafeExit = { stopAndFinish() },
                     onApplyRepairAndRetry = { action -> handleRepairAction(gameId, action) },
@@ -199,6 +225,11 @@ class VnGameActivity : ComponentActivity() {
                         if (activityClosed.get()) return@runCatching null
                         val verbose = app.preferences.settings.value.verboseDiagnostics
                         val request = app.repository.buildLaunchRequest(game, verboseDiagnostics = verbose)
+                        sessionRegBaseline = if (BuildConfig.TELEMETRY_CAPABLE) {
+                            runCatching { app.telemetryCoordinator.captureRegistryBaseline() }.getOrNull()
+                        } else {
+                            null
+                        }
                         val started = app.launchOrchestrator.startSession(
                             request = request,
                             surfaceHost = view,
@@ -245,6 +276,13 @@ class VnGameActivity : ComponentActivity() {
                                         exitCode = outcome.exitCode,
                                         diagnosisTitle = outcome.findings.firstOrNull()?.titleZh,
                                     )
+                                    if (BuildConfig.TELEMETRY_CAPABLE) {
+                                        app.telemetryCoordinator.enqueueSessionExitAsync(
+                                            game = game,
+                                            outcome = outcome,
+                                            regBaseline = sessionRegBaseline,
+                                        )
+                                    }
 
                                     val abnormal = outcome.exitCode != 0 || outcome.findings.isNotEmpty()
                                     if (abnormal && outcome.findings.isNotEmpty()) {
@@ -332,6 +370,52 @@ class VnGameActivity : ComponentActivity() {
         }
     }
 
+    private fun submitManualCapsuleReport(
+        tags: Set<ReportPhenomenonTag>,
+        note: String,
+    ) {
+        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        enterImmersiveMode()
+        if (!manualReportInFlight.compareAndSet(false, true)) {
+            Toast.makeText(this, "正在上报当前现场，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val appRef = app
+        val appContext = applicationContext
+        val busyFlag = manualReportInFlight
+        val gameSnapshot = currentGame
+        val sessionSnapshot = activeSessionRef.get()
+        val baselineSnapshot = sessionRegBaseline
+        val tagsSnapshot = tags.toSet()
+        val cleanNote = note.trim()
+
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                val result = runCatching {
+                    appRef.telemetryCoordinator.submitManualCapsuleReport(
+                        game = gameSnapshot,
+                        session = sessionSnapshot,
+                        tags = tagsSnapshot,
+                        note = cleanNote,
+                        regBaseline = baselineSnapshot,
+                    )
+                }.fold(
+                    onSuccess = { it },
+                    onFailure = { Result.failure(it) },
+                )
+                val toastText = result.fold(
+                    onSuccess = { msg -> msg.ifBlank { "现场已上报" } },
+                    onFailure = { err -> "上报失败：${err.message ?: "请稍后重试"}" },
+                )
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(appContext, toastText, Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                busyFlag.set(false)
+            }
+        }
+    }
+
     private fun showSoftKeyboard() {
         val v = touchView ?: window.decorView
         v.requestFocus()
@@ -407,6 +491,8 @@ private fun VnGameScreen(
     onToggleAutoFit: () -> Unit,
     onTogglePrecision: () -> Unit,
     onToggleSoftKeyboard: () -> Unit,
+    onSubmitManualReport: (Set<ReportPhenomenonTag>, String) -> Unit,
+    onReportCardClosed: () -> Unit,
     onDismissLaunchBanner: () -> Unit,
     onSafeExit: () -> Unit,
     onApplyRepairAndRetry: (RepairActionType) -> Unit,
@@ -414,6 +500,13 @@ private fun VnGameScreen(
     onDismissCrash: () -> Unit,
 ) {
     var capsuleExpanded by remember { mutableStateOf(initialCapsuleExpanded) }
+    var showReportSheet by remember { mutableStateOf(false) }
+
+    LaunchedEffect(crashOutcome, launchError) {
+        if (crashOutcome != null || launchError != null) {
+            showReportSheet = false
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -545,6 +638,18 @@ private fun VnGameScreen(
                             highlighted = false,
                             onClick = onToggleSoftKeyboard,
                         )
+                        if (BuildConfig.TELEMETRY_CAPABLE) {
+                            CapsuleAction(
+                                icon = Icons.Rounded.BugReport,
+                                label = "上报",
+                                highlighted = showReportSheet,
+                                onClick = {
+                                    val next = !showReportSheet
+                                    showReportSheet = next
+                                    if (!next) onReportCardClosed()
+                                },
+                            )
+                        }
                         IconButton(onClick = { capsuleExpanded = false }) {
                             Icon(
                                 Icons.Rounded.Tune,
@@ -563,6 +668,34 @@ private fun VnGameScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // 悬浮胶囊快捷现象上报浮卡（靠上居中，不遮挡底部字幕区，仅 Debug 构建可用）
+        if (BuildConfig.TELEMETRY_CAPABLE) {
+            AnimatedVisibility(
+                visible = showReportSheet,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .safeDrawingPadding()
+                    .padding(
+                        top = if (capsuleExpanded) 64.dp else 12.dp,
+                        start = 16.dp,
+                        end = 16.dp,
+                    ),
+            ) {
+                QuickReportCard(
+                    onDismiss = {
+                        showReportSheet = false
+                        onReportCardClosed()
+                    },
+                    onSubmit = { tags, note ->
+                        showReportSheet = false
+                        onSubmitManualReport(tags, note)
+                    },
+                )
             }
         }
 
@@ -627,7 +760,147 @@ private fun CapsuleAction(
                 color = if (highlighted) Color(0xFFFFDFC0) else Color(0xFFC8C2B8),
                 maxLines = 1,
                 softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QuickReportCard(
+    onDismiss: () -> Unit,
+    onSubmit: (Set<ReportPhenomenonTag>, String) -> Unit,
+) {
+    var selectedTags by remember { mutableStateOf(emptySet<ReportPhenomenonTag>()) }
+    var note by remember { mutableStateOf("") }
+
+    Surface(
+        color = Color(0xEB181A22),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, Color(0x44E5A96D)),
+        shadowElevation = 8.dp,
+        modifier = Modifier
+            .widthIn(max = 460.dp)
+            .fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "上报当前现场",
+                style = MaterialTheme.typography.titleMedium,
+                color = Color(0xFFF1EDE6),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                ReportPhenomenonTag.entries.forEach { tag ->
+                    val selected = tag in selectedTags
+                    FilterChip(
+                        selected = selected,
+                        onClick = {
+                            selectedTags = if (selected) selectedTags - tag else selectedTags + tag
+                        },
+                        label = {
+                            Text(
+                                text = tag.labelZh,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = Color(0xFF242733),
+                            labelColor = Color(0xFFD8D3CA),
+                            selectedContainerColor = Color(0x66E5A96D),
+                            selectedLabelColor = Color(0xFFFFDFC0),
+                        ),
+                        border = FilterChipDefaults.filterChipBorder(
+                            enabled = true,
+                            selected = selected,
+                            borderColor = Color(0xFF3A3E4E),
+                            selectedBorderColor = Color(0xFFE5A96D),
+                        ),
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = note,
+                onValueChange = { if (it.length <= 160) note = it },
+                placeholder = {
+                    Text(
+                        text = "可选：简短补充现象",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color(0xFF8F8A82),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFFF1EDE6)),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color(0xFFE5A96D),
+                    unfocusedBorderColor = Color(0xFF3F4352),
+                    cursorColor = Color(0xFFE5A96D),
+                    focusedContainerColor = Color(0xFF1F222C),
+                    unfocusedContainerColor = Color(0xFF1F222C),
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = {
+                        selectedTags = emptySet()
+                        note = ""
+                        onDismiss()
+                    },
+                ) {
+                    Text(
+                        text = "取消",
+                        color = Color(0xFFC8C2B8),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Button(
+                    onClick = {
+                        val submittedTags = selectedTags
+                        val submittedNote = note
+                        selectedTags = emptySet()
+                        note = ""
+                        onSubmit(submittedTags, submittedNote)
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFE5A96D),
+                        contentColor = Color(0xFF28190A),
+                    ),
+                ) {
+                    Text(
+                        text = "立即上报",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }

@@ -23,6 +23,7 @@ import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManifest
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
 import io.github.caqingtgas.shioribox.core.saves.SaveLocator
 import io.github.caqingtgas.shioribox.core.saves.SaveRootType
+import io.github.caqingtgas.shioribox.diag.MultiEngineLogCollector
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
 import io.github.caqingtgas.shioribox.runtime.VnLaunchRequest
@@ -667,6 +668,20 @@ class GameLibraryRepository(
                 collectLatestUnityPlayerLog()?.let { (label, content) ->
                     collected[label] = content
                 }
+                val gameDir = game?.gameDirPath?.let { File(it) }
+                val engineLogs = runCatching {
+                    MultiEngineLogCollector.collectEngineLogs(
+                        gameDir = gameDir,
+                        prefixDir = runtimeManager.getPrefixDir(),
+                        sessionStartEpochMs = 0L,
+                    )
+                }.getOrDefault(emptyMap())
+                for ((relPath, content) in engineLogs) {
+                    val flatKey = flattenEngineLogKeyForExport(relPath)
+                    if (flatKey !in collected && content.isNotBlank()) {
+                        collected[flatKey] = content
+                    }
+                }
             }
 
             for (f in selectedPerSession) {
@@ -698,6 +713,28 @@ class GameLibraryRepository(
             )
             outZip
         }
+    }
+
+    internal suspend fun buildEnvironmentSnapshotForTelemetry(): String =
+        withContext(Dispatchers.IO) { buildEnvironmentSnapshot() }
+
+    internal fun captureProcessLogcatForTelemetry(): String = captureProcessLogcat()
+
+    private fun flattenEngineLogKeyForExport(relPath: String): String {
+        val cleaned = relPath.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('_').ifBlank { "engine.log" }
+        val ext = when {
+            cleaned.endsWith(".txt", ignoreCase = true) -> ".txt"
+            else -> ".log"
+        }
+        val rawStem = if (cleaned.endsWith(".txt", ignoreCase = true) || cleaned.endsWith(".log", ignoreCase = true)) {
+            cleaned.dropLast(4)
+        } else {
+            cleaned
+        }
+        val stem = rawStem.trim('_').ifBlank { "log" }
+        val prefix = "engine_"
+        val maxStem = (63 - prefix.length - ext.length).coerceAtLeast(8)
+        return "$prefix${stem.take(maxStem)}$ext"
     }
 
     private fun captureProcessLogcat(): String = runCatching {

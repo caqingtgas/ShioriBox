@@ -1,8 +1,8 @@
-# ShioriBox（栞匣）模块接口契约（v2 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v2.1 冻结基线）
 
-- **状态**：`v2` 已冻结生效（替代 2026-12-18 `v1` 基线）
-- **基线锚点**：`v0.2.8 @ main/e695446`（2026-12-22）
-- **覆盖范围**：`:core-vn`（纯 JVM Kotlin，61 项单测）、`:core-runtime`（Android Library + NDK，80 项单测）、`:app`（Compose + Room v3，2 项单测）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
+- **状态**：`v2.1` 已冻结生效（承接 `v2`，纳入 `v0.2.9` 只读观测增强与 Debug-only 远程自动诊断隔离增量）
+- **基线锚点**：`v0.2.9` 候选（基于 `main/94b553d`，2026-12-23）
+- **覆盖范围**：`:core-vn`（纯 JVM Kotlin，61 项单测）、`:core-runtime`（Android Library + NDK，88 项单测）、`:app`（Compose + Room v3 + Debug 诊断，32 项单测）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
 
@@ -263,6 +263,26 @@ data class PreparedLaunchPlan(
     val warmServerReused: Boolean = false,
 )
 
+data class CanvasFrameSnapshot(
+    val jpegBytes: ByteArray?,
+    val width: Int,
+    val height: Int,
+    val source: String, // "gl" | "drawable" | "timeout" | "none"
+    val blackRatio: Float, // 0f..1f, -1f if unavailable
+    val meanLuma: Float, // 0f..255f, -1f if unavailable
+    val captureMs: Long,
+    val error: String? = null,
+)
+
+data class LiveSessionSnapshot(
+    val sessionId: String,
+    val capturedAtEpochMs: Long,
+    val durationMs: Long,
+    val x11WindowTree: String,
+    val threadSnapshot: String,
+    val canvasSnapshot: CanvasFrameSnapshot?,
+)
+
 data class VnSessionOutcome(
     val sessionId: String,
     val exitCode: Int,
@@ -270,6 +290,10 @@ data class VnSessionOutcome(
     val logFile: File?,
     val rawLogSnippet: String,
     val findings: List<DiagnosticFinding>,
+    val stopReason: String = "PROCESS_EXITED",
+    val lastCanvasSnapshot: CanvasFrameSnapshot? = null,
+    val lastX11WindowTree: String? = null,
+    val lastThreadSnapshot: String? = null,
 )
 
 data class TouchGestureConfig(
@@ -284,6 +308,7 @@ data class TouchGestureConfig(
 
 interface VnDisplaySurfaceHost {
     fun attachXServer(xServer: XServer?)
+    fun captureCanvasSnapshot(maxDimension: Int = 640, timeoutMs: Long = 500L): CanvasFrameSnapshot? = null
 }
 
 interface ActiveVnSession {
@@ -293,6 +318,7 @@ interface ActiveVnSession {
     fun setCtrlHeld(held: Boolean)
     fun sendKeyTap(xKeySym: Int)
     fun stopGracefully(reason: String = "USER_STOP")
+    fun captureLiveSnapshotReadOnly(includeCanvas: Boolean = true): LiveSessionSnapshot? = null
 }
 ```
 
@@ -334,8 +360,9 @@ interface ActiveVnSession {
   - 仅在 `virtualDesktop == true` 时设置 `WINE_NO_DUPLICATE_EXPLORER=1`，无虚拟桌面下从子进程环境显式删除；
   - 仅在 `hasArm64EcWine()` 与 `findFexCoreDlls()` 同时满足时激活 ARM64EC 路线，部署 `libarm64ecfex.dll`/`libwow64fex.dll`、写入 `Wow64` 注册表并注入 `HODLL=libwow64fex.dll`、`FEX_MONOHACKS=1`、`FEX_SMC_CHECKS=mtrack` 及预设 TSO 参数；回切 `WOW64_BOX64` 时双向还原 `Wow64` 注册表；
   - 虚拟光驱 `E:` 通过 `.shiori_virtual_cdrom_e` 记录归属目标，遇到外部已有 `dosdevices/e:` 映射时完整保留不覆写。
-- **诊断采集契约（Hang X-Ray v2）**：
-  - `WineProcessScope.captureLiveThreadSnapshot(maxProcesses = 12, maxThreadsPerProcess = 64, sampleDeltaMs = 100L)` 在 `stopGracefully` 终止进程前执行，优先排 `game` 与 `server`，线程按 CPU 降序，解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式（`running`、3 段 `-1 <sp> <pc>`、9 段系统调用）并对照 `/proc/<pid>/maps` 输出 `module+0xoffset`、上下文切换与单次 `HotDelta`。
+- **诊断采集契约（Hang X-Ray v2 + 只读观测增强）**：
+  - `WineProcessScope.captureLiveThreadSnapshot(maxProcesses = 12, maxThreadsPerProcess = 64, sampleDeltaMs = 100L)` 在 `stopGracefully` 终止进程前优先执行，优先排 `game` 与 `server`，线程按 CPU 降序，解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式并对照 `/proc/<pid>/maps` 输出 `module+0xoffset`、上下文切换与单次 `HotDelta`；对 `/proc/<pid>/maps`、`syscall`、`status` 读错（如 SELinux `EACCES`）显式记录 `mapsErr=...`、`sys=err(...)`、`cs=err(...)` 而非静默吞错；
+  - `ShioriLaunchOrchestrator` 在 `verboseDiagnostics == true` 下于 5s / 15s / 30s 写入轻量只读心跳（限时 `tryLock` 不阻塞退游检测）并按需刷新缓存快照；`ActiveVnSession.captureLiveSnapshotReadOnly` 提供非侵入实时现场抓取；所有退出/心跳抓图均经调用方硬截止包装 `runBoundedCanvasCapture` 与限时 X11 锁保护，自然退出与手工退出均按总预算回填 `lastX11WindowTree`、`lastCanvasSnapshot` 与 `lastThreadSnapshot`（绝不因渲染卡顿阻塞原有 HangXRay 或退服流程）。
 
 ### 2.4 触控视图与底层基础设施
 - `class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfaceHost`:
@@ -349,7 +376,7 @@ interface ActiveVnSession {
 - `object LauncherLogger`：滚动持久化 `files/logs/launcher.log`（256 KiB 上限，裁剪保留尾 128 KiB）。
 - `object ArchiveExtractor`：提供 `sanitizeDisplayName`、`validateFlatFileName`、`deleteRecursivelyNoFollow`、`copyTreeSafelyNoFollow`、`assertNoSymlinkAncestors`、`safeWriteTextNoFollow`、`writeTextIfChangedNoFollow`（保留未变文件 `mtime`）、`safeWriteBytesNoFollow`、`safeCopyFileNoFollow`、`validateSymlinkTarget`、`verifyAllSymlinksStayInsideRoot`（最大 16 跳多跳软链越界拦截）、`extractTarSafely`（自动识别 Zstd/XZ/Gzip/raw）、`extractZipSafely`。
 - `class NativeZstdInputStream(source: InputStream)`：JNI 桥接自编译 Meta Zstandard v1.5.7 `libvnzstd.so`。
-- **原生共享库与 16 KiB ELF 红线（D3）**：全部 9 个 `arm64-v8a` `.so`（含 `libvnlocale.so`、`libvnzstd.so`、`libwinlator.so`、4 个 `adrenotools` hook 库、`libc++_shared.so`、`libandroidx.graphics.path.so`）必须同时通过 NDK `llvm-readelf -lW` 校验 `LOAD >= 0x4000` 与 `GNU_RELRO` 不与可写数据共页。
+- **原生共享库与 16 KiB ELF 红线（D3）**：全部 9 个 `arm64-v8a` `.so`（含 `libvnlocale.so`、`libvnzstd.so`、`libwinlator.so`、4 个 `adrenotools` hook 库、`libc++_shared.so`、`libandroidx.graphics.path.so`）必须同时通过 NDK `llvm-readelf -lW` 校验 `LOAD >= 0x4000` 与 `GNU_RELRO` 不与可写数据共页；`CMakeLists.txt` 统一映射编译源码路径（`-ffile-prefix-map`），并在非 Debug 构建中剥离 DWARF 调试节（`-Wl,--strip-debug`），确保 Release APK 零构建机绝对路径残留。
 
 ### 2.5 嵌入式 X11 协议与渲染契约（`com.winlator.cmod.*`）
 - **X11 焦点协议**：
@@ -360,7 +387,8 @@ interface ActiveVnSession {
   - `SyncExtension`：`AWAIT_FENCE` 在单线程 epoll 下通过 `XConnectorEpoll` `eventfd` 异步暂停/恢复单客户端（2,000ms 有界超时断开），不阻塞整台 X11 服务器；
   - `PresentExtension`：支持 opcode 0/1/3 及 opcode 4 `QUERY_CAPABILITIES`（标准 32 字节回复）；
   - `DrawRequests` / `Drawable`：允许 24↔32 位色深 `CopyArea` 并执行 64 位边界裁剪（`clipCopyArea`）；
-  - `GLRenderer`：发布 `ActiveViewportSnapshot`（自动等比居中满屏裁除不可见探针与离屏污染，保留 ≥48×32 可见弹窗）；
+  - `GLRenderer`：发布 `ActiveViewportSnapshot`（自动等比居中满屏裁除不可见探针与离屏污染，保留 ≥48×32 可见弹窗）；提供统一总截止时间（≤ 500ms）的 `captureFrameThumbnail(maxDimension, timeoutMs)`（外层 `onDrawFrame` 后 `glReadPixels` 主路径 + `XServer.tryLock` 非阻塞 `Drawable` 软件兜底）及纯静态算法 `computeScaledSize` / `computePixelLumaStats`；
+  - `XServer`：新增限时非阻塞 `tryLock(timeoutMs, Lockable...)` 与只读窗口树/焦点序列化 `dumpWindowTreeAndFocus()` / `dumpWindowTreeAndFocusBounded(timeoutMs)`；
   - `XServerTelemetry`：按会话写入 `xserver_<shortId>.log`（512 KiB 上限）。
 
 ---
@@ -384,9 +412,16 @@ interface ActiveVnSession {
   - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`、`applyRepairAction(gameId, action)`；
   - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）。
 
-### 3.3 `AppPreferences` 与 `UserSettings`
+### 3.3 `AppPreferences`、`UserSettings` 与 Debug 远程诊断隔离 (`io.github.caqingtgas.shioribox.diag`)
 - `data class UserSettings(val themeMode: ThemeMode = ThemeMode.DARK, val gestureConfig: TouchGestureConfig = TouchGestureConfig(), val showCapsuleOnLaunch: Boolean = true, val verboseDiagnostics: Boolean = BuildConfig.DEBUG)`
-- `AppPreferences` 暴露 `val settings: StateFlow<UserSettings>` 及 `updateThemeMode`、`updateGestureConfig`、`updateShowCapsuleOnLaunch`、`updateVerboseDiagnostics`。
+- `AppPreferences` 暴露 `settings: StateFlow<UserSettings>`、`telemetryConfig: StateFlow<TelemetryConfig>` 与更新方法；当 `BuildConfig.TELEMETRY_CAPABLE == false`（Release 构建）时，`telemetryConfig` 恒定返回空配置且所有写入方法 no-op。
+- **构建与双 SourceSet 物理隔离**：
+  - `BuildConfig.TELEMETRY_CAPABLE` / `DEFAULT_TELEMETRY_URL` / `DEFAULT_TELEMETRY_TOKEN`：仅 `debug` 变体可选读取本机未入仓的 `telemetry.properties`；`release` 变体硬编码 `false` / `""` / `""`；
+  - `app/src/debug/AndroidManifest.xml` 与 `app/src/debug/.../DebugTelemetryDeepLinkParser.kt` 独占声明并解析调试深链，`app/src/release/.../DebugTelemetryDeepLinkParser.kt` 为空实现，确保 Release APK 物理零调试深链与零配置凭据。
+- **Debug 诊断采集与队列管线**（仅 `BuildConfig.TELEMETRY_CAPABLE == true` 激活）：
+  - `AppCrashTracker`：链式 `UncaughtExceptionHandler` + API 30+ `ApplicationExitInfo` 异常退出收集，采用「读取 `peekPendingCrashReport` → 持久入队 → `acknowledgePendingCrashReport`」两阶段交接防丢报；
+  - `MultiEngineLogCollector`（只读 `NOFOLLOW_LINKS` 多引擎日志与 depth-1 目录浅清单）、`RegistrySectionDiff`（`user.reg`/`system.reg` 节级基线与退出增量 diff）、`IncrementalTelemetryPacker`（14 MiB 硬上限单局增量 ZIP + 二进制 `canvas_snapshot.jpg`）；
+  - `TelemetryQueueStore`（20 份 / 64 MiB FIFO 配额、近 200 条已上传去重、启动孤立完整包认领与跨源历史包持久 `holdManualOnly` 隔离）、`TelemetryUploader`（`/v1/healthz` 测连与 `/v1/upload` 强校验 JSON 回执 `ok/status/bundleId/sha256/bytes` 五字段防假 200 误删）、`TelemetryCoordinator`（应用级 `SupervisorJob` 作用域、胶囊单包独立上报不挟带历史队列、跨源切换不复用旧凭据且历史包跨重启仅手传、定时退避与断网恢复自动补传）。
 
 ---
 

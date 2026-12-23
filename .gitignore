@@ -43,5 +43,7 @@ samples/local/
 .env
 .env.*
 keystore.properties
+telemetry.properties
+*.telemetry.properties
 *.shioripack
 *.vnsave.zip

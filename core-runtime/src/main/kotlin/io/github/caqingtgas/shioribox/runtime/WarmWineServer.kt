@@ -9,9 +9,11 @@ import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.channels.OverlappingFileLockException
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
@@ -393,9 +395,11 @@ internal class WineProcessScope(
                 }.sortedWith(compareByDescending<ThreadRow> { it.totalTicks }.thenBy { it.tid })
 
                 val hasHot = rows.any { it.state == "R" || it.totalTicks >= 50L }
-                val maps = if (hasHot) readProcMaps(procDir) else emptyList()
+                val mapsResult = if (hasHot) readProcMaps(procDir) else ProcMapsResult(emptyList())
+                val maps = mapsResult.entries
+                val mapsErrSuffix = mapsResult.error?.let { " mapsErr=$it" }.orEmpty()
                 var hotDetails = 0
-                appendLine("PID=$pid role=$role cmd=$cmd threads=${tids.size}")
+                appendLine("PID=$pid role=$role cmd=$cmd threads=${tids.size}$mapsErrSuffix")
                 for (row in rows.take(maxThreadsPerProcess)) {
                     val isHot = row.state == "R" || row.totalTicks >= 50L
                     val extra = if (isHot && hotDetails < 6) {
@@ -442,7 +446,12 @@ internal class WineProcessScope(
 
     private data class ProcMapEntry(val start: Long, val end: Long, val offset: Long, val perms: String, val label: String)
 
-    private fun readProcMaps(procDir: File): List<ProcMapEntry> = runCatching {
+    private data class ProcMapsResult(
+        val entries: List<ProcMapEntry>,
+        val error: String? = null,
+    )
+
+    private fun readProcMaps(procDir: File): ProcMapsResult = try {
         val out = ArrayList<ProcMapEntry>(128)
         File(procDir, "maps").bufferedReader().useLines { lines ->
             for (line in lines) {
@@ -465,8 +474,10 @@ internal class WineProcessScope(
                 out.add(ProcMapEntry(start, end, off, perms, label))
             }
         }
-        out
-    }.getOrDefault(emptyList())
+        ProcMapsResult(out, null)
+    } catch (t: Throwable) {
+        ProcMapsResult(emptyList(), formatProcReadError(t))
+    }
 
     private fun resolvePc(pcHex: String, maps: List<ProcMapEntry>): String {
         val addr = pcHex.removePrefix("0x").removePrefix("0X").toULongOrNull(16)?.toLong() ?: return pcHex
@@ -478,7 +489,7 @@ internal class WineProcessScope(
 
     private fun buildHotThreadDetail(tidDir: File, maps: List<ProcMapEntry>): String {
         val parts = ArrayList<String>(3)
-        runCatching {
+        try {
             val raw = File(tidDir, "syscall").readText().trim()
             if (raw.isNotEmpty()) {
                 val tok = raw.split(WHITESPACE)
@@ -498,8 +509,10 @@ internal class WineProcessScope(
                     }
                 }
             }
+        } catch (t: Throwable) {
+            parts.add("sys=err(${formatProcReadError(t)})")
         }
-        runCatching {
+        try {
             var vcs: String? = null
             var nvcs: String? = null
             File(tidDir, "status").useLines { lines ->
@@ -509,6 +522,8 @@ internal class WineProcessScope(
                 }
             }
             if (vcs != null || nvcs != null) parts.add("cs=${vcs ?: "?"}/${nvcs ?: "?"}")
+        } catch (t: Throwable) {
+            parts.add("cs=err(${formatProcReadError(t)})")
         }
         return if (parts.isEmpty()) "" else " " + parts.joinToString(" ")
     }
@@ -709,4 +724,34 @@ internal class WineProcessScope(
             WineStopState.UNCONFIRMED
         }
     }
+}
+
+internal fun formatProcReadError(t: Throwable): String {
+    val msg = t.message.orEmpty()
+    val errnoCause = (t as? ErrnoException) ?: (t.cause as? ErrnoException)
+    val errnoName = errnoCause?.let { err ->
+        runCatching { Os.strerror(err.errno) }.getOrNull()?.takeIf { it.isNotBlank() } ?: "errno=${err.errno}"
+    }
+    val raw = when {
+        msg.contains("EACCES", ignoreCase = true) ||
+            msg.contains("Permission denied", ignoreCase = true) ||
+            t is AccessDeniedException -> "EACCES"
+        msg.contains("EPERM", ignoreCase = true) ||
+            msg.contains("Operation not permitted", ignoreCase = true) -> "EPERM"
+        msg.contains("EISDIR", ignoreCase = true) ||
+            msg.contains("Is a directory", ignoreCase = true) -> "EISDIR"
+        msg.contains("ENOENT", ignoreCase = true) ||
+            msg.contains("No such file", ignoreCase = true) ||
+            t is NoSuchFileException -> "ENOENT"
+        msg.contains("ESRCH", ignoreCase = true) ||
+            msg.contains("No such process", ignoreCase = true) -> "ESRCH"
+        t is FileNotFoundException -> "ENOENT"
+        !errnoName.isNullOrBlank() -> errnoName
+        else -> {
+            val cls = t.javaClass.simpleName.ifBlank { "Error" }
+            val snippet = msg.replace(Regex("[\\r\\n\\s]+"), "_").trim('_').take(32)
+            if (snippet.isNotEmpty()) "$cls:$snippet" else cls
+        }
+    }
+    return raw.replace(Regex("[\\r\\n\\s()]+"), "_").trim('_').take(48).ifEmpty { "Error" }
 }
