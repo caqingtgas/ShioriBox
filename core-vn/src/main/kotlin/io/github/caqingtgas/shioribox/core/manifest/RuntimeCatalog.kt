@@ -1,6 +1,6 @@
 package io.github.caqingtgas.shioribox.core.manifest
 
-/** Pinned open-source runtime artifacts; no Microsoft redistributables or game data. */
+/** Pinned runtime catalog: 13 open-source artifacts plus optional on-demand Microsoft DirectX 9.0c direct download (zero bundled proprietary files). */
 object RuntimeCatalog {
     fun defaultComponents(): List<RuntimeComponentSpec> = listOf(
         // Parts are concatenated in order, then verified against the full imagefs digest.
@@ -101,6 +101,21 @@ object RuntimeCatalog {
                 "https://github.com/The412Banner/winlator-contents/releases/download/rutabaga-drivers-v1/Rutabaga-26.08.28.zip",
             ),
             "1a24b144cec7eef905060599b4e0db34a64c1ecafcfb5e75c6d2f22dca0ab3b7", 3_078_142L, "MIT", "zip"
+        ),
+        // Optional user-triggered direct fetch from Microsoft CDN (zero bundling/redistribution in APK or .shioripack).
+        RuntimeComponentSpec(
+            id = "directx9-jun2010",
+            type = RuntimeComponentType.DIRECTX9,
+            displayNameZh = "Microsoft DirectX 9.0c (D3DX9)",
+            version = "Jun2010",
+            requiredForMvp = false,
+            urls = listOf(
+                "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe",
+            ),
+            expectedSha256 = "053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b",
+            approxSizeBytes = 100_275_120L,
+            licenseSpdx = "Proprietary (Microsoft)",
+            archiveFormat = "dx9-redist-exe",
         ),
     )
 }

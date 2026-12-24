@@ -1,7 +1,7 @@
-# ShioriBox（栞匣）模块接口契约（v2.3 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v2.4 冻结基线）
 
-- **状态**：`v2.3` 已冻结生效（承接 `v2.2`，纳入 `v0.2.11` Unity 默认虚拟桌面、X11 异步输入防 ANR、用户自备 DirectX 9.0c 本地合规导入与自动原生 `=n,b` 覆写、黑屏主动退出着色器诊断留存增量）
-- **基线锚点**：`v0.2.11` 候选（基于 `main/c834c3d`，2026-12-24）
+- **状态**：`v2.4` 已冻结生效（承接 `v2.3`，将 `directx9-jun2010` 并入统一底座清单支持直连微软官方固定 SHA-256 在线下载与被动解包、统一本地离线包路由识别、补全 `d3dx10` 内层 `d3dcompiler_33..41` 提取与合作式下载取消）
+- **基线锚点**：`v0.2.12` 候选（基于 `main/f5117de`，2026-12-24）
 - **覆盖范围**：`:core-vn`（纯 JVM Kotlin）、`:core-runtime`（Android Library + NDK）、`:app`（Compose + Room v3 + Debug 诊断）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
@@ -204,10 +204,10 @@ data class GameInspectionReport(
   - `fun importZip(inputZip: File, targetRootDirs: Map<SaveRootType, File>, backupDir: File): SaveArchiveManifest`（防 Zip Slip、防符号链接、SHA-256 强校验、写前带时间戳备份与失败回滚）
 
 ### 1.8 `manifest` — 运行时底座包清单与强校验 (`io.github.caqingtgas.shioribox.core.manifest`)
-- `@Serializable enum class RuntimeComponentType { IMAGEFS, WINE_PROTON, BOX64, WOWBOX64, FEXCORE, FONT_CJK, LAV_FILTERS, GRAPHICS_WRAPPER, DXVK, CNC_DDRAW, TURNIP }`
+- `@Serializable enum class RuntimeComponentType { IMAGEFS, WINE_PROTON, BOX64, WOWBOX64, FEXCORE, FONT_CJK, LAV_FILTERS, GRAPHICS_WRAPPER, DXVK, CNC_DDRAW, TURNIP, DIRECTX9 }`
 - `@Serializable data class RuntimeComponentSpec(val id: String, val type: RuntimeComponentType, val displayNameZh: String, val version: String, val requiredForMvp: Boolean, val urls: List<String>, val expectedSha256: String?, val approxSizeBytes: Long, val licenseSpdx: String, val archiveFormat: String)`
 - `object RuntimeCatalog`:
-  - `fun defaultComponents(): List<RuntimeComponentSpec>`（13 项固定 SHA-256 开源组件：7 项必装 `bionic-imagefs` / `proton-10.0-4-x86_64` / `box64-0.4.4` / `noto-sans-cjk` / `lavfilters-0.79.2-x86` / `vulkan-wrapper` / `mesa-zink-gl`；6 项可选 `proton-wine-11.0-7-arm64ec` / `fexcore-2605` / `cnc-ddraw` / `dxvk-1.11.1-sarek` / `dxvk-2.4.1` / `turnip`）
+  - `fun defaultComponents(): List<RuntimeComponentSpec>`（14 项固定 SHA-256 组件：7 项开源必装 `bionic-imagefs` / `proton-10.0-4-x86_64` / `box64-0.4.4` / `noto-sans-cjk` / `lavfilters-0.79.2-x86` / `vulkan-wrapper` / `mesa-zink-gl`；6 项开源可选 `proton-wine-11.0-7-arm64ec` / `fexcore-2605` / `cnc-ddraw` / `dxvk-1.11.1-sarek` / `dxvk-2.4.1` / `turnip`；1 项专有可选 `directx9-jun2010`（`requiredForMvp = false`，客户端按需直连微软官方 CDN 下载，绝不内置于 APK 或开源 `.shioripack`））
 - `object Sha256Verifier`:
   - `fun sha256Hex(file: File): String`
   - `fun sha256Hex(bytes: ByteArray): String`
@@ -350,15 +350,15 @@ interface ActiveVnSession {
   - `fun getGpuRendererString(): String`
   - `fun getStatus(): RuntimeInstallStatus`
 - 安装、导入与前缀自举：
-  - `suspend fun installComponentOnline(spec: RuntimeComponentSpec, onProgress: (RuntimeProgress) -> Unit): Result<Unit>`
-  - `suspend fun importLocalPackage(uri: Uri, onProgress: (RuntimeProgress) -> Unit): Result<String>`（支持 `.shioripack`、`.wcp`、`.tar.zst`/`.tzst`/`.txz`/`.tar.gz`、`.ttc`/`.ttf`/`.otf`、`.zip`，全链路安全校验与原子切换）
+  - `suspend fun installComponentOnline(spec: RuntimeComponentSpec, onProgress: (RuntimeProgress) -> Unit): Result<Unit>`（支持协作式协程取消与 `OkHttp Call.cancel()` 及 `.part` 临时文件清理；针对 `RuntimeComponentType.DIRECTX9` 下载前先校验 `bionic-imagefs` `cabextract` 与已初始化前缀，下载后强制校验固定 SHA-256 并走被动 `cabextract` 解包，绝不滞留安装包）
+  - `suspend fun importLocalPackage(uri: Uri, onProgress: (RuntimeProgress) -> Unit): Result<String>`（支持 `.shioripack`（显式拒绝内含专有 `DIRECTX9`）、`.wcp`、`.tar.zst`/`.tzst`/`.txz`/`.tar.gz`、`.ttc`/`.ttf`/`.otf`、`.zip`，并统一识别 DirectX 9.0c `.exe`/`.cab`/`d3dx9_*.dll`/`d3dcompiler_*.dll`/含白名单 DLL 的 `.zip` 路由至被动提取链路，全链路安全校验与原子切换）
   - `suspend fun initializePrefixIfNeeded(onProgress: (RuntimeProgress) -> Unit): Result<Unit>`
   - `fun ensurePrefixBootstrappedBlocking(preferArm64Ec: Boolean = false, patchDefaultLocale: Boolean = true, onProgress: (RuntimeProgress) -> Unit = {})`
   - `fun restoreWineBuiltinDlls(useArm64Ec: Boolean, dllNames: List<String>)`
   - `fun writeDynamicVulkanWrapperIcd(imageFs: File): File`
-- 用户自备 DirectX 9.0c 本地合规扩展（D1 零内置，跟踪标记 `.wine/.shiori_user_dx9_dlls.json`）：
-  - `suspend fun importUserDirectX9LocalFile(uri: Uri, onProgress: (RuntimeProgress) -> Unit): Result<DirectX9ImportSummary>`（支持 `.dll` / `.zip`（`ZipFile` 中央目录过滤不解压无关条目）/ `.cab` / 官方 `directx_Jun2010_redist.exe` 经内置 `cabextract -l` 预检预算后纯被动非执行解包，绝不在容器内执行未验证 `.exe`；按 `DirectX9DllValidator` PE32/PE64+`IMAGE_FILE_DLL` 自动分流并同目录临时文件原子替换至 `syswow64`/`system32`，防 Zip Slip 与核心 DLL 覆盖）
-  - `suspend fun clearUserDirectX9Dlls(onProgress: (RuntimeProgress) -> Unit = {}): Result<Int>`（与展示列表共用同一校验发现集合，仅删除确认的原生白名单 DLL，按前缀实际活动架构逐架构槽恢复 Wine 内置软链——不覆盖未清理普通文件或另一架构槽，架构不明或冲突时失效 `.shiori_dll_links` 重链戳，并仅清理 `.wine/.shiori_managed_dx9_overrides` 记录的应用托管 `user.reg` 覆写键）
+- DirectX 9.0c 可选兼容扩展（D1 零内置，跟踪标记 `.wine/.shiori_user_dx9_dlls.json`）：
+  - `suspend fun importUserDirectX9LocalFile(uri: Uri, onProgress: (RuntimeProgress) -> Unit): Result<DirectX9ImportSummary>`（支持 `.dll` / `.zip`（`ZipFile` 中央目录过滤不解压无关条目）/ `.cab` / 官方 `directx_Jun2010_redist.exe` 经内置 `cabextract -l` 预检预算（总上限 `384 MiB`）后纯被动非执行解包（覆盖 `d3dx9_24..43` 与 `d3dcompiler_33..43`，对 `d3dx10` 内层 CAB 仅过滤 `*d3dcompiler*.dll`），绝不在容器内执行未验证 `.exe`；按 `DirectX9DllValidator` PE32/PE64+`IMAGE_FILE_DLL` 自动分流并同目录临时文件原子替换至 `syswow64`/`system32`，防 Zip Slip 与核心 DLL 覆盖；存在原生文件即计入 `installedIds` 中的 `"directx9-jun2010"`）
+  - `suspend fun clearUserDirectX9Dlls(onProgress: (RuntimeProgress) -> Unit = {}): Result<Int>`（与展示列表共用同一校验发现集合，仅删除确认的原生白名单 DLL，按前缀实际活动架构逐架构槽恢复 Wine 内置软链——不覆盖未清理普通文件或另一架构槽，架构不明或冲突时失效 `.shiori_dll_links` 重链戳，并仅清理 `.wine/.shiori_managed_dx9_overrides` 记录的应用托管 `user.reg` 覆写键，同步移出 `installedIds` 与 `unverifiedCustomIds`）
   - `fun listUserDirectX9InstalledFiles(): List<String>`
 - **链接与校验不变量**：
   - `validateWineBinaryInRoot` 放行指向包内普通文件的相对符号链接（如 ARM64EC `bin/wine -> ../lib/wine/aarch64-unix/wine`），拒绝越界/悬空软链；

@@ -23,7 +23,6 @@ import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
+import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
 
@@ -55,15 +55,14 @@ fun RuntimeScreen(
     onReinitializePrefix: () -> Unit,
     onImportLocalPack: () -> Unit,
     onOpenOfficialVcRedist: () -> Unit,
-    onImportUserDirectX9: () -> Unit,
     onClearUserDirectX9: () -> Unit,
     isBusy: Boolean = progress != null,
     modifier: Modifier = Modifier,
 ) {
     val needsPrefixOnly = status.missingRequiredIds.isEmpty() && !status.prefixInitialized
     val busy = isBusy || progress != null
-    val hasUserDx9 = status.userDirectX9FileCount > 0 || status.userDirectX9Dlls.isNotEmpty()
     var showClearDx9Confirm by remember { mutableStateOf(false) }
+    var pendingDx9DownloadSpec by remember { mutableStateOf<RuntimeComponentSpec?>(null) }
 
     LazyColumn(
         contentPadding = PaddingValues(20.dp),
@@ -188,7 +187,7 @@ fun RuntimeScreen(
                     }
 
                     Text(
-                        text = "在线拉取与合并离线包 (.shioripack) 均强制校验官方固定 SHA-256 摘要；单个本地 .wcp / .tar.zst / .ttc / .zip 同样支持导入并自动标注校验状态；升级本体 APK 不丢底座与存档。",
+                        text = "在线拉取与合并离线包 (.shioripack) 均强制校验固定 SHA-256 摘要；单个本地组件包与 DirectX 9.0c (.exe / .cab / .zip / .dll) 均可通过「导入离线包」导入；升级本体 APK 不丢底座与存档。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -228,129 +227,117 @@ fun RuntimeScreen(
             }
         }
 
-        // DirectX 9.0c 兼容扩展（用户自备）
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+        // 组件清单
+        items(catalog, key = { it.id }) { spec ->
+            val isDirectX9 = spec.type == RuntimeComponentType.DIRECTX9
+            val installed = spec.id in status.installedIds
+            val isCustomLocal = spec.id in status.unverifiedCustomIds
+            val sizeMb = "%.1f MB".format(spec.approxSizeBytes / 1048576.0)
+            val triggerOnlineInstall = {
+                if (isDirectX9) {
+                    pendingDx9DownloadSpec = spec
+                } else {
+                    onInstallSingleOnline(spec)
+                }
+            }
+            ElevatedCard(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(
-                            imageVector = if (hasUserDx9) {
-                                Icons.Rounded.CheckCircle
-                            } else {
-                                Icons.Rounded.RadioButtonUnchecked
-                            },
-                            contentDescription = null,
-                            tint = if (hasUserDx9) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outline
-                            },
-                        )
-                        Column(
+                        Row(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "DirectX 9.0c 兼容扩展（用户自备）",
-                                style = MaterialTheme.typography.titleMedium,
+                            Icon(
+                                imageVector = if (installed) {
+                                    Icons.Rounded.CheckCircle
+                                } else {
+                                    Icons.Rounded.RadioButtonUnchecked
+                                },
+                                contentDescription = null,
+                                tint = if (installed) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outline
+                                },
                             )
-                            if (status.userDirectX9Dlls.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = "已导入 ${status.userDirectX9Dlls.size} 种组件（${status.userDirectX9FileCount} 个文件）",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Text(
-                                    text = formatDirectX9PreviewNames(status.userDirectX9Dlls),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    text = spec.displayNameZh,
+                                    style = MaterialTheme.typography.titleMedium,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                            } else if (status.userDirectX9FileCount > 0) {
                                 Text(
-                                    text = "已导入 ${status.userDirectX9FileCount} 个原生文件",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            } else {
-                                Text(
-                                    text = "未导入（当前使用 Wine 内置库）",
+                                    text = buildString {
+                                        append("v${spec.version} · 约 $sizeMb · ${spec.licenseSpdx}")
+                                        if (spec.requiredForMvp) append(" · 必需") else append(" · 可选")
+                                        if (isCustomLocal) append(" · 本地自定义")
+                                    },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (isDirectX9 && installed && status.userDirectX9FileCount > 0) {
+                                    val detailText = if (status.userDirectX9Dlls.isNotEmpty()) {
+                                        "已装 ${status.userDirectX9Dlls.size} 种组件（${status.userDirectX9FileCount} 文件）：${formatDirectX9PreviewNames(status.userDirectX9Dlls, maxItems = 3)}"
+                                    } else {
+                                        "已装 ${status.userDirectX9FileCount} 个原生文件"
+                                    }
+                                    Text(
+                                        text = detailText,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        if (!installed) {
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = triggerOnlineInstall,
+                                enabled = !busy,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text("下载", maxLines = 1, softWrap = false)
+                            }
+                        } else if (!isDirectX9) {
+                            Spacer(Modifier.width(8.dp))
+                            TextButton(
+                                onClick = triggerOnlineInstall,
+                                enabled = !busy,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = if (isCustomLocal) "换官方版" else "重装",
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }
                     }
 
-                    Text(
-                        text = "部分旧式 D3D9 作品着色器需微软原生 d3dx9 / d3dcompiler 组件。ShioriBox 不内置也不分发微软文件，请自行从微软官方渠道获取 directx_Jun2010_redist.exe 或提取的 .dll / .zip 后导入。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (!hasUserDx9) {
-                            FilledTonalButton(
-                                onClick = onImportUserDirectX9,
-                                enabled = !busy,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                Icon(
-                                    Icons.Rounded.FolderOpen,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "导入本地文件",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        } else {
-                            OutlinedButton(
-                                onClick = onImportUserDirectX9,
-                                enabled = !busy,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                Icon(
-                                    Icons.Rounded.FolderOpen,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "导入本地文件",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                    if (isDirectX9 && installed) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             TextButton(
                                 onClick = { showClearDx9Confirm = true },
                                 enabled = !busy,
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             ) {
                                 Text(
                                     text = "恢复内置",
@@ -364,79 +351,18 @@ fun RuntimeScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 组件清单
-        items(catalog, key = { it.id }) { spec ->
-            val installed = spec.id in status.installedIds
-            val isCustomLocal = spec.id in status.unverifiedCustomIds
-            val sizeMb = "%.1f MB".format(spec.approxSizeBytes / 1048576.0)
-            ElevatedCard(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            imageVector = if (installed) {
-                                Icons.Rounded.CheckCircle
-                            } else {
-                                Icons.Rounded.RadioButtonUnchecked
-                            },
-                            contentDescription = null,
-                            tint = if (installed) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outline
-                            },
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = spec.displayNameZh,
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                            Text(
-                                text = buildString {
-                                    append("v${spec.version} · 约 $sizeMb · ${spec.licenseSpdx}")
-                                    if (spec.requiredForMvp) append(" · 必需") else append(" · 可选")
-                                    if (isCustomLocal) append(" · 本地自定义")
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    if (!installed) {
-                        OutlinedButton(
-                            onClick = { onInstallSingleOnline(spec) },
-                            enabled = !busy,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text("下载", maxLines = 1, softWrap = false)
-                        }
-                    } else {
-                        TextButton(
-                            onClick = { onInstallSingleOnline(spec) },
-                            enabled = !busy,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = if (isCustomLocal) "换官方版" else "重装",
-                                maxLines = 1,
-                                softWrap = false,
-                            )
+                            TextButton(
+                                onClick = triggerOnlineInstall,
+                                enabled = !busy,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = if (isCustomLocal) "换官方版" else "重装",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -444,6 +370,48 @@ fun RuntimeScreen(
         }
 
         item { Spacer(Modifier.height(12.dp)) }
+    }
+
+    val confirmDx9Spec = pendingDx9DownloadSpec
+    if (confirmDx9Spec != null) {
+        val sizeMb = "%.1f MB".format(confirmDx9Spec.approxSizeBytes / 1048576.0)
+        AlertDialog(
+            onDismissRequest = { pendingDx9DownloadSpec = null },
+            title = { Text("下载安装 Microsoft DirectX 9.0c") },
+            text = {
+                Text(
+                    text = "将由本机直连微软官方地址下载 directx_Jun2010_redist.exe（约 $sizeMb），强制校验固定 SHA-256 后被动提取 d3dx9 / d3dcompiler 组件，安装完成后自动清理临时安装包。使用须遵循微软软件许可条款。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDx9DownloadSpec = null
+                        onInstallSingleOnline(confirmDx9Spec)
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text(
+                        text = "确认下载",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDx9DownloadSpec = null }) {
+                    Text(
+                        text = "取消",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            },
+        )
     }
 
     if (showClearDx9Confirm) {
@@ -457,7 +425,7 @@ fun RuntimeScreen(
             title = { Text("恢复 Wine 内置 DirectX 库") },
             text = {
                 Text(
-                    text = "将清除已导入的 $fileCountLabel 用户 DirectX 9.0c 文件，并恢复使用 Wine 内置实现。需要时可随时重新导入本地文件。",
+                    text = "将清除已安装的 $fileCountLabel DirectX 9.0c 原生文件，并恢复使用 Wine 内置实现。需要时可随时在组件清单重新下载。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

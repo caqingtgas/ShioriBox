@@ -313,7 +313,7 @@ class CrashDoctorTest {
         assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, finding.actionType)
         assertTrue("d3dcompiler" in finding.explanationZh)
         assertTrue("渲染后端" in finding.explanationZh)
-        assertTrue("DirectX 9.0c" in finding.explanationZh)
+        assertTrue("Microsoft DirectX 9.0c (D3DX9)" in finding.explanationZh)
         assertTrue("底座" in finding.explanationZh)
         assertTrue(CrashDoctorEngine.diagnose(log, launch.copy(exitCode = 0)).isEmpty())
         assertTrue(CrashDoctorEngine.diagnose(log, launch.copy(terminatedByUser = true)).isEmpty())

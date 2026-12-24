@@ -366,3 +366,9 @@ Note on copyleft runtime packages (`Wine/Proton` LGPL-2.1, `LAV Filters` GPL-2.0
 ## 3. Clean-Room Research References
 
 ShioriBox's Visual Novel engine fingerprinting catalog, Snapdragon GPU routing heuristics, and UX patterns were informed by publicly documented open-source research from **GameNative**, **Winetricks**, **Tyranor-Next**, and **LunaTranslator**, implemented clean-room without copying GPL-3.0 source files.
+
+---
+
+## 4. Optional User-Initiated Proprietary Runtime Notice
+
+Optional component **Microsoft DirectX 9.0c (D3DX9, Jun 2010)** is **never bundled, hosted, or redistributed** by the ShioriBox Git repository, APK artifacts, or open-source `.shioripack` offline bundles; when explicitly requested by the user, the client downloads it directly from Microsoft's official CDN to the user's device, verifies the pinned SHA-256 digest, and uses it locally under Microsoft's own license terms.

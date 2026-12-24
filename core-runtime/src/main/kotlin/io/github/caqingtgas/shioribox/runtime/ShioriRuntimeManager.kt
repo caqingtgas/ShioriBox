@@ -20,19 +20,27 @@ import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
 import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.BufferedInputStream
+import okhttp3.Response
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -45,8 +53,8 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
-import java.util.zip.ZipInputStream
 import kotlin.concurrent.thread
 
 internal fun validateWineBinaryInRoot(root: File): File {
@@ -154,16 +162,18 @@ class ShioriRuntimeManager private constructor(
     )
 
     companion object {
+        const val DIRECTX9_COMPONENT_ID = "directx9-jun2010"
         private const val USER_DX9_STATE_FILENAME = ".shiori_user_dx9_dlls.json"
         private const val MAX_USER_DX9_STATE_BYTES = 64L * 1024
         private const val MAX_DX9_UPLOAD_BYTES = 256L * 1024 * 1024
+        private const val MAX_LOCAL_RUNTIME_PACKAGE_BYTES = 1024L * 1024 * 1024
         private const val MAX_DX9_ZIP_ENTRIES = 2_000
-        private const val MAX_DX9_TOTAL_EXTRACTED_BYTES = 256L * 1024 * 1024
+        private const val MAX_DX9_TOTAL_EXTRACTED_BYTES = 384L * 1024 * 1024
         private const val CABEXTRACT_LIST_TIMEOUT_MS = 15_000L
         private const val CABEXTRACT_SINGLE_TIMEOUT_MS = 30_000L
-        private const val CABEXTRACT_OUTER_EXE_TIMEOUT_MS = 45_000L
+        private const val CABEXTRACT_OUTER_EXE_TIMEOUT_MS = 90_000L
         private const val CABEXTRACT_INNER_CAB_TIMEOUT_MS = 20_000L
-        private const val CABEXTRACT_INNER_TOTAL_BUDGET_MS = 90_000L
+        private const val CABEXTRACT_INNER_TOTAL_BUDGET_MS = 180_000L
         private const val PROCESS_OUTPUT_CAP_CHARS = 128 * 1024
         private val CAB_LIST_LINE_REGEX = Regex("""^\s*(\d+)\s*\|[^|]+\|\s*(.+?)\s*$""")
         private const val DX9_MISSING_VALID_DLL_MESSAGE =
@@ -295,6 +305,20 @@ class ShioriRuntimeManager private constructor(
         )
     }
 
+    private fun clearInstalledRecord(id: String) {
+        val current = readState()
+        if (id !in current.installedVersions && id !in current.unverifiedCustomIds) return
+        val updated = current.copy(
+            installedVersions = current.installedVersions - id,
+            unverifiedCustomIds = current.unverifiedCustomIds - id,
+        )
+        ArchiveExtractor.safeWriteTextNoFollow(
+            rootDir = filesRootDir,
+            target = stateFile(),
+            content = json.encodeToString(updated),
+        )
+    }
+
     fun getGpuRendererString(): String {
         val detected = appContext?.let { ctx ->
             runCatching { GPUInformation.getRenderer(null, ctx) }.getOrNull()
@@ -395,6 +419,14 @@ class ShioriRuntimeManager private constructor(
             .map { it.substringAfter('/') }
             .distinct()
             .sorted()
+        if (userDx9Files.isNotEmpty()) {
+            installed.add(DIRECTX9_COMPONENT_ID)
+        }
+
+        val effectiveUnverified = state.unverifiedCustomIds.intersect(installed).toMutableSet()
+        if (DIRECTX9_COMPONENT_ID in installed && DIRECTX9_COMPONENT_ID !in state.installedVersions) {
+            effectiveUnverified.add(DIRECTX9_COMPONENT_ID)
+        }
 
         return RuntimeInstallStatus(
             isReadyToLaunch = missingRequired.isEmpty() &&
@@ -413,7 +445,7 @@ class ShioriRuntimeManager private constructor(
             cncDdrawInstalled = cncDdrawDll != null,
             dxvkSarekInstalled = dxvkSarekDll != null,
             dxvkModernInstalled = dxvkModernDll != null,
-            unverifiedCustomIds = state.unverifiedCustomIds.intersect(installed),
+            unverifiedCustomIds = effectiveUnverified,
             userDirectX9Dlls = userDx9DllNames,
             userDirectX9FileCount = userDx9Files.size,
         )
@@ -425,31 +457,55 @@ class ShioriRuntimeManager private constructor(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         installMutex.withLock {
             runCatching {
+                val expectedSha = spec.expectedSha256
+                require(!expectedSha.isNullOrBlank()) {
+                    "官方组件 ${spec.id} 缺少固定 SHA-256 校验值，已拒绝安装"
+                }
+                if (spec.type == RuntimeComponentType.DIRECTX9) {
+                    assertDirectX9OnlinePrerequisites()
+                }
                 val cacheDir = File(cacheRootDir, "runtime_dl").apply { mkdirs() }
                 val partFile = File.createTempFile("dl_${spec.id}_", ".part", cacheDir)
                 try {
                     if (spec.archiveFormat == "split-tar-zst" && spec.urls.size > 1) {
                         downloadSplitParts(spec, partFile, onProgress)
                     } else {
-                        downloadWithMirrors(spec, partFile, onProgress)
+                        val maxBytes = if (spec.type == RuntimeComponentType.DIRECTX9) MAX_DX9_UPLOAD_BYTES else null
+                        downloadWithMirrors(spec, partFile, onProgress, maxBytes = maxBytes)
                     }
+                    currentCoroutineContext().ensureActive()
 
-                    val expectedSha = spec.expectedSha256
-                    require(!expectedSha.isNullOrBlank()) {
-                        "官方组件 ${spec.id} 缺少固定 SHA-256 校验值，已拒绝安装"
-                    }
                     onProgress(RuntimeProgress(spec.id, "校验 ${spec.displayNameZh} 完整性…", 75))
                     val ok = Sha256Verifier.verify(partFile, expectedSha)
                     require(ok) { "SHA-256 校验失败，已中止并清理临时文件" }
+                    currentCoroutineContext().ensureActive()
 
-                    onProgress(RuntimeProgress(spec.id, "正在校验并部署 ${spec.displayNameZh}…", 82))
-                    deployArtifactForSpec(spec, partFile)
-                    recordInstalled(spec.id, spec.version, verifiedOfficial = true)
+                    onProgress(RuntimeProgress(spec.id, "正在校验并部署 ${spec.displayNameZh}…", 80))
+                    val allSlotsVerifiedOfficial = deployArtifactForSpec(spec, partFile, onProgress)
+                    recordInstalled(spec.id, spec.version, verifiedOfficial = allSlotsVerifiedOfficial)
                     onProgress(RuntimeProgress(spec.id, "${spec.displayNameZh} 已就绪", 100))
                 } finally {
                     partFile.delete()
                 }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
             }
+        }
+    }
+
+    private fun assertDirectX9OnlinePrerequisites() {
+        val imageFsRoot = getImageFsRoot()
+        val cabextractBin = File(imageFsRoot, "usr/bin/cabextract")
+        val cabextractOk = runCatching {
+            ArchiveExtractor.assertNoSymlinkAncestors(imageFsRoot, cabextractBin)
+            Files.isRegularFile(cabextractBin.toPath(), LinkOption.NOFOLLOW_LINKS)
+        }.getOrDefault(false)
+        require(cabextractOk) {
+            "安装 DirectX 9.0c 需要先安装 Bionic 容器底座（提供 cabextract 解包工具），请先完成必装核心组件安装"
+        }
+        val status = getStatus()
+        require(status.prefixInitialized) {
+            "安装 DirectX 9.0c 需要先完成 Wine 容器初始化，请先完成必装核心组件安装与容器初始化"
         }
     }
 
@@ -465,164 +521,249 @@ class ShioriRuntimeManager private constructor(
                 // Never use untrusted ContentProvider DISPLAY_NAME in filesystem paths!
                 val tmpFile = File.createTempFile("shiori_import_", ".bin", cacheDir)
                 try {
+                    val (maxCopyBytes, limitLabel) = maxLocalImportCopyBytes(displayName)
                     onProgress(RuntimeProgress("local", "读取离线包 $displayName…", 10))
                     resolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(tmpFile).use { output -> input.copyTo(output) }
+                        copyStreamWithLimit(input, tmpFile, maxCopyBytes, limitLabel)
                     } ?: error("无法打开所选文件")
 
-                    val catalogById = RuntimeCatalog.defaultComponents().associateBy { it.id }
-                    val lower = displayName.lowercase()
-                    when {
-                        lower.endsWith(".shioripack") || isShioriPackZip(tmpFile) -> {
-                            importShioriPackBundle(tmpFile, onProgress)
-                            "AVG 黄金离线底座包 ($displayName)"
-                        }
-
-                        lower.endsWith(".ttc") || lower.endsWith(".ttf") || lower.endsWith(".otf") -> {
-                            val spec = catalogById["noto-sans-cjk"]
-                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            deployCjkFontFile(tmpFile)
-                            recordInstalled(
-                                id = "noto-sans-cjk",
-                                version = if (matchedOfficial) spec!!.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress("noto-sans-cjk", "开源字体导入完成", 100))
-                            if (matchedOfficial) "Noto Sans CJK ($displayName · 官方校验通过)"
-                            else "自定义开源字体 ($displayName · 本地未匹配官方摘要)"
-                        }
-
-                        lower.contains("lavfilter") && lower.endsWith(".zip") -> {
-                            val spec = catalogById["lavfilters-0.79.2-x86"]
-                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            deployLavFiltersZip(tmpFile)
-                            recordInstalled(
-                                id = "lavfilters-0.79.2-x86",
-                                version = if (matchedOfficial) spec!!.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress("lavfilters", "LAV 视频解码器导入完成", 100))
-                            if (matchedOfficial) "LAV Filters ($displayName · 官方校验通过)"
-                            else "LAV Filters ($displayName · 本地自定义包)"
-                        }
-
-                        lower.contains("imagefs") -> {
-                            val spec = catalogById["bionic-imagefs"]
-                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            deployImageFsArchive(tmpFile)
-                            recordInstalled(
-                                id = "bionic-imagefs",
-                                version = if (matchedOfficial) spec!!.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress("imagefs", "Bionic 基础环境导入完成", 100))
-                            if (matchedOfficial) "Bionic 基础环境 ($displayName · 官方校验通过)"
-                            else "Bionic 基础环境 ($displayName · 本地自定义包)"
-                        }
-
-                        lower.contains("wrapper") -> {
-                            val spec = catalogById["vulkan-wrapper"]
-                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            deployGraphicsWrapperOverlay("vulkan-wrapper", tmpFile)
-                            recordInstalled(
-                                id = "vulkan-wrapper",
-                                version = if (matchedOfficial) spec!!.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress("vulkan-wrapper", "Adreno Vulkan 桥接层导入完成", 100))
-                            if (matchedOfficial) "Vulkan Wrapper ($displayName · 官方校验通过)"
-                            else "Vulkan Wrapper ($displayName · 本地自定义包)"
-                        }
-
-                        lower.contains("extra_libs") || lower.contains("mesa-zink") -> {
-                            val spec = catalogById["mesa-zink-gl"]
-                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            deployGraphicsWrapperOverlay("mesa-zink-gl", tmpFile)
-                            recordInstalled(
-                                id = "mesa-zink-gl",
-                                version = if (matchedOfficial) spec!!.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress("mesa-zink-gl", "Mesa Zink OpenGL 运行库导入完成", 100))
-                            if (matchedOfficial) "Mesa Zink OpenGL ($displayName · 官方校验通过)"
-                            else "Mesa Zink OpenGL ($displayName · 本地自定义包)"
-                        }
-
-                        lower.contains("fexcore") -> {
-                            val spec = catalogById.getValue("fexcore-2605")
-                            val matchedOfficial = spec.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            deployArtifactForSpec(spec, tmpFile)
-                            recordInstalled(
-                                id = spec.id,
-                                version = if (matchedOfficial) spec.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress(spec.id, "FEXCore 转译库导入完成", 100))
-                            if (matchedOfficial) "FEXCore ($displayName · 官方校验通过)"
-                            else "FEXCore ($displayName · 本地自定义包)"
-                        }
-
-                        lower.contains("box64") -> {
-                            val spec = catalogById["box64-0.4.4"]
-                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            deployBox64Archive(tmpFile)
-                            recordInstalled(
-                                id = "box64-0.4.4",
-                                version = if (matchedOfficial) spec!!.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress("box64", "Box64 转译器导入完成", 100))
-                            if (matchedOfficial) "Box64 ($displayName · 官方校验通过)"
-                            else "Box64 ($displayName · 本地自定义包)"
-                        }
-
-                        lower.contains("proton") || lower.contains("wine") || lower.endsWith(".wcp") -> {
-                            val isArm64Ec = lower.contains("arm64ec")
-                            val id = if (isArm64Ec) "proton-wine-11.0-7-arm64ec" else "proton-10.0-4-x86_64"
-                            val spec = catalogById[id]
-                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            deployWineArchive(tmpFile, isArm64Ec)
-                            recordInstalled(
-                                id = id,
-                                version = if (matchedOfficial) spec!!.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress(id, "Wine/Proton 引擎导入完成", 100))
-                            if (matchedOfficial) "Wine/Proton ($displayName · 官方校验通过)"
-                            else "Wine/Proton ($displayName · 本地自定义包)"
-                        }
-
-                        lower.contains("cnc-ddraw") || lower.contains("dxvk") -> {
-                            val id = when {
-                                lower.contains("cnc-ddraw") -> "cnc-ddraw"
-                                lower.contains("sarek") -> "dxvk-1.11.1-sarek"
-                                else -> "dxvk-2.4.1"
-                            }
-                            val spec = catalogById[id]
-                            val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
-                            if (id == "cnc-ddraw") {
-                                deployCncDdrawArchive(tmpFile, lower.endsWith(".zip"))
-                            } else {
-                                deployDxvkArchive(tmpFile, id, lower.endsWith(".zip"))
-                            }
-                            recordInstalled(
-                                id = id,
-                                version = if (matchedOfficial) spec!!.version else "local-custom",
-                                verifiedOfficial = matchedOfficial,
-                            )
-                            onProgress(RuntimeProgress(id, "图形组件导入完成", 100))
-                            if (matchedOfficial) "图形组件 ($displayName · 官方校验通过)"
-                            else "图形组件 ($displayName · 本地自定义包)"
-                        }
-
-                        else -> error("无法识别的组件包格式：$displayName")
-                    }
+                    importLocalPackageFileBlocking(tmpFile, displayName, onProgress)
                 } finally {
                     tmpFile.delete()
                 }
             }
         }
     }
+
+    internal fun importLocalPackageFileBlocking(
+        tmpFile: File,
+        displayName: String,
+        onProgress: (RuntimeProgress) -> Unit = {},
+    ): String {
+        val safeDisplayName = ArchiveExtractor.sanitizeDisplayName(displayName)
+        val catalogById = RuntimeCatalog.defaultComponents().associateBy { it.id }
+        val lower = safeDisplayName.lowercase(Locale.ROOT)
+        return when {
+            lower.endsWith(".shioripack") || isShioriPackZip(tmpFile) -> {
+                importShioriPackBundle(tmpFile, onProgress)
+                "AVG 黄金离线底座包 ($safeDisplayName)"
+            }
+
+            lower.endsWith(".ttc") || lower.endsWith(".ttf") || lower.endsWith(".otf") -> {
+                val spec = catalogById["noto-sans-cjk"]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                deployCjkFontFile(tmpFile)
+                recordInstalled(
+                    id = "noto-sans-cjk",
+                    version = if (matchedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress("noto-sans-cjk", "开源字体导入完成", 100))
+                if (matchedOfficial) "Noto Sans CJK ($safeDisplayName · 官方校验通过)"
+                else "自定义开源字体 ($safeDisplayName · 本地未匹配官方摘要)"
+            }
+
+            lower.contains("lavfilter") && lower.endsWith(".zip") -> {
+                val spec = catalogById["lavfilters-0.79.2-x86"]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                deployLavFiltersZip(tmpFile)
+                recordInstalled(
+                    id = "lavfilters-0.79.2-x86",
+                    version = if (matchedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress("lavfilters", "LAV 视频解码器导入完成", 100))
+                if (matchedOfficial) "LAV Filters ($safeDisplayName · 官方校验通过)"
+                else "LAV Filters ($safeDisplayName · 本地自定义包)"
+            }
+
+            lower.contains("imagefs") -> {
+                val spec = catalogById["bionic-imagefs"]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                deployImageFsArchive(tmpFile)
+                recordInstalled(
+                    id = "bionic-imagefs",
+                    version = if (matchedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress("imagefs", "Bionic 基础环境导入完成", 100))
+                if (matchedOfficial) "Bionic 基础环境 ($safeDisplayName · 官方校验通过)"
+                else "Bionic 基础环境 ($safeDisplayName · 本地自定义包)"
+            }
+
+            lower.contains("wrapper") -> {
+                val spec = catalogById["vulkan-wrapper"]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                deployGraphicsWrapperOverlay("vulkan-wrapper", tmpFile)
+                recordInstalled(
+                    id = "vulkan-wrapper",
+                    version = if (matchedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress("vulkan-wrapper", "Adreno Vulkan 桥接层导入完成", 100))
+                if (matchedOfficial) "Vulkan Wrapper ($safeDisplayName · 官方校验通过)"
+                else "Vulkan Wrapper ($safeDisplayName · 本地自定义包)"
+            }
+
+            lower.contains("extra_libs") || lower.contains("mesa-zink") -> {
+                val spec = catalogById["mesa-zink-gl"]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                deployGraphicsWrapperOverlay("mesa-zink-gl", tmpFile)
+                recordInstalled(
+                    id = "mesa-zink-gl",
+                    version = if (matchedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress("mesa-zink-gl", "Mesa Zink OpenGL 运行库导入完成", 100))
+                if (matchedOfficial) "Mesa Zink OpenGL ($safeDisplayName · 官方校验通过)"
+                else "Mesa Zink OpenGL ($safeDisplayName · 本地自定义包)"
+            }
+
+            lower.contains("fexcore") -> {
+                val spec = catalogById.getValue("fexcore-2605")
+                val matchedOfficial = spec.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                deployArtifactForSpec(spec, tmpFile, onProgress)
+                recordInstalled(
+                    id = spec.id,
+                    version = if (matchedOfficial) spec.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress(spec.id, "FEXCore 转译库导入完成", 100))
+                if (matchedOfficial) "FEXCore ($safeDisplayName · 官方校验通过)"
+                else "FEXCore ($safeDisplayName · 本地自定义包)"
+            }
+
+            lower.contains("box64") -> {
+                val spec = catalogById["box64-0.4.4"]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                deployBox64Archive(tmpFile)
+                recordInstalled(
+                    id = "box64-0.4.4",
+                    version = if (matchedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress("box64", "Box64 转译器导入完成", 100))
+                if (matchedOfficial) "Box64 ($safeDisplayName · 官方校验通过)"
+                else "Box64 ($safeDisplayName · 本地自定义包)"
+            }
+
+            lower.contains("proton") || lower.contains("wine") || lower.endsWith(".wcp") -> {
+                val isArm64Ec = lower.contains("arm64ec")
+                val id = if (isArm64Ec) "proton-wine-11.0-7-arm64ec" else "proton-10.0-4-x86_64"
+                val spec = catalogById[id]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                deployWineArchive(tmpFile, isArm64Ec)
+                recordInstalled(
+                    id = id,
+                    version = if (matchedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress(id, "Wine/Proton 引擎导入完成", 100))
+                if (matchedOfficial) "Wine/Proton ($safeDisplayName · 官方校验通过)"
+                else "Wine/Proton ($safeDisplayName · 本地自定义包)"
+            }
+
+            lower.contains("cnc-ddraw") || lower.contains("dxvk") -> {
+                val id = when {
+                    lower.contains("cnc-ddraw") -> "cnc-ddraw"
+                    lower.contains("sarek") -> "dxvk-1.11.1-sarek"
+                    else -> "dxvk-2.4.1"
+                }
+                val spec = catalogById[id]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                if (id == "cnc-ddraw") {
+                    deployCncDdrawArchive(tmpFile, lower.endsWith(".zip"))
+                } else {
+                    deployDxvkArchive(tmpFile, id, lower.endsWith(".zip"))
+                }
+                recordInstalled(
+                    id = id,
+                    version = if (matchedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = matchedOfficial,
+                )
+                onProgress(RuntimeProgress(id, "图形组件导入完成", 100))
+                if (matchedOfficial) "图形组件 ($safeDisplayName · 官方校验通过)"
+                else "图形组件 ($safeDisplayName · 本地自定义包)"
+            }
+
+            DirectX9DllValidator.isWhitelistedDllName(safeDisplayName) ||
+                lower.endsWith(".cab") ||
+                lower.endsWith(".exe") ||
+                (lower.endsWith(".zip") && isDirectX9DllZip(tmpFile)) -> {
+                val spec = catalogById[DIRECTX9_COMPONENT_ID]
+                val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                ensurePrefixDirsForDx9Import(onProgress)
+                val (summary, installedSlotKeys) = importUserDirectX9FileDetailed(tmpFile, safeDisplayName, onProgress)
+                val allSlotsVerifiedOfficial = matchedOfficial &&
+                    discoverUserDirectX9Entries().all { "${it.archLabel}/${it.normalizedFileName}" in installedSlotKeys }
+                recordInstalled(
+                    id = DIRECTX9_COMPONENT_ID,
+                    version = if (allSlotsVerifiedOfficial) spec!!.version else "local-custom",
+                    verifiedOfficial = allSlotsVerifiedOfficial,
+                )
+                if (allSlotsVerifiedOfficial) {
+                    "Microsoft DirectX 9.0c (${summary.importedDllNames.size} 种组件 / ${summary.installedFileCount} 个文件 · 官方校验通过)"
+                } else {
+                    "DirectX 9.0c 兼容组件 (${summary.importedDllNames.size} 种组件 / ${summary.installedFileCount} 个文件 · 本地自定义)"
+                }
+            }
+
+            else -> error("无法识别的组件包格式：$safeDisplayName")
+        }
+    }
+
+    internal fun maxLocalImportCopyBytes(displayName: String): Pair<Long, String> {
+        val safe = ArchiveExtractor.sanitizeDisplayName(displayName)
+        val lower = safe.lowercase(Locale.ROOT)
+        return when {
+            lower.endsWith(".dll") ->
+                DirectX9DllValidator.MAX_SINGLE_DLL_BYTES to "32 MiB"
+            lower.endsWith(".cab") || lower.endsWith(".exe") ->
+                MAX_DX9_UPLOAD_BYTES to "256 MiB"
+            else ->
+                MAX_LOCAL_RUNTIME_PACKAGE_BYTES to "1024 MiB"
+        }
+    }
+
+    internal fun copyStreamWithLimit(
+        input: InputStream,
+        target: File,
+        maxBytes: Long,
+        limitLabel: String,
+    ): Long {
+        FileOutputStream(target).use { output ->
+            val buf = ByteArray(64 * 1024)
+            var copied = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                copied += n
+                if (copied > maxBytes) {
+                    throw IllegalArgumentException("所选文件超过 $limitLabel 上限，已中止导入")
+                }
+                output.write(buf, 0, n)
+            }
+            return copied
+        }
+    }
+
+    private fun isDirectX9DllZip(file: File): Boolean = runCatching {
+        ZipFile(file).use { zipFile ->
+            var count = 0
+            val entries = zipFile.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                count++
+                if (count > MAX_DX9_ZIP_ENTRIES) return@runCatching false
+                if (entry.isDirectory) continue
+                val baseName = entry.name.replace('\\', '/').substringAfterLast('/')
+                if (DirectX9DllValidator.isWhitelistedDllName(baseName)) {
+                    return@runCatching true
+                }
+            }
+            false
+        }
+    }.getOrDefault(false)
 
     suspend fun importUserDirectX9LocalFile(
         uri: Uri,
@@ -638,23 +779,21 @@ class ShioriRuntimeManager private constructor(
                 try {
                     onProgress(RuntimeProgress("dx9", "读取所选文件 $displayName…", 10))
                     resolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(tmpFile).use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            var copied = 0L
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                copied += n
-                                if (copied > MAX_DX9_UPLOAD_BYTES) {
-                                    throw IllegalArgumentException("所选文件超过 256 MiB 上限，已中止导入")
-                                }
-                                output.write(buf, 0, n)
-                            }
-                        }
+                        copyStreamWithLimit(input, tmpFile, MAX_DX9_UPLOAD_BYTES, "256 MiB")
                     } ?: error("无法打开所选文件")
 
                     ensurePrefixDirsForDx9Import(onProgress)
-                    importUserDirectX9FileBlocking(tmpFile, displayName, onProgress)
+                    val (summary, installedSlotKeys) = importUserDirectX9FileDetailed(tmpFile, displayName, onProgress)
+                    val spec = RuntimeCatalog.defaultComponents().firstOrNull { it.id == DIRECTX9_COMPONENT_ID }
+                    val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
+                    val allSlotsVerifiedOfficial = matchedOfficial &&
+                        discoverUserDirectX9Entries().all { "${it.archLabel}/${it.normalizedFileName}" in installedSlotKeys }
+                    recordInstalled(
+                        id = DIRECTX9_COMPONENT_ID,
+                        version = if (allSlotsVerifiedOfficial) spec!!.version else "local-custom",
+                        verifiedOfficial = allSlotsVerifiedOfficial,
+                    )
+                    summary
                 } finally {
                     tmpFile.delete()
                 }
@@ -666,7 +805,13 @@ class ShioriRuntimeManager private constructor(
         sourceFile: File,
         displayName: String,
         onProgress: (RuntimeProgress) -> Unit = {},
-    ): DirectX9ImportSummary {
+    ): DirectX9ImportSummary = importUserDirectX9FileDetailed(sourceFile, displayName, onProgress).first
+
+    private fun importUserDirectX9FileDetailed(
+        sourceFile: File,
+        displayName: String,
+        onProgress: (RuntimeProgress) -> Unit = {},
+    ): Pair<DirectX9ImportSummary, Set<String>> {
         require(Files.isRegularFile(sourceFile.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             "所选文件不存在或不是普通文件"
         }
@@ -767,7 +912,9 @@ class ShioriRuntimeManager private constructor(
                         if (!canonPath.startsWith(canonRootPrefix)) return FileVisitResult.CONTINUE
                         val lowerName = file.name.lowercase(Locale.ROOT)
                         if (lowerName.endsWith(".cab") &&
-                            (lowerName.contains("d3dx9") || lowerName.contains("d3dcompiler"))
+                            (lowerName.contains("d3dx9") ||
+                                lowerName.contains("d3dcompiler") ||
+                                lowerName.contains("d3dx10"))
                         ) {
                             cabs += file
                         }
@@ -837,7 +984,7 @@ class ShioriRuntimeManager private constructor(
                                                 throw SecurityException("ZIP 条目超过 32 MiB 单文件限制：$baseName")
                                             }
                                             if (totalExtractedBytes > MAX_DX9_TOTAL_EXTRACTED_BYTES) {
-                                                throw SecurityException("ZIP 解压总大小超过 256 MiB 安全上限")
+                                                throw SecurityException("ZIP 解压总大小超过 384 MiB 安全上限")
                                             }
                                             out.write(buf, 0, n)
                                         }
@@ -874,7 +1021,7 @@ class ShioriRuntimeManager private constructor(
                     }
                     val plannedBytes = matchingDlls.sumOf { it.sizeBytes }
                     if (plannedBytes > MAX_DX9_TOTAL_EXTRACTED_BYTES) {
-                        throw SecurityException("CAB 解压体积超过 256 MiB 安全上限")
+                        throw SecurityException("CAB 解压体积超过 384 MiB 安全上限")
                     }
                     runCabextractChecked(
                         cabextractBin = cabextractBin,
@@ -903,13 +1050,14 @@ class ShioriRuntimeManager private constructor(
                     }
                     val matchingOuter = matchedByFilter.filter { entry ->
                         val base = entry.path.replace('\\', '/').substringAfterLast('/').lowercase(Locale.ROOT)
-                        (base.endsWith(".cab") && (base.contains("d3dx9") || base.contains("d3dcompiler"))) ||
+                        (base.endsWith(".cab") &&
+                            (base.contains("d3dx9") || base.contains("d3dcompiler") || base.contains("d3dx10"))) ||
                             DirectX9DllValidator.isWhitelistedDllName(base)
                     }
                     require(matchingOuter.isNotEmpty()) { DX9_MISSING_VALID_DLL_MESSAGE }
                     val cumulativeBudgetBytes = matchedByFilter.sumOf { it.sizeBytes }
                     if (cumulativeBudgetBytes > MAX_DX9_TOTAL_EXTRACTED_BYTES) {
-                        throw SecurityException("安装包内 DirectX 9.0c 组件体积超过 256 MiB 安全上限")
+                        throw SecurityException("安装包内 DirectX 9.0c 组件体积超过 384 MiB 安全上限")
                     }
 
                     runCabextractChecked(
@@ -1038,11 +1186,16 @@ class ShioriRuntimeManager private constructor(
                     "(syswow64=${installedSyswow64.size}, system32=${installedSystem32.size}, skipped=$skippedCount)",
             )
             onProgress(RuntimeProgress("dx9", "DirectX 9.0c 兼容库导入完成", 100))
-            return DirectX9ImportSummary(
+            val summary = DirectX9ImportSummary(
                 importedDllNames = validatedByKey.values.map { it.first.normalizedFileName }.distinct().sorted(),
                 installedFileCount = validatedByKey.size,
                 skippedCount = skippedCount,
             )
+            val installedSlotKeys = buildSet {
+                installedSyswow64.forEach { add("syswow64/$it") }
+                installedSystem32.forEach { add("system32/$it") }
+            }
+            return summary to installedSlotKeys
         } finally {
             ArchiveExtractor.deleteRecursivelyNoFollow(stagingDir)
         }
@@ -1147,6 +1300,7 @@ class ShioriRuntimeManager private constructor(
             WineRegistryPatcher.patchFile(userReg, deletePatches)
         }
         ShioriLaunchOrchestrator.writeManagedDirectX9Overrides(prefixRoot, winePrefix, emptySet())
+        clearInstalledRecord(DIRECTX9_COMPONENT_ID)
 
         ShioriLaunchOrchestrator.recordPrefixMutation()
         LauncherLogger.info(
@@ -1343,16 +1497,24 @@ class ShioriRuntimeManager private constructor(
                 label = cabFile.name,
                 timeoutMs = minOf(CABEXTRACT_LIST_TIMEOUT_MS, remainingBeforeListMs),
             )
+            val cabLower = cabFile.name.lowercase(Locale.ROOT)
+            val useCompilerOnlyFilter = cabLower.contains("d3dx10") || cabLower.contains("d3dcompiler")
+            val innerFilterPattern = if (useCompilerOnlyFilter) "*d3dcompiler*.dll" else "*d3d*.dll"
             val matchingInner = innerListed.filter { entry ->
                 val base = entry.path.replace('\\', '/').substringAfterLast('/').lowercase(Locale.ROOT)
-                base.contains("d3d") && base.endsWith(".dll")
+                if (useCompilerOnlyFilter) {
+                    base.contains("d3dcompiler") && base.endsWith(".dll")
+                } else {
+                    base.contains("d3d") && base.endsWith(".dll")
+                }
             }
             if (matchingInner.none { DirectX9DllValidator.isWhitelistedDllName(it.path.replace('\\', '/').substringAfterLast('/')) }) {
+                runCatching { Files.deleteIfExists(cabFile.toPath()) }
                 return@forEachIndexed
             }
             plannedTotalBytes += matchingInner.sumOf { it.sizeBytes }
             if (plannedTotalBytes > MAX_DX9_TOTAL_EXTRACTED_BYTES) {
-                throw SecurityException("内层 CAB 解压总大小超过 256 MiB 安全上限")
+                throw SecurityException("内层 CAB 解压总大小超过 384 MiB 安全上限")
             }
             val remainingBeforeExtractMs = TimeUnit.NANOSECONDS.toMillis(totalDeadlineNs - System.nanoTime())
             if (remainingBeforeExtractMs <= 0L) {
@@ -1363,11 +1525,12 @@ class ShioriRuntimeManager private constructor(
                 cabextractBin = cabextractBin,
                 archiveFile = cabFile,
                 outDir = subDir,
-                filterPattern = "*d3d*.dll",
+                filterPattern = innerFilterPattern,
                 timeoutMs = minOf(CABEXTRACT_INNER_CAB_TIMEOUT_MS, remainingBeforeExtractMs),
                 label = cabFile.name,
             )
             onSubDirExtracted(subDir)
+            runCatching { Files.deleteIfExists(cabFile.toPath()) }
         }
         if (System.nanoTime() > totalDeadlineNs) {
             throw IllegalStateException("解包内层 DirectX 9.0c CAB 总耗时超时，已中止导入")
@@ -1732,7 +1895,33 @@ class ShioriRuntimeManager private constructor(
         return count
     }
 
-    private fun downloadSplitParts(
+    private suspend fun <T> executeCancellableCall(
+        call: Call,
+        block: suspend (Response) -> T,
+    ): T = coroutineScope {
+        val completed = AtomicBoolean(false)
+        // Suspends in awaitCancellation() on the caller dispatcher so parent cancellation fires
+        // call.cancel() immediately even while call.execute() or InputStream.read() is blocked.
+        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!completed.get()) {
+                    call.cancel()
+                }
+            }
+        }
+        try {
+            call.execute().use { resp ->
+                block(resp)
+            }
+        } finally {
+            completed.set(true)
+            cancelWatcher.cancel()
+        }
+    }
+
+    private suspend fun downloadSplitParts(
         spec: RuntimeComponentSpec,
         target: File,
         onProgress: (RuntimeProgress) -> Unit,
@@ -1740,51 +1929,70 @@ class ShioriRuntimeManager private constructor(
         FileOutputStream(target).use { out ->
             val totalParts = spec.urls.size
             spec.urls.forEachIndexed { idx, url ->
+                currentCoroutineContext().ensureActive()
                 val req = Request.Builder().url(url).header("User-Agent", "ShioriBox/0.1").build()
-                httpClient.newCall(req).execute().use { resp ->
-                    require(resp.isSuccessful) { "HTTP ${resp.code} ($url)" }
-                    val body = resp.body ?: error("空响应 ($url)")
-                    val len = body.contentLength().coerceAtLeast(1L)
-                    body.byteStream().use { input ->
-                        val buf = ByteArray(64 * 1024)
-                        var readTotal = 0L
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            out.write(buf, 0, n)
-                            readTotal += n
-                            val partFrac = (readTotal.toDouble() / len).coerceIn(0.0, 1.0)
-                            val pct = (((idx + partFrac) / totalParts) * 70.0).toInt()
-                            onProgress(RuntimeProgress(spec.id, "下载 ${spec.displayNameZh} (${idx + 1}/$totalParts)…", pct))
+                val call = httpClient.newCall(req)
+                try {
+                    executeCancellableCall(call) { resp ->
+                        require(resp.isSuccessful) { "HTTP ${resp.code} ($url)" }
+                        val body = resp.body ?: error("空响应 ($url)")
+                        val len = body.contentLength().coerceAtLeast(1L)
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(64 * 1024)
+                            var readTotal = 0L
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                out.write(buf, 0, n)
+                                readTotal += n
+                                val partFrac = (readTotal.toDouble() / len).coerceIn(0.0, 1.0)
+                                val pct = (((idx + partFrac) / totalParts) * 70.0).toInt()
+                                onProgress(RuntimeProgress(spec.id, "下载 ${spec.displayNameZh} (${idx + 1}/$totalParts)…", pct))
+                            }
                         }
                     }
+                } catch (t: Throwable) {
+                    currentCoroutineContext().ensureActive()
+                    throw t
                 }
             }
         }
     }
 
-    private fun downloadWithMirrors(
+    private suspend fun downloadWithMirrors(
         spec: RuntimeComponentSpec,
         target: File,
         onProgress: (RuntimeProgress) -> Unit,
+        maxBytes: Long? = null,
     ) {
         var lastError: Throwable? = null
         for (url in spec.urls) {
+            currentCoroutineContext().ensureActive()
+            val req = Request.Builder().url(url).header("User-Agent", "ShioriBox/0.1").build()
+            val call = httpClient.newCall(req)
             try {
-                val req = Request.Builder().url(url).header("User-Agent", "ShioriBox/0.1").build()
-                httpClient.newCall(req).execute().use { resp ->
+                executeCancellableCall(call) { resp ->
                     require(resp.isSuccessful) { "HTTP ${resp.code}" }
                     val body = resp.body ?: error("空响应")
-                    val len = body.contentLength().coerceAtLeast(spec.approxSizeBytes.coerceAtLeast(1L))
+                    val contentLength = body.contentLength()
+                    if (maxBytes != null && contentLength > maxBytes) {
+                        throw SecurityException("下载文件超过 ${maxBytes / (1024 * 1024)} MiB 安全上限")
+                    }
+                    val len = contentLength.coerceAtLeast(spec.approxSizeBytes.coerceAtLeast(1L))
                     FileOutputStream(target).use { out ->
                         body.byteStream().use { input ->
                             val buf = ByteArray(64 * 1024)
                             var copied = 0L
                             while (true) {
+                                currentCoroutineContext().ensureActive()
                                 val n = input.read(buf)
                                 if (n <= 0) break
-                                out.write(buf, 0, n)
                                 copied += n
+                                if (maxBytes != null && copied > maxBytes) {
+                                    throw SecurityException("下载文件超过 ${maxBytes / (1024 * 1024)} MiB 安全上限")
+                                }
+                                out.write(buf, 0, n)
                                 val pct = ((copied * 70L) / len).toInt().coerceIn(0, 70)
                                 onProgress(RuntimeProgress(spec.id, "下载 ${spec.displayNameZh}…", pct))
                             }
@@ -1792,15 +2000,23 @@ class ShioriRuntimeManager private constructor(
                     }
                 }
                 return
-            } catch (t: Throwable) {
-                lastError = t
+            } catch (t: CancellationException) {
                 target.delete()
+                throw t
+            } catch (t: Throwable) {
+                target.delete()
+                currentCoroutineContext().ensureActive()
+                lastError = t
             }
         }
         throw lastError ?: IllegalStateException("所有下载地址均失败：${spec.displayNameZh}")
     }
 
-    private fun deployArtifactForSpec(spec: RuntimeComponentSpec, file: File) {
+    private fun deployArtifactForSpec(
+        spec: RuntimeComponentSpec,
+        file: File,
+        onProgress: (RuntimeProgress) -> Unit = {},
+    ): Boolean {
         when (spec.type) {
             RuntimeComponentType.IMAGEFS -> deployImageFsArchive(file)
             RuntimeComponentType.WINE_PROTON -> deployWineArchive(file, spec.id.contains("arm64ec"))
@@ -1832,7 +2048,19 @@ class ShioriRuntimeManager private constructor(
                 },
                 validate = { staging -> require(staging.listFiles()?.isNotEmpty() == true) { "驱动包内容为空" } },
             )
+            RuntimeComponentType.DIRECTX9 -> {
+                val (_, installedSlotKeys) = importUserDirectX9FileDetailed(
+                    sourceFile = file,
+                    displayName = "directx_Jun2010_redist.exe",
+                    onProgress = { sub ->
+                        val scaled = 80 + ((sub.percent.coerceIn(0, 100) * 18) / 100)
+                        onProgress(RuntimeProgress(spec.id, sub.stageZh, scaled))
+                    },
+                )
+                return discoverUserDirectX9Entries().all { "${it.archLabel}/${it.normalizedFileName}" in installedSlotKeys }
+            }
         }
+        return true
     }
 
     private fun deployGraphicsWrapperOverlay(specId: String, archive: File) {
@@ -2042,14 +2270,7 @@ class ShioriRuntimeManager private constructor(
         File(cacheRootDir, "${prefix}_stage_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
 
     private fun isShioriPackZip(file: File): Boolean = runCatching {
-        ZipInputStream(BufferedInputStream(FileInputStream(file))).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                if (entry.name == "shioripack.json") return@runCatching true
-                entry = zis.nextEntry
-            }
-            false
-        }
+        ZipFile(file).use { it.getEntry("shioripack.json") != null }
     }.getOrDefault(false)
 
     private fun importShioriPackBundle(packZip: File, onProgress: (RuntimeProgress) -> Unit) {
@@ -2086,6 +2307,9 @@ class ShioriRuntimeManager private constructor(
                 }
 
                 val spec = catalogById[entry.id]
+                require(spec?.type != RuntimeComponentType.DIRECTX9) {
+                    "开源离线底座包不支持打包专有 DirectX 9.0c 组件，请在组件清单直接下载或单独导入"
+                }
                 val verifiedOfficial = if (spec != null && !spec.expectedSha256.isNullOrBlank()) {
                     require(manifestSha.equals(spec.expectedSha256, ignoreCase = true)) {
                         "官方组件 ${entry.id} 摘要与内置清单不一致，已拒绝导入"
@@ -2106,7 +2330,10 @@ class ShioriRuntimeManager private constructor(
                 onProgress(RuntimeProgress(entry.id, "安装 ${entry.fileName}…", pct))
                 val spec = catalogById[entry.id]
                 if (spec != null) {
-                    deployArtifactForSpec(spec, file)
+                    require(spec.type != RuntimeComponentType.DIRECTX9) {
+                        "开源离线底座包不支持打包专有 DirectX 9.0c 组件，请在组件清单直接下载或单独导入"
+                    }
+                    deployArtifactForSpec(spec, file, onProgress)
                     recordInstalled(spec.id, spec.version, verifiedOfficial = verifiedOfficial)
                 } else {
                     error("离线包包含未识别的组件条目：${entry.id}")

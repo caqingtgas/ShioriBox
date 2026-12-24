@@ -8,6 +8,7 @@ import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
+import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
@@ -435,7 +436,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 return@withMaintenanceLock
                             }
                         }
-                        _messages.tryEmit("已完成安装/修复：${spec.displayNameZh}")
+                        if (spec.type == RuntimeComponentType.DIRECTX9) {
+                            _messages.tryEmit(
+                                "已完成安装：${spec.displayNameZh}（${afterInstall.userDirectX9Dlls.size} 种组件 / ${afterInstall.userDirectX9FileCount} 个文件）",
+                            )
+                        } else {
+                            _messages.tryEmit("已完成安装/修复：${spec.displayNameZh}")
+                        }
                     }
                 }.onFailure { err ->
                     _messages.tryEmit("无法开始组件安装：${err.message ?: "请先退出运行中的游戏"}")
@@ -500,38 +507,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.onFailure { err ->
                     _messages.tryEmit("无法开始容器初始化：${err.message ?: "请先退出运行中的游戏"}")
-                }
-            } finally {
-                _runtimeProgress.value = null
-                _isMaintenanceBusy.value = false
-                refreshRuntimeStatus()
-                runtimeTaskBusy.set(false)
-            }
-        }
-    }
-
-    fun importUserDirectX9LocalFile(uri: Uri) {
-        if (!runtimeTaskBusy.compareAndSet(false, true)) return
-        _isMaintenanceBusy.value = true
-        viewModelScope.launch {
-            try {
-                runCatching {
-                    app.launchOrchestrator.withMaintenanceLock("DIRECTX9_IMPORT") {
-                        val res = runtimeManager.importUserDirectX9LocalFile(uri) { p ->
-                            _runtimeProgress.value = p
-                        }
-                        res.onSuccess { summary ->
-                            _messages.tryEmit(
-                                "已导入 ${summary.importedDllNames.size} 项原生 DirectX 9.0c 组件（共 ${summary.installedFileCount} 个文件），启动相关游戏时将自动启用",
-                            )
-                        }.onFailure { err ->
-                            _messages.tryEmit(
-                                "DirectX 9.0c 导入失败：${err.message ?: "请确认所选文件为微软官方安装包或有效 d3dx9 / d3dcompiler 组件"}",
-                            )
-                        }
-                    }
-                }.onFailure { err ->
-                    _messages.tryEmit("无法开始 DirectX 9.0c 导入：${err.message ?: "请先退出运行中的游戏"}")
                 }
             } finally {
                 _runtimeProgress.value = null

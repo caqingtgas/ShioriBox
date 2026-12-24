@@ -14,8 +14,8 @@ class RuntimeCatalogTest {
     @Test
     fun catalogIdsMatchOfflinePackAndRendererPresets() {
         val catalog = RuntimeCatalog.defaultComponents()
-        assertEquals(13, catalog.size)
-        assertEquals(13, catalog.map { it.id }.toSet().size)
+        assertEquals(14, catalog.size)
+        assertEquals(14, catalog.map { it.id }.toSet().size)
         val required = catalog.filter { it.requiredForMvp }.map { it.id }.toSet()
         assertEquals(
             setOf(
@@ -37,7 +37,23 @@ class RuntimeCatalogTest {
         assertFalse(fexCore.requiredForMvp)
         assertEquals("proton-wine-11.0-7-arm64ec", catalog[catalog.indexOf(fexCore) - 1].id)
         assertTrue(catalog.all { it.expectedSha256?.matches(Regex("[a-f0-9]{64}")) == true && it.urls.isNotEmpty() })
-        assertTrue(catalog.flatMap { it.urls }.all { it.startsWith("https://") && "microsoft.com" !in it })
+
+        // Optional DirectX 9.0c entry: strictly optional, pinned official Microsoft CDN URL, proprietary license.
+        val dx9 = catalog.single { it.type == RuntimeComponentType.DIRECTX9 }
+        assertEquals("directx9-jun2010", dx9.id)
+        assertFalse(dx9.requiredForMvp)
+        assertEquals(1, dx9.urls.size)
+        assertTrue(dx9.urls.single().startsWith("https://download.microsoft.com/"))
+        assertEquals("053f76dcbb28802e23341b6a787e3b0791c0fa5c8d4d011b1044172dbf89c73b", dx9.expectedSha256)
+        assertEquals(100_275_120L, dx9.approxSizeBytes)
+        assertEquals("Proprietary (Microsoft)", dx9.licenseSpdx)
+        assertEquals("dx9-redist-exe", dx9.archiveFormat)
+
+        // All other 13 open-source components stay strictly free of microsoft.com URLs and proprietary licenses.
+        val openSource = catalog.filter { it.type != RuntimeComponentType.DIRECTX9 }
+        assertEquals(13, openSource.size)
+        assertTrue(openSource.flatMap { it.urls }.all { it.startsWith("https://") && "microsoft.com" !in it })
+        assertTrue(openSource.none { "Proprietary" in it.licenseSpdx })
         assertEquals(setOf("dxvk-1.11.1-sarek", "dxvk-2.4.1"), catalog.filter { it.type == RuntimeComponentType.DXVK }.map { it.id }.toSet())
     }
 

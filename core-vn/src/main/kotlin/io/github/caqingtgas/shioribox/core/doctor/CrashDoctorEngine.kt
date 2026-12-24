@@ -301,7 +301,7 @@ object CrashDoctorEngine {
         ruleId = "d3dcompiler-shader-error",
         severity = DiagnosisSeverity.MEDIUM,
         titleZh = "内置着色器编译器无法解析游戏 HLSL 特效",
-        explanationZh = "Wine 内置 d3dcompiler 编译游戏特效着色器失败，可能导致画面空白、贴图异常或退出。可在「底座」页导入用户自备的官方 DirectX 9.0c 组件后重试，或在游戏详情页尝试切换渲染后端、在游戏自带配置工具中调整渲染/兼容模式；也可导出诊断包进一步排查。",
+        explanationZh = "Wine 内置 d3dcompiler 编译游戏特效着色器失败，可能导致画面空白、贴图异常或退出。请前往「底座」组件清单下载安装「Microsoft DirectX 9.0c (D3DX9)」后重试，或在游戏详情页尝试切换渲染后端、在游戏自带配置工具中调整渲染/兼容模式；也可导出诊断包进一步排查。",
         actionLabelZh = "导出诊断包",
         actionType = RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE,
         matchedEvidence = abbreviateMiddle(scrubSensitivePaths(line), 400),

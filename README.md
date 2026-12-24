@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.11"><img src="https://img.shields.io/badge/Release-v0.2.11-5B8DEF.svg?style=flat-square" alt="Release: v0.2.11" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.12"><img src="https://img.shields.io/badge/Release-v0.2.12-5B8DEF.svg?style=flat-square" alt="Release: v0.2.12" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.11`（Unity/ARM64EC 默认虚拟桌面、异步 X11 输入防 ANR 与合规本地 DirectX 9.0c 导入版 · 待真机覆写验真）**  
-> 本版基于 `v0.2.10` 手机真机实测成果（已验证 64 位 Unity 2021 + ARM64EC + FEXCore + DXVK 在虚拟桌面下正常出画游玩，以及退前截帧、多缓冲 `logcat`、`HotIo`、`ApplicationExitInfo` ANR 捕获与第三方 `Software\*` 节名探针全通）落地三项关键演进：1）**Unity / ARM64EC 默认开启虚拟桌面**：`AdrenoPresetRouter` 与旧库一次性无损迁移自动为 Unity 与 ARM64EC 作品默认开启虚拟桌面（尊重后续手动关闭，32 位 WoW64 保持默认关闭）；2）**全链路异步输入根治 ANR 与头尾双保堆栈**：`XServer` 全部键鼠输入离主线程经 256 容量有界单线程队列异步派发，原生 `xconnector_epoll.c` 启用 `SO_SNDTIMEO = 1000ms` + `MSG_NOSIGNAL` 写保护并异步断开僵死客户端；`AppCrashTracker` 升级头 44 KiB + 尾 20 KiB 双保 ANR 堆栈采集，同时在黑屏主动退出时静默留存 `d3dcompiler-shader-error` 诊断摘要；3）**D1 合规用户自备 DirectX 9.0c 本地导入与自动 `=n,b` 覆写**：代码仓与 APK 零内置微软专有二进制，支持「底座」页本地导入用户自备 `.dll`/`.zip`/`.cab`/官方 `directx_Jun2010_redist.exe`（`cabextract` 纯被动非执行解包 + 白名单与 PE32/PE64 校验分流至 `syswow64`/`system32`），启动自动追加原生 `=n,b` 覆写并支持一键无损清理还原。服务端全量单元测试 **224/224 通过**（`:core-vn` 70 + `:core-runtime` 110 + `:app` 44）、NDK 重编 `libwinlator.so` 后双包 9/9 ARM64 `.so` 满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、DEX 零 API 34 `Path.of`；Release 运行入口硬关闭、无调试深链、无私域地址与令牌、原生 `.so` 路径脱敏（Release APK 571 条目核验通过）。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.12`（DirectX 9.0c 并入统一底座清单、直连微软官方固定 SHA-256 按需下载与实时取消版 · 待手机真机覆写验真）**  
+> 本版在严守 D1 开源合规红线（仓库、APK 与 `.shioripack` 开源离线包零内置、零再分发微软专有二进制）前提下，将可选组件 **DirectX 9.0c (Jun 2010)** 直接并入「底座」统一可选组件清单：1）**直连微软官方 CDN 按需拉取与被动提取**：客户端按需直连微软官方下载地址并校验固定 SHA-256（`053f76dc...`，`100,275,120 B`），经内置 `cabextract` 纯被动非执行提取 `d3dx9_24..43` 与 `d3dcompiler_33..43` 共 **31 种 / 62 个** 双架构原生 DLL（补全 `d3dx10` 内层 `d3dcompiler_33..41`），并在下载期支持合作式实时取消；2）**底座入口收口与离线兜底统一**：移除独立 DX9 卡片，将用户本地 `.exe`/`.cab`/`.zip`/`.dll` 兜底导入统一并入「导入离线包」，同时 `.shioripack` 离线包生成与导入原子拒绝打包任何非开源组件；3）**质量门禁与 Release 安全边界**：服务端全量单元测试 **230/230 通过**（`:core-vn` 70 + `:core-runtime` 116 + `:app` 44）、双包 9/9 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、DEX 零 API 34 `Path.of`；Release 运行入口硬关闭、无调试深链、无私域地址与令牌、原生 `.so` 路径脱敏（Release APK 571 条目核验通过）。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

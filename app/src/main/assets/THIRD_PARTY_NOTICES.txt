@@ -352,3 +352,8 @@ Apache License
 - Mesa Turnip Vulkan Driver 26.08.28 (MIT, Mesa3D / The412Banner/winlator-contents Rutabaga-26.08.28.zip)
 
 Exact pinned source URLs and SHA-256 digests are listed in THIRD_PARTY_NOTICES.md.
+
+Optional proprietary DirectX 9.0c (Jun 2010) redistributable is never bundled or
+redistributed by ShioriBox; when requested by the user, the app fetches it
+directly from Microsoft's official CDN to the user's device under Microsoft's
+own license terms.

@@ -1,12 +1,21 @@
 package io.github.caqingtgas.shioribox.runtime
 
+import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
+import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
+import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
+import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
+import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -14,14 +23,24 @@ import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.BufferedReader
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlin.concurrent.thread
 
 class DirectX9ImporterAndLaunchTest {
 
@@ -432,6 +451,418 @@ class DirectX9ImporterAndLaunchTest {
         val err = runCatching { manager.importUserDirectX9FileBlocking(fakeExe, "fake_redist.exe") }.exceptionOrNull()
         assertTrue("Must refuse arbitrary .exe without executing Wine", err != null)
         assertTrue(manager.listUserDirectX9InstalledFiles().isEmpty())
+    }
+
+    @Test
+    fun onlineDirectX9InstallRequiresCabextractAndInitializedPrefixBeforeDownload() = runBlocking {
+        val manager = ShioriRuntimeManager(temp.newFolder("files_dx9_prereq"), temp.newFolder("cache_dx9_prereq"))
+        val spec = RuntimeCatalog.defaultComponents().single { it.type == RuntimeComponentType.DIRECTX9 }
+
+        // Missing imagefs / cabextract must fail immediately without touching network.
+        val missingCab = manager.installComponentOnline(spec) {}
+        assertTrue(missingCab.isFailure)
+        assertTrue(missingCab.exceptionOrNull()?.message?.contains("cabextract") == true)
+
+        // Present cabextract but uninitialized prefix must fail before download too.
+        File(manager.getImageFsRoot(), "usr/bin/cabextract").apply {
+            parentFile!!.mkdirs()
+            writeText("#!/bin/sh\nexit 0\n")
+            setExecutable(true)
+        }
+        val missingPrefix = manager.installComponentOnline(spec) {}
+        assertTrue(missingPrefix.isFailure)
+        assertTrue(missingPrefix.exceptionOrNull()?.message?.contains("容器初始化") == true)
+    }
+
+    @Test
+    fun onlineDirectX9InstallDownloadsVerifiesSha256ExtractsD3dx9AndD3dx10CompilerAndCleansTemp() = runBlocking {
+        val filesDir = temp.newFolder("files_dx9_online")
+        val cacheDir = temp.newFolder("cache_dx9_online")
+        val manager = ShioriRuntimeManager(filesDir, cacheDir)
+        seedInitializedPrefix(manager)
+
+        val payloadBytes = "synthetic-dx9-redist-payload-v0212".toByteArray(Charsets.UTF_8)
+        val payloadSha = Sha256Verifier.sha256Hex(payloadBytes)
+        val fixturesDir = temp.newFolder("dx9_stub_fixtures")
+        File(fixturesDir, "d3dx9_35_x86.dll").writeBytes(createMinimalPeBytes(is64Bit = false))
+        File(fixturesDir, "d3dx9_35_x64.dll").writeBytes(createMinimalPeBytes(is64Bit = true))
+        File(fixturesDir, "d3dcompiler_35_x86.dll").writeBytes(createMinimalPeBytes(is64Bit = false))
+        File(fixturesDir, "d3dcompiler_43_x64.dll").writeBytes(createMinimalPeBytes(is64Bit = true))
+        installStubCabextract(manager, fixturesDir)
+
+        withLocalHttpServer(
+            contentLength = payloadBytes.size.toLong(),
+            writeBody = { out -> out.write(payloadBytes); out.flush() },
+        ) { port ->
+            val baseUrl = "http://127.0.0.1:$port/directx_Jun2010_redist.exe"
+            val spec = RuntimeComponentSpec(
+                id = ShioriRuntimeManager.DIRECTX9_COMPONENT_ID,
+                type = RuntimeComponentType.DIRECTX9,
+                displayNameZh = "Microsoft DirectX 9.0c (D3DX9)",
+                version = "Jun2010",
+                requiredForMvp = false,
+                urls = listOf(baseUrl),
+                expectedSha256 = payloadSha,
+                approxSizeBytes = payloadBytes.size.toLong(),
+                licenseSpdx = "Proprietary (Microsoft)",
+                archiveFormat = "dx9-redist-exe",
+            )
+            val progressList = mutableListOf<RuntimeProgress>()
+            val result = manager.installComponentOnline(spec) { progressList += it }
+            assertTrue("Expected success but got ${result.exceptionOrNull()}", result.isSuccess)
+            assertTrue(progressList.any { it.percent in 1..75 })
+            assertEquals(100, progressList.last().percent)
+
+            assertEquals(
+                listOf(
+                    "system32/d3dcompiler_43.dll",
+                    "system32/d3dx9_35.dll",
+                    "syswow64/d3dcompiler_35.dll",
+                    "syswow64/d3dx9_35.dll",
+                ),
+                manager.listUserDirectX9InstalledFiles(),
+            )
+            val status = manager.getStatus()
+            assertTrue(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in status.installedIds)
+            assertFalse(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in status.unverifiedCustomIds)
+            assertEquals(listOf("d3dcompiler_35.dll", "d3dcompiler_43.dll", "d3dx9_35.dll"), status.userDirectX9Dlls)
+            assertEquals(4, status.userDirectX9FileCount)
+
+            // Temporary download files must be cleaned up.
+            val leftoverParts = File(cacheDir, "runtime_dl").listFiles().orEmpty()
+            assertTrue("Expected zero leftover .part files, found ${leftoverParts.map { it.name }}", leftoverParts.isEmpty())
+
+            // Clearing removes DX9 from both installedIds and unverifiedCustomIds.
+            assertEquals(4, manager.clearUserDirectX9DllsBlocking())
+            val afterClear = manager.getStatus()
+            assertFalse(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in afterClear.installedIds)
+            assertFalse(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in afterClear.unverifiedCustomIds)
+        }
+    }
+
+    @Test
+    fun onlineDirectX9InstallRejectsSha256MismatchAndCleansPartFile() = runBlocking {
+        val filesDir = temp.newFolder("files_dx9_badsha")
+        val cacheDir = temp.newFolder("cache_dx9_badsha")
+        val manager = ShioriRuntimeManager(filesDir, cacheDir)
+        seedInitializedPrefix(manager)
+        File(manager.getImageFsRoot(), "usr/bin/cabextract").apply {
+            parentFile!!.mkdirs()
+            writeText("#!/bin/sh\nexit 0\n")
+            setExecutable(true)
+        }
+
+        val payloadBytes = "tampered-payload".toByteArray(Charsets.UTF_8)
+        withLocalHttpServer(
+            contentLength = payloadBytes.size.toLong(),
+            writeBody = { out -> out.write(payloadBytes); out.flush() },
+        ) { port ->
+            val spec = RuntimeComponentSpec(
+                id = ShioriRuntimeManager.DIRECTX9_COMPONENT_ID,
+                type = RuntimeComponentType.DIRECTX9,
+                displayNameZh = "Microsoft DirectX 9.0c (D3DX9)",
+                version = "Jun2010",
+                requiredForMvp = false,
+                urls = listOf("http://127.0.0.1:$port/bad.exe"),
+                expectedSha256 = "0".repeat(64),
+                approxSizeBytes = payloadBytes.size.toLong(),
+                licenseSpdx = "Proprietary (Microsoft)",
+                archiveFormat = "dx9-redist-exe",
+            )
+            val res = manager.installComponentOnline(spec) {}
+            assertTrue(res.isFailure)
+            assertTrue(res.exceptionOrNull()?.message?.contains("SHA-256") == true)
+            assertFalse(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in manager.getStatus().installedIds)
+            assertTrue(File(cacheDir, "runtime_dl").listFiles().orEmpty().isEmpty())
+        }
+    }
+
+    @Test
+    fun onlineDirectX9InstallCancelsCleanlyMidStreamAndRemovesPartFile() = runBlocking {
+        val filesDir = temp.newFolder("files_dx9_cancel")
+        val cacheDir = temp.newFolder("cache_dx9_cancel")
+        val manager = ShioriRuntimeManager(filesDir, cacheDir)
+        seedInitializedPrefix(manager)
+        File(manager.getImageFsRoot(), "usr/bin/cabextract").apply {
+            parentFile!!.mkdirs()
+            writeText("#!/bin/sh\nexit 0\n")
+            setExecutable(true)
+        }
+
+        val releaseServer = CountDownLatch(1)
+        val chunk = ByteArray(32 * 1024) { 0x41 }
+        try {
+            withLocalHttpServer(
+                contentLength = (chunk.size * 10).toLong(),
+                writeBody = { out ->
+                    out.write(chunk)
+                    out.flush()
+                    releaseServer.await(5, TimeUnit.SECONDS)
+                    out.write(chunk)
+                    out.flush()
+                },
+            ) { port ->
+                val spec = RuntimeComponentSpec(
+                    id = ShioriRuntimeManager.DIRECTX9_COMPONENT_ID,
+                    type = RuntimeComponentType.DIRECTX9,
+                    displayNameZh = "Microsoft DirectX 9.0c (D3DX9)",
+                    version = "Jun2010",
+                    requiredForMvp = false,
+                    urls = listOf("http://127.0.0.1:$port/slow.exe"),
+                    expectedSha256 = "0".repeat(64),
+                    approxSizeBytes = 320 * 1024L,
+                    licenseSpdx = "Proprietary (Microsoft)",
+                    archiveFormat = "dx9-redist-exe",
+                )
+                val caughtCancel = AtomicBoolean(false)
+                val sawProgress = CountDownLatch(1)
+                val job = launch(Dispatchers.Default) {
+                    try {
+                        manager.installComponentOnline(spec) { p ->
+                            if (p.percent > 0) sawProgress.countDown()
+                        }
+                    } catch (_: CancellationException) {
+                        caughtCancel.set(true)
+                    }
+                }
+                assertTrue("Expected initial progress before cancel", sawProgress.await(5, TimeUnit.SECONDS))
+                // Keep server stalled on releaseServer while cancelling to prove Call.cancel() interrupts blocked read() immediately.
+                val cancelStartNs = System.nanoTime()
+                job.cancel()
+                job.join()
+                val cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNs)
+
+                assertTrue("Expected immediate cancel while server stalled, took ${cancelElapsedMs}ms", cancelElapsedMs < 2_500L)
+                assertTrue("CancellationException must propagate cleanly", caughtCancel.get())
+                assertFalse(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in manager.getStatus().installedIds)
+                assertTrue(File(cacheDir, "runtime_dl").listFiles().orEmpty().isEmpty())
+            }
+        } finally {
+            releaseServer.countDown()
+        }
+    }
+
+    @Test
+    fun localImportCopyEnforcesTypeSpecificStreamingLimitsAndMixedProvenance() = runBlocking {
+        val filesDir = temp.newFolder("files_limits_prov")
+        val cacheDir = temp.newFolder("cache_limits_prov")
+        val manager = ShioriRuntimeManager(filesDir, cacheDir)
+
+        // Streaming cap lookup: all .dll files (whitelisted or non-whitelisted) cap at 32 MiB,
+        // .exe/.cab cap at 256 MiB, and .shioripack allows > 256 MiB up to 1024 MiB.
+        assertEquals(32L * 1024 * 1024, manager.maxLocalImportCopyBytes("d3dx9_35.dll").first)
+        assertEquals(32L * 1024 * 1024, manager.maxLocalImportCopyBytes("kernel32.dll").first)
+        assertEquals(32L * 1024 * 1024, manager.maxLocalImportCopyBytes("unrelated_plugin.DLL").first)
+        assertEquals(256L * 1024 * 1024, manager.maxLocalImportCopyBytes("directx_Jun2010_redist.exe").first)
+        assertEquals(256L * 1024 * 1024, manager.maxLocalImportCopyBytes("aug2007_d3dx9_35_x86.cab").first)
+        assertEquals(1024L * 1024 * 1024, manager.maxLocalImportCopyBytes("golden.shioripack").first)
+
+        val dst = temp.newFile("stream_cap.tmp")
+        val err = runCatching {
+            manager.copyStreamWithLimit(ByteArrayInputStream(ByteArray(1024)), dst, maxBytes = 512L, limitLabel = "512 B")
+        }.exceptionOrNull()
+        assertTrue(err is IllegalArgumentException)
+        assertTrue(err?.message?.contains("512 B") == true)
+
+        // Legacy/unrecorded native DLL on disk (e.g. upgraded from v0.2.11) shows as custom until cleanly replaced.
+        seedInitializedPrefix(manager)
+        val syswow64 = File(manager.getPrefixDir(), ".wine/drive_c/windows/syswow64").apply { mkdirs() }
+        File(syswow64, "d3dcompiler_47.dll").writeBytes(createMinimalPeBytes(is64Bit = false))
+        val legacyStatus = manager.getStatus()
+        assertTrue(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in legacyStatus.installedIds)
+        assertTrue(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in legacyStatus.unverifiedCustomIds)
+
+        // Official online install does not touch d3dcompiler_47.dll -> stays marked unverified/custom because mixed slot remains.
+        val payloadBytes = "official-dx9-mixed-check".toByteArray(Charsets.UTF_8)
+        val payloadSha = Sha256Verifier.sha256Hex(payloadBytes)
+        val fixturesDir = temp.newFolder("dx9_mixed_fixtures")
+        File(fixturesDir, "d3dx9_35_x86.dll").writeBytes(createMinimalPeBytes(is64Bit = false))
+        File(fixturesDir, "d3dx9_35_x64.dll").writeBytes(createMinimalPeBytes(is64Bit = true))
+        File(fixturesDir, "d3dcompiler_35_x86.dll").writeBytes(createMinimalPeBytes(is64Bit = false))
+        File(fixturesDir, "d3dcompiler_43_x64.dll").writeBytes(createMinimalPeBytes(is64Bit = true))
+        installStubCabextract(manager, fixturesDir)
+
+        withLocalHttpServer(
+            contentLength = payloadBytes.size.toLong(),
+            writeBody = { out -> out.write(payloadBytes); out.flush() },
+        ) { port ->
+            val spec = RuntimeComponentSpec(
+                id = ShioriRuntimeManager.DIRECTX9_COMPONENT_ID,
+                type = RuntimeComponentType.DIRECTX9,
+                displayNameZh = "Microsoft DirectX 9.0c (D3DX9)",
+                version = "Jun2010",
+                requiredForMvp = false,
+                urls = listOf("http://127.0.0.1:$port/official.exe"),
+                expectedSha256 = payloadSha,
+                approxSizeBytes = payloadBytes.size.toLong(),
+                licenseSpdx = "Proprietary (Microsoft)",
+                archiveFormat = "dx9-redist-exe",
+            )
+            assertTrue(manager.installComponentOnline(spec) {}.isSuccess)
+            val mixedStatus = manager.getStatus()
+            assertTrue(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in mixedStatus.installedIds)
+            assertTrue(
+                "Extra local d3dcompiler_47.dll remaining must keep custom provenance marker",
+                ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in mixedStatus.unverifiedCustomIds,
+            )
+        }
+    }
+
+    private suspend fun withLocalHttpServer(
+        contentLength: Long,
+        writeBody: (OutputStream) -> Unit,
+        block: suspend (Int) -> Unit,
+    ) {
+        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+        val worker = thread(isDaemon = true, name = "dx9-test-http") {
+            while (!server.isClosed) {
+                val client = runCatching { server.accept() }.getOrNull() ?: break
+                runCatching {
+                    client.use { sock ->
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.US_ASCII))
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isEmpty()) break
+                        }
+                        val out = sock.getOutputStream()
+                        val headers = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/octet-stream\r\n" +
+                            "Content-Length: $contentLength\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(headers.toByteArray(Charsets.US_ASCII))
+                        out.flush()
+                        writeBody(out)
+                    }
+                }
+            }
+        }
+        try {
+            block(server.localPort)
+        } finally {
+            runCatching { server.close() }
+            worker.join(1_000)
+        }
+    }
+
+    @Test
+    fun unifiedLocalImportRoutesDx9FilesMarksCustomAndShioriPackRejectsDirectX9() {
+        val filesDir = temp.newFolder("files_local_dx9")
+        val cacheDir = temp.newFolder("cache_local_dx9")
+        val manager = ShioriRuntimeManager(filesDir, cacheDir)
+
+        val singleDll = temp.newFile("local_d3dx9_35.dll").apply { writeBytes(createMinimalPeBytes(is64Bit = false)) }
+        val dllLabel = manager.importLocalPackageFileBlocking(singleDll, "d3dx9_35.dll")
+        assertTrue(dllLabel.contains("DirectX 9.0c"))
+        assertTrue(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in manager.getStatus().installedIds)
+        assertTrue(ShioriRuntimeManager.DIRECTX9_COMPONENT_ID in manager.getStatus().unverifiedCustomIds)
+
+        val zipFile = temp.newFile("custom_dx9_bundle.zip")
+        writeZip(zipFile, listOf("x64/d3dcompiler_43.dll" to createMinimalPeBytes(is64Bit = true)))
+        val zipLabel = manager.importLocalPackageFileBlocking(zipFile, "custom_dx9_bundle.zip")
+        assertTrue(zipLabel.contains("DirectX 9.0c"))
+        assertEquals(
+            listOf("system32/d3dcompiler_43.dll", "syswow64/d3dx9_35.dll"),
+            manager.listUserDirectX9InstalledFiles(),
+        )
+
+        // Open-source .shioripack must reject bundling proprietary DirectX 9.0c.
+        val fakeDx9Payload = "not-allowed-in-shioripack".toByteArray(Charsets.UTF_8)
+        val fakeSha = Sha256Verifier.sha256Hex(fakeDx9Payload)
+        val badPack = temp.newFile("bad.shioripack")
+        writeZip(
+            badPack,
+            listOf(
+                "shioripack.json" to """{"schemaVersion":1,"packName":"bad","entries":[{"id":"directx9-jun2010","fileName":"dx9.exe","sizeBytes":${fakeDx9Payload.size},"sha256":"$fakeSha"}]}""".toByteArray(),
+                "dx9.exe" to fakeDx9Payload,
+            ),
+        )
+        val packErr = runCatching { manager.importLocalPackageFileBlocking(badPack, "bad.shioripack") }.exceptionOrNull()
+        assertTrue(packErr is IllegalArgumentException)
+        assertTrue(packErr?.message?.contains("开源离线底座包不支持打包专有 DirectX 9.0c") == true)
+    }
+
+    private fun seedInitializedPrefix(manager: ShioriRuntimeManager) {
+        val imageFs = manager.getImageFsRoot()
+        File(imageFs, "usr/lib").mkdirs()
+        File(imageFs, "usr/etc/fonts/fonts.conf").apply { parentFile!!.mkdirs(); writeText("<fontconfig/>") }
+        val winePrefix = File(manager.getPrefixDir(), ".wine")
+        File(winePrefix, "drive_c/windows/Fonts/${CjkProfileGenerator.NOTO_CJK_FILENAME}").apply {
+            parentFile!!.mkdirs()
+            writeBytes(ByteArray(128))
+        }
+        File(winePrefix, "drive_c/windows/system32/kernel32.dll").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(16)) }
+        File(winePrefix, "drive_c/windows/syswow64/kernel32.dll").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(16)) }
+        File(winePrefix, "drive_c/windows/system32/locale.nls").apply { parentFile!!.mkdirs(); writeBytes(ByteArray(16)) }
+        File(winePrefix, "user.reg").writeText("WINE REGISTRY Version 2\n")
+        File(winePrefix, "system.reg").writeBytes(ByteArray(100_000) { 0x20 })
+        File(winePrefix, ".update-timestamp").writeText("disable\n")
+    }
+
+    private fun installStubCabextract(manager: ShioriRuntimeManager, fixturesDir: File) {
+        val bin = File(manager.getImageFsRoot(), "usr/bin/cabextract").apply { parentFile!!.mkdirs() }
+        val script = """
+            #!/bin/sh
+            set -e
+            if [ "${'$'}1" = "-l" ]; then
+              target="${'$'}2"
+              case "${'$'}target" in
+                *.cab)
+                  base=${'$'}(basename "${'$'}target")
+                  case "${'$'}base" in
+                    *d3dx9_35_x86*) printf "   1024 | 02.06.2010 05:21:16 | d3dx9_35.dll\n" ;;
+                    *d3dx9_35_x64*) printf "   1024 | 02.06.2010 05:21:16 | d3dx9_35.dll\n" ;;
+                    *d3dx10_35_x86*)
+                      printf "   1024 | 02.06.2010 05:21:16 | d3dx10_35.dll\n"
+                      printf "   1024 | 02.06.2010 05:21:16 | d3dcompiler_35.dll\n"
+                      ;;
+                    *d3dcompiler_43_x64*) printf "   1024 | 02.06.2010 05:21:16 | d3dcompiler_43.dll\n" ;;
+                  esac
+                  ;;
+                *)
+                  printf "   1024 | 02.06.2010 05:21:16 | AUG2007_d3dx9_35_x86.cab\n"
+                  printf "   1024 | 02.06.2010 05:21:16 | AUG2007_d3dx9_35_x64.cab\n"
+                  printf "   1024 | 02.06.2010 05:21:16 | AUG2007_d3dx10_35_x86.cab\n"
+                  printf "   1024 | 02.06.2010 05:21:16 | Jun2010_D3DCompiler_43_x64.cab\n"
+                  ;;
+              esac
+              exit 0
+            fi
+            outDir=""
+            filter=""
+            archive=""
+            while [ "${'$'}#" -gt 0 ]; do
+              case "${'$'}1" in
+                -q|-L) shift ;;
+                -d) outDir="${'$'}2"; shift 2 ;;
+                -F) filter="${'$'}2"; shift 2 ;;
+                *) archive="${'$'}1"; shift ;;
+              esac
+            done
+            case "${'$'}archive" in
+              *.cab)
+                base=${'$'}(basename "${'$'}archive")
+                case "${'$'}base" in
+                  *d3dx9_35_x86*) cp "${fixturesDir.absolutePath}/d3dx9_35_x86.dll" "${'$'}outDir/d3dx9_35.dll" ;;
+                  *d3dx9_35_x64*) cp "${fixturesDir.absolutePath}/d3dx9_35_x64.dll" "${'$'}outDir/d3dx9_35.dll" ;;
+                  *d3dx10_35_x86*)
+                    if [ "${'$'}filter" = "*d3dcompiler*.dll" ]; then
+                      cp "${fixturesDir.absolutePath}/d3dcompiler_35_x86.dll" "${'$'}outDir/d3dcompiler_35.dll"
+                    fi
+                    ;;
+                  *d3dcompiler_43_x64*) cp "${fixturesDir.absolutePath}/d3dcompiler_43_x64.dll" "${'$'}outDir/d3dcompiler_43.dll" ;;
+                esac
+                ;;
+              *)
+                touch "${'$'}outDir/aug2007_d3dx9_35_x86.cab"
+                touch "${'$'}outDir/aug2007_d3dx9_35_x64.cab"
+                touch "${'$'}outDir/aug2007_d3dx10_35_x86.cab"
+                touch "${'$'}outDir/jun2010_d3dcompiler_43_x64.cab"
+                ;;
+            esac
+            exit 0
+        """.trimIndent() + "\n"
+        bin.writeText(script, Charsets.UTF_8)
+        bin.setExecutable(true)
     }
 
     private fun writeZip(target: File, entries: List<Pair<String, ByteArray>>) {
