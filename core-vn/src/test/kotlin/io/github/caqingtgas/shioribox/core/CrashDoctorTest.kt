@@ -313,8 +313,34 @@ class CrashDoctorTest {
         assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, finding.actionType)
         assertTrue("d3dcompiler" in finding.explanationZh)
         assertTrue("渲染后端" in finding.explanationZh)
+        assertTrue("DirectX 9.0c" in finding.explanationZh)
+        assertTrue("底座" in finding.explanationZh)
         assertTrue(CrashDoctorEngine.diagnose(log, launch.copy(exitCode = 0)).isEmpty())
         assertTrue(CrashDoctorEngine.diagnose(log, launch.copy(terminatedByUser = true)).isEmpty())
+        assertTrue(
+            CrashDoctorEngine.diagnose(log, launch.copy(terminatedByUser = true, lastCanvasBlackRatio = 0.89f)).isEmpty(),
+        )
+        val blackScreenStop = CrashDoctorEngine.diagnose(
+            log,
+            launch.copy(exitCode = 143, terminatedByUser = true, lastCanvasBlackRatio = 0.95f),
+        ).single()
+        assertEquals("d3dcompiler-shader-error", blackScreenStop.ruleId)
+        assertEquals(finding.titleZh, blackScreenStop.titleZh)
+        assertEquals(finding.explanationZh, blackScreenStop.explanationZh)
+        assertEquals(finding.actionType, blackScreenStop.actionType)
+        assertEquals(
+            "d3dcompiler-shader-error",
+            CrashDoctorEngine.diagnose(
+                log,
+                launch.copy(exitCode = 0, terminatedByUser = true, lastCanvasBlackRatio = 0.90f),
+            ).single().ruleId,
+        )
+        assertTrue(
+            CrashDoctorEngine.diagnose(
+                "0124:err:module:import_dll Library MSVCP140.dll not found",
+                launch.copy(terminatedByUser = true, lastCanvasBlackRatio = 0.98f),
+            ).isEmpty(),
+        )
     }
 
     @Test

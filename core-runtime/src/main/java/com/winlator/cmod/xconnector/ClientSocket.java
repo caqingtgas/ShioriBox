@@ -1,7 +1,5 @@
 package com.winlator.cmod.xconnector;
 
-import android.util.Log;
-
 import androidx.annotation.Keep;
 
 import java.io.IOException;
@@ -12,13 +10,27 @@ public class ClientSocket {
     public final int fd;
     private final ArrayDeque<Integer> ancillaryFds = new ArrayDeque<>();
     private boolean ancillaryClosed;
+    private volatile boolean writeFailed = false;
 
-    static {
-        System.loadLibrary("winlator");
+    private static final class NativeLibrary {
+        static {
+            System.loadLibrary("winlator");
+        }
+
+        private static void ensureLoaded() {}
     }
 
     public ClientSocket(int fd) {
+        this(fd, true);
+    }
+
+    protected ClientSocket(int fd, boolean loadNativeLibrary) {
+        if (loadNativeLibrary) NativeLibrary.ensureLoaded();
         this.fd = fd;
+    }
+
+    public boolean isWriteFailed() {
+        return writeFailed;
     }
 
     public synchronized boolean hasAncillaryFds() {
@@ -54,11 +66,17 @@ public class ClientSocket {
     }
 
     public void write(ByteBuffer data) throws IOException {
-        int bytesWritten = write(fd, data, data.limit());
+        if (writeFailed) {
+            throw new IOException("Client socket previously failed write.");
+        }
+        int bytesWritten = writeNative(fd, data, data.limit());
         if (bytesWritten >= 0) {
             data.position(bytesWritten);
         }
-        else Log.d("ClientSocket", "Failed to write data.");
+        else {
+            writeFailed = true;
+            throw new IOException("Failed to write data (timeout or disconnected).");
+        }
     }
 
     public int recvAncillaryMsg(ByteBuffer data) throws IOException {
@@ -75,11 +93,25 @@ public class ClientSocket {
     }
 
     public void sendAncillaryMsg(ByteBuffer data, int ancillaryFd) throws IOException {
-        int bytesSent = sendAncillaryMsg(fd, data, data.limit(), ancillaryFd);
+        if (writeFailed) {
+            throw new IOException("Client socket previously failed write.");
+        }
+        int bytesSent = sendAncillaryMsgNative(fd, data, data.limit(), ancillaryFd);
         if (bytesSent >= 0) {
             data.position(bytesSent);
         }
-        else throw new IOException("Failed to send ancillary messages.");
+        else {
+            writeFailed = true;
+            throw new IOException("Failed to send ancillary messages.");
+        }
+    }
+
+    protected int writeNative(int fd, ByteBuffer data, int length) {
+        return write(fd, data, length);
+    }
+
+    protected int sendAncillaryMsgNative(int clientFd, ByteBuffer data, int length, int ancillaryFd) {
+        return sendAncillaryMsg(clientFd, data, length, ancillaryFd);
     }
 
     private native int read(int fd, ByteBuffer data, int offset, int length);

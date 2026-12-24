@@ -25,6 +25,14 @@ data class RuntimeInstallStatus(
     val dxvkSarekInstalled: Boolean = false,
     val dxvkModernInstalled: Boolean = false,
     val unverifiedCustomIds: Set<String> = emptySet(),
+    val userDirectX9Dlls: List<String> = emptyList(),
+    val userDirectX9FileCount: Int = 0,
+)
+
+data class DirectX9ImportSummary(
+    val importedDllNames: List<String>,
+    val installedFileCount: Int,
+    val skippedCount: Int,
 )
 
 data class RuntimeProgress(

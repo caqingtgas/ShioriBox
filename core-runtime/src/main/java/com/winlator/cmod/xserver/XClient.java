@@ -1,8 +1,11 @@
 package com.winlator.cmod.xserver;
 
+import android.util.Log;
+
 import androidx.collection.ArrayMap;
 
 import com.winlator.cmod.xconnector.Client;
+import com.winlator.cmod.xconnector.XConnectorEpoll;
 import com.winlator.cmod.xconnector.XInputStream;
 import com.winlator.cmod.xconnector.XOutputStream;
 import com.winlator.cmod.xserver.events.Event;
@@ -65,7 +68,17 @@ public class XClient implements XResourceManager.OnResourceLifecycleListener {
             event.send(sequenceNumber, outputStream);
         }
         catch (IOException e) {
-            e.printStackTrace();
+            Log.w("XClient", "Failed to send X11 event (" + event.getClass().getSimpleName() + "): " + e.getMessage());
+            disconnectConnectionClient();
+        }
+    }
+
+    protected void disconnectConnectionClient() {
+        if (connectionClient != null) {
+            XConnectorEpoll connector = connectionClient.getEpollConnector();
+            if (connector != null) {
+                connector.killConnectionAsync(connectionClient);
+            }
         }
     }
 

@@ -3,6 +3,7 @@
 #include <sys/epoll.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/eventfd.h>
 #include <errno.h>
@@ -69,6 +70,11 @@ Java_com_winlator_cmod_xconnector_XConnectorEpoll_doEpollIndefinitely(JNIEnv *en
         if (events[i].data.fd == serverFd) {
             int clientFd = accept4(serverFd, NULL, NULL, SOCK_CLOEXEC);
             if (clientFd >= 0) {
+                struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+                if (setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+                    __android_log_print(ANDROID_LOG_WARN, "XConnectorEpoll",
+                                        "setsockopt(SO_SNDTIMEO) failed on fd=%d errno=%d", clientFd, errno);
+                }
                 if (addClientToEpoll) {
                     struct epoll_event event;
                     event.data.fd = clientFd;
@@ -119,7 +125,21 @@ JNIEXPORT jint JNICALL
 Java_com_winlator_cmod_xconnector_ClientSocket_write(JNIEnv *env, jobject obj, jint fd, jobject data,
                                                 jint length) {
     char *dataAddr = (*env)->GetDirectBufferAddress(env, data);
-    return write(fd, dataAddr, length);
+    jlong capacity = data != NULL ? (*env)->GetDirectBufferCapacity(env, data) : -1;
+    if (dataAddr == NULL || length < 0 || capacity < (jlong)length) return -1;
+    if (length == 0) return 0;
+
+    jint total = 0;
+    while (total < length) {
+        ssize_t n = send(fd, dataAddr + total, (size_t)(length - total), MSG_NOSIGNAL);
+        if (n > 0) {
+            total += (jint)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return total;
 }
 
 JNIEXPORT jint JNICALL
@@ -183,8 +203,10 @@ JNIEXPORT jint JNICALL
 Java_com_winlator_cmod_xconnector_ClientSocket_sendAncillaryMsg(JNIEnv *env, jobject obj, jint clientFd,
                                                            jobject data, jint length, jint ancillaryFd) {
     char *dataAddr = (*env)->GetDirectBufferAddress(env, data);
+    jlong capacity = data != NULL ? (*env)->GetDirectBufferCapacity(env, data) : -1;
+    if (dataAddr == NULL || length <= 0 || capacity < (jlong)length) return -1;
 
-    struct iovec iovmsg = {.iov_base = dataAddr, .iov_len = length};
+    struct iovec iovmsg = {.iov_base = dataAddr, .iov_len = (size_t)length};
     struct {
         struct cmsghdr align;
         int fds[1];
@@ -206,7 +228,23 @@ Java_com_winlator_cmod_xconnector_ClientSocket_sendAncillaryMsg(JNIEnv *env, job
     cmsg->cmsg_len = msg.msg_controllen;
     ((int*)CMSG_DATA(cmsg))[0] = ancillaryFd;
 
-    return sendmsg(clientFd, &msg, 0);
+    ssize_t sent;
+    do {
+        sent = sendmsg(clientFd, &msg, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    if (sent <= 0) return -1;
+
+    jint total = (jint)sent;
+    while (total < length) {
+        ssize_t n = send(clientFd, dataAddr + total, (size_t)(length - total), MSG_NOSIGNAL);
+        if (n > 0) {
+            total += (jint)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return -1;
+    }
+    return total;
 }
 
 JNIEXPORT jboolean JNICALL

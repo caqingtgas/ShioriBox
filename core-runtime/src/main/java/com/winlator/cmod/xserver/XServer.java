@@ -1,5 +1,6 @@
 package com.winlator.cmod.xserver;
 
+import android.util.Log;
 import android.util.SparseArray;
 
 import com.winlator.cmod.core.CursorLocker;
@@ -14,7 +15,9 @@ import com.winlator.cmod.xserver.extensions.PresentExtension;
 import com.winlator.cmod.xserver.extensions.SyncExtension;
 
 import java.nio.charset.Charset;
+import java.util.ArrayDeque;
 import java.util.EnumMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
@@ -44,10 +47,39 @@ public class XServer {
     private final EnumMap<Lockable, ReentrantLock> locks = new EnumMap<>(Lockable.class);
     private static final int MAX_WINDOW_TREE_DUMP_NODES = 128;
     private static final int MAX_WINDOW_TREE_DUMP_DEPTH = 64;
+    private static final int MAX_PENDING_INPUT_EVENTS = 256;
     private boolean relativeMouseMovement = false;
     private boolean simulateTouchScreen = false;
     private volatile boolean isGrabbed = false;
     private XClient grabbingClient = null;
+    private volatile Object inputQueueLock = new Object();
+    private ArrayDeque<PendingInputEvent> pendingInputEvents = new ArrayDeque<>(32);
+    private Thread inputDispatcherThread;
+    private volatile boolean inputDispatcherShutdown = false;
+    private boolean inputDispatching = false;
+
+    private static final class PendingInputEvent {
+        static final int MOVE = 1;
+        static final int MOVE_DELTA = 2;
+        static final int BUTTON_PRESS = 3;
+        static final int BUTTON_RELEASE = 4;
+        static final int KEY_PRESS = 5;
+        static final int KEY_RELEASE = 6;
+
+        final int type;
+        int arg1;
+        int arg2;
+        final Pointer.Button button;
+        final XKeycode keycode;
+
+        PendingInputEvent(int type, int arg1, int arg2, Pointer.Button button, XKeycode keycode) {
+            this.type = type;
+            this.arg1 = arg1;
+            this.arg2 = arg2;
+            this.button = button;
+            this.keycode = keycode;
+        }
+    }
 
     public XServer(ScreenInfo screenInfo) {
         this.screenInfo = screenInfo;
@@ -192,27 +224,21 @@ public class XServer {
     }
 
     public void injectPointerMove(int x, int y) {
-        try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
-            pointer.setPosition(x, y);
-        }
+        enqueueInputEvent(PendingInputEvent.MOVE, x, y, null, null);
     }
 
     public void injectPointerMoveDelta(int dx, int dy) {
-        try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
-            pointer.setPosition(pointer.getX() + dx, pointer.getY() + dy);
-        }
+        enqueueInputEvent(PendingInputEvent.MOVE_DELTA, dx, dy, null, null);
     }
 
     public void injectPointerButtonPress(Pointer.Button buttonCode) {
-        try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
-            pointer.setButton(buttonCode, true);
-        }
+        if (buttonCode == null) return;
+        enqueueInputEvent(PendingInputEvent.BUTTON_PRESS, 0, 0, buttonCode, null);
     }
 
     public void injectPointerButtonRelease(Pointer.Button buttonCode) {
-        try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
-            pointer.setButton(buttonCode, false);
-        }
+        if (buttonCode == null) return;
+        enqueueInputEvent(PendingInputEvent.BUTTON_RELEASE, 0, 0, buttonCode, null);
     }
 
     public void injectKeyPress(XKeycode xKeycode) {
@@ -220,14 +246,202 @@ public class XServer {
     }
 
     public void injectKeyPress(XKeycode xKeycode, int keysym) {
-        try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
-            keyboard.setKeyPress(xKeycode.id, keysym);
-        }
+        if (xKeycode == null) return;
+        enqueueInputEvent(PendingInputEvent.KEY_PRESS, keysym, 0, null, xKeycode);
     }
 
     public void injectKeyRelease(XKeycode xKeycode) {
+        if (xKeycode == null) return;
+        enqueueInputEvent(PendingInputEvent.KEY_RELEASE, 0, 0, null, xKeycode);
+    }
+
+    public void shutdownInputDispatcher() {
+        final Object qLock = getInputQueueLock();
+        final Thread worker;
+        synchronized (qLock) {
+            inputDispatcherShutdown = true;
+            pendingInputEvents.clear();
+            worker = inputDispatcherThread;
+            qLock.notifyAll();
+        }
+        if (worker != null && worker != Thread.currentThread()) {
+            worker.interrupt();
+            try {
+                worker.join(150L);
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    public boolean awaitInputIdleForTest(long timeoutMs) throws InterruptedException {
+        final Object qLock = getInputQueueLock();
+        final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
+        synchronized (qLock) {
+            while (!pendingInputEvents.isEmpty() || inputDispatching) {
+                if (inputDispatcherShutdown && !inputDispatching) {
+                    return pendingInputEvents.isEmpty();
+                }
+                long remainingNs = deadlineNs - System.nanoTime();
+                if (remainingNs <= 0L) return false;
+                long waitMs = remainingNs / 1_000_000L;
+                int waitNanos = (int)(remainingNs % 1_000_000L);
+                qLock.wait(waitMs, waitNanos);
+            }
+            return true;
+        }
+    }
+
+    private Object getInputQueueLock() {
+        Object lock = inputQueueLock;
+        if (lock != null) return lock;
+        synchronized (this) {
+            if (inputQueueLock == null) {
+                pendingInputEvents = new ArrayDeque<>(32);
+                inputQueueLock = new Object();
+            }
+            return inputQueueLock;
+        }
+    }
+
+    private void enqueueInputEvent(int type, int arg1, int arg2, Pointer.Button button, XKeycode keycode) {
+        final Object qLock = getInputQueueLock();
+        synchronized (qLock) {
+            if (inputDispatcherShutdown) return;
+
+            PendingInputEvent tail = pendingInputEvents.peekLast();
+            if (type == PendingInputEvent.MOVE && tail != null && tail.type == PendingInputEvent.MOVE) {
+                tail.arg1 = arg1;
+                tail.arg2 = arg2;
+                return;
+            }
+            if (type == PendingInputEvent.MOVE_DELTA && tail != null && tail.type == PendingInputEvent.MOVE_DELTA) {
+                tail.arg1 += arg1;
+                tail.arg2 += arg2;
+                return;
+            }
+
+            if (pendingInputEvents.size() >= MAX_PENDING_INPUT_EVENTS) {
+                boolean isMove = (type == PendingInputEvent.MOVE || type == PendingInputEvent.MOVE_DELTA);
+                if (!evictOldestMoveLocked()) {
+                    if (isMove) {
+                        // Queue is filled solely with discrete button/key edges: drop incoming move
+                        // rather than evicting a press/release edge and leaving stuck input state.
+                        return;
+                    }
+                    evictOldestNonReleaseOrHeadLocked();
+                }
+            }
+
+            pendingInputEvents.addLast(new PendingInputEvent(type, arg1, arg2, button, keycode));
+            ensureInputDispatcherStartedLocked(qLock);
+            qLock.notifyAll();
+        }
+    }
+
+    private boolean evictOldestMoveLocked() {
+        for (Iterator<PendingInputEvent> it = pendingInputEvents.iterator(); it.hasNext(); ) {
+            PendingInputEvent candidate = it.next();
+            if (candidate.type == PendingInputEvent.MOVE || candidate.type == PendingInputEvent.MOVE_DELTA) {
+                it.remove();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void evictOldestNonReleaseOrHeadLocked() {
+        for (Iterator<PendingInputEvent> it = pendingInputEvents.iterator(); it.hasNext(); ) {
+            PendingInputEvent candidate = it.next();
+            if (candidate.type != PendingInputEvent.BUTTON_RELEASE && candidate.type != PendingInputEvent.KEY_RELEASE) {
+                it.remove();
+                return;
+            }
+        }
+        pendingInputEvents.pollFirst();
+    }
+
+    private void ensureInputDispatcherStartedLocked(Object qLock) {
+        if (inputDispatcherThread != null || inputDispatcherShutdown) return;
+        Thread worker = new Thread(() -> runInputDispatcherLoop(qLock), "shiori-x11-input");
+        worker.setDaemon(true);
+        inputDispatcherThread = worker;
+        worker.start();
+    }
+
+    private void runInputDispatcherLoop(Object qLock) {
+        while (true) {
+            final PendingInputEvent event;
+            final int arg1;
+            final int arg2;
+            synchronized (qLock) {
+                while (!inputDispatcherShutdown && pendingInputEvents.isEmpty()) {
+                    if (inputDispatching) {
+                        inputDispatching = false;
+                        qLock.notifyAll();
+                    }
+                    try {
+                        qLock.wait();
+                    }
+                    catch (InterruptedException e) {
+                        if (inputDispatcherShutdown) break;
+                    }
+                }
+                if (inputDispatcherShutdown) {
+                    inputDispatching = false;
+                    qLock.notifyAll();
+                    return;
+                }
+                event = pendingInputEvents.pollFirst();
+                if (event == null) continue;
+                arg1 = event.arg1;
+                arg2 = event.arg2;
+                inputDispatching = true;
+            }
+
+            try {
+                dispatchInputEvent(event, arg1, arg2);
+            }
+            catch (Throwable t) {
+                Log.w("XServer", "Async input dispatch failed (type=" + event.type + "): " + t.getMessage());
+            }
+            finally {
+                synchronized (qLock) {
+                    inputDispatching = false;
+                    if (pendingInputEvents.isEmpty() || inputDispatcherShutdown) {
+                        qLock.notifyAll();
+                    }
+                }
+            }
+        }
+    }
+
+    private void dispatchInputEvent(PendingInputEvent event, int arg1, int arg2) {
         try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
-            keyboard.setKeyRelease(xKeycode.id);
+            if (inputDispatcherShutdown) return;
+            switch (event.type) {
+                case PendingInputEvent.MOVE:
+                    pointer.setPosition(arg1, arg2);
+                    break;
+                case PendingInputEvent.MOVE_DELTA:
+                    pointer.setPosition(pointer.getX() + arg1, pointer.getY() + arg2);
+                    break;
+                case PendingInputEvent.BUTTON_PRESS:
+                    pointer.setButton(event.button, true);
+                    break;
+                case PendingInputEvent.BUTTON_RELEASE:
+                    pointer.setButton(event.button, false);
+                    break;
+                case PendingInputEvent.KEY_PRESS:
+                    keyboard.setKeyPress(event.keycode.id, arg1);
+                    break;
+                case PendingInputEvent.KEY_RELEASE:
+                    keyboard.setKeyRelease(event.keycode.id);
+                    break;
+                default:
+                    break;
+            }
         }
     }
 

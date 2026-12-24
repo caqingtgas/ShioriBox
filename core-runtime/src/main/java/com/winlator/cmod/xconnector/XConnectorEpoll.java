@@ -256,6 +256,14 @@ public class XConnectorEpoll implements Runnable {
         disconnectClient(client);
     }
 
+    public void killConnectionAsync(Client client) {
+        if (!multithreadedClients) {
+            queueClientAction(client, true);
+            return;
+        }
+        disconnectClient(client);
+    }
+
     private void disconnectClient(Client client) {
         synchronized (client) {
             if (!client.connected) return;

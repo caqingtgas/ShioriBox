@@ -26,4 +26,5 @@ data class CrashContext(
     val terminatedByUser: Boolean = false,
     val detectedRegistryTool: String? = null,
     val isRegistryHelper: Boolean = false,
+    val lastCanvasBlackRatio: Float? = null,
 )

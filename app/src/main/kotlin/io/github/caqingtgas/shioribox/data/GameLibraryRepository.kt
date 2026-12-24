@@ -59,6 +59,8 @@ class GameLibraryRepository(
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val autoFitMutexes = ConcurrentHashMap<String, Mutex>()
     private val pendingAutoFit = ConcurrentHashMap<String, Boolean>()
+    private val virtualDesktopMutex = Mutex()
+    private val legacyMigrationLock = Any()
 
     fun observeGames(): Flow<List<GameEntryEntity>> = gameDao.observeAll()
 
@@ -274,22 +276,54 @@ class GameLibraryRepository(
                 newEngineId != entry.engineId ||
                 newEngineDisplayName != entry.engineDisplayName ||
                 newPeArch != entry.peArchitecture
-            if (!needsUpdate) continue
-
-            val newIcon = if (!iconExists) extractAndCacheIcon(canonExe) else entry.extractedIconPath
-            runCatching {
-                gameDao.updateEnrichedMetadata(
-                    id = entry.id,
-                    expectedTitle = entry.title,
-                    title = newTitle,
-                    engineId = newEngineId,
-                    engineDisplayName = newEngineDisplayName,
-                    peArchitecture = newPeArch,
-                    extractedIconPath = newIcon,
-                    recommendedLocale = newRecLocale,
-                    variantLabel = newLabel,
-                )
+            if (needsUpdate) {
+                val newIcon = if (!iconExists) extractAndCacheIcon(canonExe) else entry.extractedIconPath
+                runCatching {
+                    gameDao.updateEnrichedMetadata(
+                        id = entry.id,
+                        expectedTitle = entry.title,
+                        title = newTitle,
+                        engineId = newEngineId,
+                        engineDisplayName = newEngineDisplayName,
+                        peArchitecture = newPeArch,
+                        extractedIconPath = newIcon,
+                        recommendedLocale = newRecLocale,
+                        variantLabel = newLabel,
+                    )
+                }
             }
+
+            virtualDesktopMutex.withLock {
+                val latestVirtualDesktop = runCatching { gameDao.getById(entry.id)?.virtualDesktop }.getOrNull()
+                    ?: entry.virtualDesktop
+                if (shouldBackfillUnityVirtualDesktop(
+                        engineId = newEngineId,
+                        currentVirtualDesktop = latestVirtualDesktop,
+                        alreadyMigratedIds = readUnityVdBackfilledIds(),
+                        entryId = entry.id,
+                    )
+                ) {
+                    val updated = runCatching {
+                        gameDao.updateVirtualDesktop(entry.id, true)
+                    }.isSuccess
+                    if (updated) {
+                        markUnityVdBackfilled(entry.id)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun readUnityVdBackfilledIds(): Set<String> = synchronized(legacyMigrationLock) {
+        val prefs = context.getSharedPreferences(PREFS_LEGACY_MIGRATIONS, Context.MODE_PRIVATE)
+        prefs.getStringSet(KEY_UNITY_VD_BACKFILLED_IDS, emptySet())?.toSet().orEmpty()
+    }
+
+    private fun markUnityVdBackfilled(gameId: String) = synchronized(legacyMigrationLock) {
+        val prefs = context.getSharedPreferences(PREFS_LEGACY_MIGRATIONS, Context.MODE_PRIVATE)
+        val next = HashSet(prefs.getStringSet(KEY_UNITY_VD_BACKFILLED_IDS, emptySet()).orEmpty())
+        if (next.add(gameId)) {
+            prefs.edit().putStringSet(KEY_UNITY_VD_BACKFILLED_IDS, next).apply()
         }
     }
 
@@ -377,7 +411,10 @@ class GameLibraryRepository(
     }
 
     suspend fun updateVirtualDesktop(gameId: String, virtualDesktop: Boolean) = withContext(Dispatchers.IO) {
-        gameDao.updateVirtualDesktop(gameId, virtualDesktop)
+        virtualDesktopMutex.withLock {
+            markUnityVdBackfilled(gameId)
+            gameDao.updateVirtualDesktop(gameId, virtualDesktop)
+        }
     }
 
     suspend fun updateMountVirtualCdRom(gameId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
@@ -826,6 +863,7 @@ class GameLibraryRepository(
         appendLine("=== Runtime Status ===")
         appendLine("ready=${status.isReadyToLaunch} prefixInit=${status.prefixInitialized} installed=${status.installedIds.sorted()}")
         appendLine("missing=${status.missingRequiredIds} wine=${status.wineBinaryPath} box64=${status.box64BinaryPath}")
+        appendLine("userDx9Dlls=${status.userDirectX9Dlls.size} files=${status.userDirectX9FileCount}")
         appendLine("nativeLibraryDir=${context.applicationInfo.nativeLibraryDir}")
         appendLine("filesDir=${context.filesDir.absolutePath}")
 
@@ -879,6 +917,17 @@ class GameLibraryRepository(
             }.getOrDefault("")
             val mtime = if (f.name.endsWith(".reg")) " mtime=${f.lastModified()}" else ""
             appendLine("  ${f.relativeTo(winePrefix).path}: exists=${f.exists()} len=${f.length()}$mtime$sym")
+        }
+
+        appendLine("\n=== User DirectX 9.0c Native DLLs ===")
+        val userDx9Files = runCatching { runtimeManager.listUserDirectX9InstalledFiles() }
+            .getOrDefault(emptyList())
+        if (userDx9Files.isEmpty()) {
+            appendLine("  (none)")
+        } else {
+            userDx9Files.forEach { rel ->
+                appendLine("  $rel")
+            }
         }
 
         appendLine("\n=== Key ImageFS Graphics/Audio Libs ===")
@@ -1000,6 +1049,18 @@ class GameLibraryRepository(
     }.getOrNull()
 
     companion object {
+        private const val PREFS_LEGACY_MIGRATIONS = "shioribox_legacy_migrations"
+        private const val KEY_UNITY_VD_BACKFILLED_IDS = "unity_vd_backfilled_ids"
+
+        internal fun shouldBackfillUnityVirtualDesktop(
+            engineId: String,
+            currentVirtualDesktop: Boolean,
+            alreadyMigratedIds: Set<String>,
+            entryId: String,
+        ): Boolean = engineId.equals("unity", ignoreCase = true) &&
+            !currentVirtualDesktop &&
+            entryId !in alreadyMigratedIds
+
         private val BUILTIN_SOFTWARE_ROOTS = setOf(
             "microsoft",
             "wine",

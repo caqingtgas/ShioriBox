@@ -16,6 +16,7 @@ class EngineAndDllTest {
     private val unknown = PeInspectionResult(false)
     private val x86 = PeInspectionResult(true, PeArchitecture.X86_32)
     private val x64 = PeInspectionResult(true, PeArchitecture.X86_64)
+    private val arm64 = PeInspectionResult(true, PeArchitecture.ARM64)
 
     @Test
     fun discoversLocalizedGameDirectoryAndOnlyOverridesExpectedDlls() {
@@ -104,10 +105,12 @@ class EngineAndDllTest {
             assertEquals(RendererBackend.DXVK_MODERN, preset.renderer)
             assertEquals(VulkanDriverMode.SYSTEM, preset.vulkanDriver)
             assertEquals(WineRuntimeMode.ARM64EC_FEX, preset.wineRuntime)
+            assertTrue(preset.virtualDesktop)
         }
         val older = AdrenoPresetRouter.recommendPreset(unity, x64, "Adreno(TM) 650")
         assertEquals(RendererBackend.DXVK_SAREK, older.renderer)
         assertEquals(VulkanDriverMode.TURNIP, older.vulkanDriver)
+        assertTrue(older.virtualDesktop)
         assertEquals(AdrenoGeneration.ADRENO_7XX_TURNIP, AdrenoPresetRouter.detectAdrenoGeneration("Adreno™ 740"))
         assertEquals(AdrenoGeneration.ADRENO_8XX, AdrenoPresetRouter.detectAdrenoGeneration("Adreno-830"))
         assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(unity, x64, "Adreno (TM) 830").renderer)
@@ -116,6 +119,16 @@ class EngineAndDllTest {
         val draw = AdrenoPresetRouter.recommendPreset(generic, x86.copy(usesDirectDraw = true), "Adreno 740")
         assertEquals(RendererBackend.CNC_DDRAW, draw.renderer)
         assertEquals(WineRuntimeMode.WOW64_BOX64, draw.wineRuntime)
-        assertEquals(RendererBackend.WINED3D, AdrenoPresetRouter.recommendPreset(unity, x86.copy(usesDirect3d9 = true), "Adreno 740").renderer)
+        assertFalse(draw.virtualDesktop)
+        val generic32 = AdrenoPresetRouter.recommendPreset(generic, x86, "Adreno 740")
+        assertEquals(WineRuntimeMode.WOW64_BOX64, generic32.wineRuntime)
+        assertFalse(generic32.virtualDesktop)
+        val unity32 = AdrenoPresetRouter.recommendPreset(unity, x86.copy(usesDirect3d9 = true), "Adreno 740")
+        assertEquals(RendererBackend.WINED3D, unity32.renderer)
+        assertEquals(WineRuntimeMode.WOW64_BOX64, unity32.wineRuntime)
+        assertTrue(unity32.virtualDesktop)
+        val arm64Generic = AdrenoPresetRouter.recommendPreset(generic, arm64, "Adreno 740")
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, arm64Generic.wineRuntime)
+        assertTrue(arm64Generic.virtualDesktop)
     }
 }

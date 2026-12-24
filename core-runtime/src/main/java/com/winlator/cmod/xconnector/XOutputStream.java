@@ -82,13 +82,18 @@ public class XOutputStream {
             buffer.flip();
             if (clientSocket == null) return;
 
-            if (ancillaryFd != -1) {
-                clientSocket.sendAncillaryMsg(buffer, ancillaryFd);
-                ancillaryFd = -1;
+            try {
+                if (ancillaryFd != -1) {
+                    clientSocket.sendAncillaryMsg(buffer, ancillaryFd);
+                }
+                else {
+                    clientSocket.write(buffer);
+                }
             }
-            else clientSocket.write(buffer);
-
-            buffer.clear();
+            finally {
+                ancillaryFd = -1;
+                buffer.clear();
+            }
         }
     }
 

@@ -284,8 +284,9 @@ class VnGameActivity : ComponentActivity() {
                                         )
                                     }
 
+                                    val userStopped = outcome.stopReason != "PROCESS_EXITED"
                                     val abnormal = outcome.exitCode != 0 || outcome.findings.isNotEmpty()
-                                    if (abnormal && outcome.findings.isNotEmpty()) {
+                                    if (!userStopped && abnormal && outcome.findings.isNotEmpty()) {
                                         crashOutcomeState.value = outcome
                                     } else if (!isFinishing && !isDestroyed) {
                                         finish()

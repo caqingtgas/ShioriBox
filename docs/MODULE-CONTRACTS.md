@@ -1,7 +1,7 @@
-# ShioriBox（栞匣）模块接口契约（v2.2 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v2.3 冻结基线）
 
-- **状态**：`v2.2` 已冻结生效（承接 `v2.1`，纳入 `v0.2.10` 诊断精准度增强、退出前画布抓取、可观测性探针与退出态状态快照一致性增量）
-- **基线锚点**：`v0.2.10` 候选（基于 `main/167f4f9`，2026-12-23）
+- **状态**：`v2.3` 已冻结生效（承接 `v2.2`，纳入 `v0.2.11` Unity 默认虚拟桌面、X11 异步输入防 ANR、用户自备 DirectX 9.0c 本地合规导入与自动原生 `=n,b` 覆写、黑屏主动退出着色器诊断留存增量）
+- **基线锚点**：`v0.2.11` 候选（基于 `main/c834c3d`，2026-12-24）
 - **覆盖范围**：`:core-vn`（纯 JVM Kotlin）、`:core-runtime`（Android Library + NDK）、`:app`（Compose + Room v3 + Debug 诊断）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
@@ -107,12 +107,20 @@ data class GameInspectionReport(
   - `fun extractBestIconPng(bytes: ByteArray): ByteArray?`
   - `fun extractBestIconWithDiagnostic(file: File): IconExtractionDiagnostic`（纯 JVM 解析 `.rsrc` `RT_GROUP_ICON`/`RT_ICON`；对内嵌 PNG 校验全部块 CRC32 与首个 IDAT zlib 头，对 1/4/8/24/32bpp DIB 含 `BI_BITFIELDS` 转码 RGBA PNG，兼容 EVB 重叠虚拟段）
 
-### 1.3 `dll` — 外挂代理 DLL 扫描与覆写合成 (`io.github.caqingtgas.shioribox.core.dll`)
+### 1.3 `dll` — 外挂代理 DLL 与用户自备 DirectX 9.0c 校验 (`io.github.caqingtgas.shioribox.core.dll`)
 - `object HookDllScanner`:
   - `val SAFE_PROXY_WHITELIST: Set<String>`（32 项常见代理库白名单）
   - `val CORE_SYSTEM_BLACKLIST: Set<String>`（12 项核心系统库 + `api-ms-win-*` / `ext-ms-win-*` 前缀拦截）
   - `fun scanDirectory(gameDir: File): List<HookDllCandidate>`
   - `fun buildWineDllOverrides(candidates: List<HookDllCandidate>, disabledBaseNames: Set<String> = emptySet(), extraOverrides: Map<String, String> = emptyMap()): String`（支持单个前导 `*` 全路径覆写键，同时严格拦截核心系统库与用户禁用项）
+- `enum class DirectX9TargetArch { X86_32, X86_64 }`
+- `data class ValidatedDirectX9Dll(val normalizedFileName: String, val dllBaseName: String, val targetArch: DirectX9TargetArch)`
+- `object DirectX9DllValidator`（纯 JVM，D1 合规白名单与原生 PE 校验）:
+  - `const val MAX_SINGLE_DLL_BYTES: Long = 32L * 1024 * 1024`
+  - `fun isWhitelistedDllName(fileName: String): Boolean`（仅允许平级 `d3dx9_\d{2}.dll` 与 `d3dcompiler_\d{2}.dll`，拦截路径分隔符、核心系统 DLL 与 DXVK/WineD3D 库）
+  - `fun normalizedBaseName(fileName: String): String?`
+  - `fun isWineBuiltinPe(file: File): Boolean`（`NOFOLLOW_LINKS` 读取前 1024 字节识别 `"Wine builtin DLL"` / `"Wine placeholder DLL"` 存根）
+  - `fun validateNativeDll(file: File, expectedFileName: String = file.name): ValidatedDirectX9Dll?`（联合白名单、普通文件/大小上限、非 Wine 内置存根、COFF `IMAGE_FILE_DLL` 标记与 `PeInspector` PE32/PE64 校验）
 
 ### 1.4 `engine` — 引擎指纹、目录体检与骁龙路由 (`io.github.caqingtgas.shioribox.core.engine`)
 - `object EngineFingerprinter`:
@@ -121,7 +129,7 @@ data class GameInspectionReport(
   - `fun isChromiumBasedEngine(engineId: String, gameDir: File, pe: PeInspectionResult? = null): Boolean`（覆盖 `tyrano`/`rpg-maker-mv`/`rpg-maker-mz` 及 7 项 Chromium/NW.js/Electron 文件标记，不穿越符号链接）
 - `object AdrenoPresetRouter`:
   - `fun detectAdrenoGeneration(gpuRenderer: String?): AdrenoGeneration`
-  - `@JvmOverloads fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?, localeOverride: GameLocale? = null): LaunchPreset`
+  - `@JvmOverloads fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?, localeOverride: GameLocale? = null): LaunchPreset`（`unity` 引擎或 `ARM64EC_FEX` 路线默认 `virtualDesktop = true`，其余 32 位 WoW64 保持 `false`）
 - `object GameDirectoryScanner`:
   - `fun discoverExecutables(gameDir: File): List<File>`
   - `fun discoverPrimaryExecutables(gameDir: File): List<File>`（过滤卸载/配置/乱码配置工具；全为辅助程序时回退完整列表）
@@ -171,10 +179,11 @@ data class GameInspectionReport(
       val terminatedByUser: Boolean = false,
       val detectedRegistryTool: String? = null,
       val isRegistryHelper: Boolean = false,
+      val lastCanvasBlackRatio: Float? = null,
   )
   ```
 - `object CrashDoctorEngine`:
-  - `fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding>`（`terminatedByUser == true` 返回空；覆盖 `wine-prefix-incomplete`、`enigma-virtual-box`、`missing-vc-redist`、`missing-d3dx9`、`disabled-hook-dlls`、`op-video-decode`、`locale-or-path`、`dxgi-dxvk-mismatch`、`zink-device-lost`、`d3dcompiler-shader-error`、`vulkan-null-pnext`、`unity-dxvk-blackscreen`、`cdrom-missing`、`graphics-init`、`x86-translation`、`missing-import-dll`、`registry-recovery-tool`、`early-exit`；`isRegistryHelper` 已正常执行 `regedit.exe`/`reg.exe` 时前置优先于 `locale-or-path` 免误报；`zink-device-lost` 与视频/`GLXPixmap` 特征突破 15s 早期退出窗口并抑制重复 `graphics-init`）
+  - `fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding>`（`terminatedByUser == true` 默认返回空；当同时满足 `lastCanvasBlackRatio >= 0.90f` 且日志命中 `d3dcompiler:D3DCompile2 ... Failed to compile shader` 时保留单条 `d3dcompiler-shader-error` 写入摘要/详情而不打断退出；覆盖 `wine-prefix-incomplete`、`enigma-virtual-box`、`missing-vc-redist`、`missing-d3dx9`、`disabled-hook-dlls`、`op-video-decode`、`locale-or-path`、`dxgi-dxvk-mismatch`、`zink-device-lost`、`d3dcompiler-shader-error`、`vulkan-null-pnext`、`unity-dxvk-blackscreen`、`cdrom-missing`、`graphics-init`、`x86-translation`、`missing-import-dll`、`registry-recovery-tool`、`early-exit`；`isRegistryHelper` 已正常执行 `regedit.exe`/`reg.exe` 时前置优先于 `locale-or-path` 免误报；`zink-device-lost` 与视频/`GLXPixmap` 特征突破 15s 早期退出窗口并抑制重复 `graphics-init`）
   - `fun scrubSensitivePaths(logText: String, gameDirPath: String? = null): String`
 - `object DiagnosticBundleBuilder`:
   - `const val MAX_TOTAL_LOG_BYTES: Long = 32L * 1024L * 1024L`
@@ -228,6 +237,14 @@ data class RuntimeInstallStatus(
     val dxvkSarekInstalled: Boolean = false,
     val dxvkModernInstalled: Boolean = false,
     val unverifiedCustomIds: Set<String> = emptySet(),
+    val userDirectX9Dlls: List<String> = emptyList(),
+    val userDirectX9FileCount: Int = 0,
+)
+
+data class DirectX9ImportSummary(
+    val importedDllNames: List<String>,
+    val installedFileCount: Int,
+    val skippedCount: Int,
 )
 
 data class RuntimeProgress(val componentId: String, val stageZh: String, val percent: Int)
@@ -339,6 +356,10 @@ interface ActiveVnSession {
   - `fun ensurePrefixBootstrappedBlocking(preferArm64Ec: Boolean = false, patchDefaultLocale: Boolean = true, onProgress: (RuntimeProgress) -> Unit = {})`
   - `fun restoreWineBuiltinDlls(useArm64Ec: Boolean, dllNames: List<String>)`
   - `fun writeDynamicVulkanWrapperIcd(imageFs: File): File`
+- 用户自备 DirectX 9.0c 本地合规扩展（D1 零内置，跟踪标记 `.wine/.shiori_user_dx9_dlls.json`）：
+  - `suspend fun importUserDirectX9LocalFile(uri: Uri, onProgress: (RuntimeProgress) -> Unit): Result<DirectX9ImportSummary>`（支持 `.dll` / `.zip`（`ZipFile` 中央目录过滤不解压无关条目）/ `.cab` / 官方 `directx_Jun2010_redist.exe` 经内置 `cabextract -l` 预检预算后纯被动非执行解包，绝不在容器内执行未验证 `.exe`；按 `DirectX9DllValidator` PE32/PE64+`IMAGE_FILE_DLL` 自动分流并同目录临时文件原子替换至 `syswow64`/`system32`，防 Zip Slip 与核心 DLL 覆盖）
+  - `suspend fun clearUserDirectX9Dlls(onProgress: (RuntimeProgress) -> Unit = {}): Result<Int>`（与展示列表共用同一校验发现集合，仅删除确认的原生白名单 DLL，按前缀实际活动架构逐架构槽恢复 Wine 内置软链——不覆盖未清理普通文件或另一架构槽，架构不明或冲突时失效 `.shiori_dll_links` 重链戳，并仅清理 `.wine/.shiori_managed_dx9_overrides` 记录的应用托管 `user.reg` 覆写键）
+  - `fun listUserDirectX9InstalledFiles(): List<String>`
 - **链接与校验不变量**：
   - `validateWineBinaryInRoot` 放行指向包内普通文件的相对符号链接（如 ARM64EC `bin/wine -> ../lib/wine/aarch64-unix/wine`），拒绝越界/悬空软链；
   - 切换 `proton-x86_64` ↔ `proton-arm64ec` 时仅清理指向 `imagefs/opt/` 的旧 Wine 内置软链（保留 DXVK / `cnc-ddraw` / FEXCore 等第三方实体文件），并经 `.shiori_dll_links` v2 同步重链 `system32/`、`syswow64/` 与 `system32/drivers/*.sys`（重解 `prefixPack` 时自动失效印戳）。
@@ -358,6 +379,7 @@ interface ActiveVnSession {
 - **硬不变量 D5（图形后端与 `libvulkan_wrapper.so`）**：
   - `WRAPPER_LOG_LEVEL` 仅使用已反汇编证实有效的 `info,error`（绝不传 `debug`）；
   - DXVK 路由注入单令牌分号黑名单 `WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id`，仅在双架构均具备完整 `d3d11.dll` + `dxgi.dll` 时启用，并以双架构交集同时同步 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]`；
+  - 启动前自动扫描容器 `syswow64`/`system32` 与游戏目录内经 `DirectX9DllValidator` 验真的非软链原生 `d3dx9_*.dll`/`d3dcompiler_*.dll`，命中时自动追加 `=n,b` 至 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]` 并纳入 `WarmServerSignature.runtimeRevision`；通过 `.wine/.shiori_managed_dx9_overrides` 记录应用写入键，切换游戏、撤除或禁用库时仅撤销应用曾写入的旧键而保留用户自设值（未导入则保持 Wine 内置不变）；
   - 始终保持 `PROTON_AUDIO_CONVERT=0`、`PROTON_VIDEO_CONVERT=0`、`PROTON_DEMUX=0` 与 `winemenubuilder.exe=d`；Unity 注入 `-force-gfx-direct -force-d3d11-singlethread` 与 Mono 安全 Box64 参数；Chromium/Electron 注入软件合成参数。
 - **硬不变量 D6（ARM64EC / FEXCore 与虚拟光驱 `E:`）**：
   - 仅在 `virtualDesktop == true` 时设置 `WINE_NO_DUPLICATE_EXPLORER=1`，无虚拟桌面下从子进程环境显式删除；
@@ -391,7 +413,8 @@ interface ActiveVnSession {
   - `PresentExtension`：支持 opcode 0/1/3 及 opcode 4 `QUERY_CAPABILITIES`（标准 32 字节回复）；
   - `DrawRequests` / `Drawable`：允许 24↔32 位色深 `CopyArea` 并执行 64 位边界裁剪（`clipCopyArea`）；
   - `GLRenderer`：发布 `ActiveViewportSnapshot`（自动等比居中满屏裁除不可见探针与离屏污染，保留 ≥48×32 可见弹窗）；提供统一总截止时间（≤ 500ms）的 `captureFrameThumbnail(maxDimension, timeoutMs)`（外层 `onDrawFrame` 后 `glReadPixels` 主路径 + `XServer.tryLock` 非阻塞按 Z-order 合成并排除桌面壳窗口的 `Drawable` 软件兜底）及纯静态算法 `computeScaledSize` / `computePixelLumaStats`；
-  - `XServer`：新增限时非阻塞 `tryLock(timeoutMs, Lockable...)` 与只读窗口树/焦点序列化 `dumpWindowTreeAndFocus()` / `dumpWindowTreeAndFocusBounded(timeoutMs)`；
+  - `XServer`：全部 `injectPointer*` / `injectKey*` 输入注入走单线程有界异步派发器（`shiori-x11-input`，容量 256，合并尾端 `MOVE`/`MOVE_DELTA`、键鼠按键严格 FIFO 保序、满队优先淘汰旧移动事件、调用方永不阻塞或触碰 `XServer.lock`），会话收尾调用 `shutdownInputDispatcher()`；提供限时非阻塞 `tryLock(timeoutMs, Lockable...)` 与只读窗口树/焦点序列化 `dumpWindowTreeAndFocus()` / `dumpWindowTreeAndFocusBounded(timeoutMs)`；
+  - `xconnector_epoll.c` / `ClientSocket` / `XOutputStream` / `XClient`：接受的客户端 socket 配置 `SO_SNDTIMEO = 1000ms`（异常时告警记录），写路径改为 `send`/`sendmsg(..., MSG_NOSIGNAL)` 完整写循环并校验直接缓冲容量；写超时或断管时标记 `writeFailed` 零毫秒快速失败、在 `finally` 复位 `XOutputStream` 缓冲与 `ancillaryFd`，并由 `XClient.sendEvent` 通过 `XConnectorEpoll.killConnectionAsync` 异步断开僵死客户端，杜绝主线程 `MotionEvent` ANR 与 `WINDOW_MANAGER` 死锁；
   - `XServerTelemetry`：按会话写入 `xserver_<shortId>.log`（512 KiB 上限）。
 
 ---
@@ -410,10 +433,10 @@ interface ActiveVnSession {
 ### 3.2 `GameEntryDao` 与 `GameLibraryRepository`
 - `GameEntryDao`：提供 `observeAll()`、`listAll()`、`getById()`、`findByDirPath()`、`findByPath()`、单字段更新方法、事务操作（`setPrimaryVariant`、`upsertBatch`、`deleteAndPromotePrimary`）、不覆盖用户手改标题的条件刷新（`updateEnrichedMetadata`）及按时间保序的 `recordSessionResult`。
 - `GameLibraryRepository`：
-  - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，绝不覆盖用户手动配置）；
+  - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，并对既有未迁移 `engineId == "unity"` 且 `virtualDesktop == false` 条目执行一次性 `virtualDesktop = true` 补齐，通过 `SharedPreferences` 迁移集尊重后续用户显式关闭且不触碰非 Unity 条目）；
   - 跨 Activity 生命周期保序写盘：`persistAutoFitWindowAsync`（按 `gameId` 互斥串行）与 `recordSessionAsync`（应用级 `persistScope`，避免退出 `VnGameActivity` 取消数据库写盘）；
   - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`、`applyRepairAction(gameId, action)`；
-  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus` 并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。
+  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus`、展示容器已导入原生 DirectX 9.0c DLL 清单并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。
 
 ### 3.3 `AppPreferences`、`UserSettings` 与 Debug 远程诊断隔离 (`io.github.caqingtgas.shioribox.diag`)
 - `data class UserSettings(val themeMode: ThemeMode = ThemeMode.DARK, val gestureConfig: TouchGestureConfig = TouchGestureConfig(), val showCapsuleOnLaunch: Boolean = true, val verboseDiagnostics: Boolean = BuildConfig.DEBUG)`
@@ -422,10 +445,10 @@ interface ActiveVnSession {
   - `BuildConfig.TELEMETRY_CAPABLE` / `DEFAULT_TELEMETRY_URL` / `DEFAULT_TELEMETRY_TOKEN`：仅 `debug` 变体可选读取本机未入仓的 `telemetry.properties`；`release` 变体硬编码 `false` / `""` / `""`；
   - `app/src/debug/AndroidManifest.xml` 与 `app/src/debug/.../DebugTelemetryDeepLinkParser.kt` 独占声明并解析调试深链，`app/src/release/.../DebugTelemetryDeepLinkParser.kt` 为空实现，确保 Release APK 物理零调试深链与零配置凭据。
 - **Debug 诊断采集与队列管线**（仅 `BuildConfig.TELEMETRY_CAPABLE == true` 激活）：
-  - `AppCrashTracker`：链式 `UncaughtExceptionHandler` + API 30+ `ApplicationExitInfo` 异常退出收集，采用「读取 `peekPendingCrashReport` → 持久入队 → `acknowledgePendingCrashReport`」两阶段交接防丢报；
+  - `AppCrashTracker`：链式 `UncaughtExceptionHandler` + API 30+ `ApplicationExitInfo` 异常退出收集，采用「读取 `peekPendingCrashReport` → 持久入队 → `acknowledgePendingCrashReport`」两阶段交接防丢报；trace 读取采用 `readStreamHeadAndTailUtf8`（头 44 KiB + 尾 20 KiB，总计 ≤ 64 KiB，同时保全主线程栈与 `Waiting Channels` 且 UTF-8 边界无损）；
   - `MultiEngineLogCollector`（只读 `NOFOLLOW_LINKS` 多引擎日志与 depth-1 目录浅清单）、`RegistrySectionDiff`（`user.reg`/`system.reg` 节级基线与退出增量 diff）、`IncrementalTelemetryPacker`（14 MiB 硬上限单局增量 ZIP + 二进制 `canvas_snapshot.jpg`）；
   - `TelemetryQueueStore`（20 份 / 64 MiB FIFO 配额、近 200 条已上传去重、启动孤立完整包认领与跨源历史包持久 `holdManualOnly` 隔离）、`TelemetryUploader`（`/v1/healthz` 测连与 `/v1/upload` 强校验 JSON 回执 `ok/status/bundleId/sha256/bytes` 五字段防假 200 误删）、`TelemetryCoordinator`（应用级 `SupervisorJob` 作用域、单次 `RuntimeInstallStatus` 快照复用并优先采用退出锁内采集的 `outcome.runtimeStatusAtExit`，同时对异步 `reg_diff.txt` 与 `env_snapshot.txt` 共享前缀读取执行 `outcome.prefixGenerationAtExit` 代次校验——若后续会话已改写共享前缀则显式标注跳过而不混入跨局架构证据；胶囊单包独立上报不挟带历史队列、跨源切换不复用旧凭据且历史包跨重启仅手传、定时退避与断网恢复自动补传）；
-  - `VnGameActivity`：`stopAndFinish()` 在 `verboseDiagnostics == true` 时于 `touchView?.attachSession(null)` 与 `finish()` 前调用 `prepareExitCanvasBeforeSurfaceDetach(140L)`，`onDestroy()` 保持非阻塞。
+  - `VnGameActivity`：`stopAndFinish()` 在 `verboseDiagnostics == true` 时于 `touchView?.attachSession(null)` 与 `finish()` 前调用 `prepareExitCanvasBeforeSurfaceDetach(140L)`，`onDestroy()` 保持非阻塞；主动退出（`stopReason != "PROCESS_EXITED"`）不弹出 `CrashDoctorDialog` 打断正常退出，但仍将留存的 `outcome.findings` 摘要持久化至 Room 并随诊断包上报。
 
 ---
 

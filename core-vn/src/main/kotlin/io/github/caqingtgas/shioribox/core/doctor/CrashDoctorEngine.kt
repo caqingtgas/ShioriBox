@@ -7,6 +7,7 @@ import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 object CrashDoctorEngine {
     // Keep the original 4 Ki-character head window and an equally sized tail on oversized lines.
     private const val LINE_SCAN_LIMIT = 2 * 4096 + 3
+    private const val BLACK_SCREEN_RATIO_THRESHOLD = 0.90f
     private val vc = Regex("""\b(?:msvcp|vcruntime|msvcr)[a-z0-9_]*\.dll\b""", RegexOption.IGNORE_CASE)
     private val dx9 = Regex("""\bd3dx9_[a-z0-9_]+\.dll\b""", RegexOption.IGNORE_CASE)
     private val missing = Regex("""(?i)\b(?:import_dll|not found|missing|cannot (?:find|load)|could not (?:find|load)|failed to (?:open|load)|unresolved)\b""")
@@ -36,7 +37,19 @@ object CrashDoctorEngine {
     private val d3dCompilerError = Regex("""(?i)\bd3dcompiler:D3DCompile2\b[^\r\n]{0,160}\bFailed to compile shader\b""")
 
     fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
-        if (context.terminatedByUser) return emptyList()
+        // Match against bounded text, but redact the original line before clipping displayed evidence.
+        fun firstEvidence(matches: (String) -> Boolean): String? = logText.lineSequence().firstOrNull {
+            val bounded = abbreviateMiddle(it, LINE_SCAN_LIMIT)
+            bounded.isNotBlank() && matches(bounded)
+        }
+        if (context.terminatedByUser) {
+            if ((context.lastCanvasBlackRatio ?: -1f) >= BLACK_SCREEN_RATIO_THRESHOLD) {
+                firstEvidence { d3dCompilerError.containsMatchIn(it) }?.let { line ->
+                    return listOf(d3dCompilerFinding(line))
+                }
+            }
+            return emptyList()
+        }
         val earlyAbort = context.exitCode != 0 && context.runDurationMs in 0..15_000
         val findings = mutableListOf<DiagnosticFinding>()
         // Batch-wrapped registry tools commonly run regedit.exe cleanly, print GBK console text
@@ -66,11 +79,6 @@ object CrashDoctorEngine {
             }
         }
         val regToolCleanRun = regToolExecuted && !regToolFailed
-        // Match against bounded text, but redact the original line before clipping displayed evidence.
-        fun firstEvidence(matches: (String) -> Boolean): String? = logText.lineSequence().firstOrNull {
-            val bounded = abbreviateMiddle(it, LINE_SCAN_LIMIT)
-            bounded.isNotBlank() && matches(bounded)
-        }
         fun find(
             id: String, severity: DiagnosisSeverity, title: String, explanation: String, label: String,
             action: RepairActionType, line: String
@@ -170,11 +178,7 @@ object CrashDoctorEngine {
                     "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
             }
             firstEvidence { d3dCompilerError.containsMatchIn(it) }?.let { line ->
-                find(
-                    "d3dcompiler-shader-error", DiagnosisSeverity.MEDIUM, "内置着色器编译器无法解析游戏 HLSL 特效",
-                    "Wine 内置 d3dcompiler 编译游戏特效着色器失败，可能导致画面空白、贴图异常或退出。可在游戏详情页尝试切换渲染后端，或在游戏自带配置工具中调整渲染/兼容模式；也可导出诊断包进一步排查。",
-                    "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line,
-                )
+                findings.add(d3dCompilerFinding(line))
             }
         }
         val usingDxvk = context.renderer == RendererBackend.DXVK_MODERN ||
@@ -292,6 +296,16 @@ object CrashDoctorEngine {
         }
         return findings.sortedBy { it.severity.ordinal }
     }
+
+    private fun d3dCompilerFinding(line: String): DiagnosticFinding = DiagnosticFinding(
+        ruleId = "d3dcompiler-shader-error",
+        severity = DiagnosisSeverity.MEDIUM,
+        titleZh = "内置着色器编译器无法解析游戏 HLSL 特效",
+        explanationZh = "Wine 内置 d3dcompiler 编译游戏特效着色器失败，可能导致画面空白、贴图异常或退出。可在「底座」页导入用户自备的官方 DirectX 9.0c 组件后重试，或在游戏详情页尝试切换渲染后端、在游戏自带配置工具中调整渲染/兼容模式；也可导出诊断包进一步排查。",
+        actionLabelZh = "导出诊断包",
+        actionType = RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE,
+        matchedEvidence = abbreviateMiddle(scrubSensitivePaths(line), 400),
+    )
 
     private fun isRecoverableWglFallback(line: String): Boolean =
         line.contains("Couldn't create an OpenGL 4.4 context, trying fallback", ignoreCase = true) ||

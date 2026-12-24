@@ -112,7 +112,7 @@ object ArchiveExtractor {
         overwriteExisting: Boolean = false,
         preserveExistingPredicate: (String) -> Boolean = { false },
         symlinkCreator: (File, String) -> Unit = { linkFile, target ->
-            Files.createSymbolicLink(linkFile.toPath(), Path.of(target))
+            Files.createSymbolicLink(linkFile.toPath(), java.nio.file.Paths.get(target))
         },
     ) {
         val srcRoot = srcDir.toPath().toAbsolutePath().normalize()
@@ -450,7 +450,7 @@ object ArchiveExtractor {
         archiveFile: File,
         destDir: File,
         symlinkCreator: (File, String) -> Unit = { linkFile, target ->
-            Files.createSymbolicLink(linkFile.toPath(), Path.of(target))
+            Files.createSymbolicLink(linkFile.toPath(), java.nio.file.Paths.get(target))
         },
         skipEntry: (String) -> Boolean = { false },
     ) {

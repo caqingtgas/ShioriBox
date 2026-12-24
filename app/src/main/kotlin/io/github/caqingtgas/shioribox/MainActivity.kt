@@ -72,6 +72,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val importDirectX9Launcher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importUserDirectX9LocalFile(uri)
+        }
+    }
+
     private val importSaveZipLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -119,6 +127,7 @@ class MainActivity : ComponentActivity() {
                     windowSizeClass = windowSizeClass,
                     onPickGameDirectory = { ensureStorageAccessThenPickDirectory() },
                     onImportLocalRuntimePack = { importRuntimePackLauncher.launch(arrayOf("*/*")) },
+                    onImportUserDirectX9 = { importDirectX9Launcher.launch(arrayOf("*/*")) },
                     onPickSaveImportFile = { importSaveZipLauncher.launch(arrayOf("application/zip", "*/*")) },
                     onLaunchGame = { game ->
                         startActivity(VnGameActivity.createIntent(this, game.id))

@@ -19,6 +19,7 @@ import com.winlator.cmod.xserver.Window
 import com.winlator.cmod.xserver.WindowManager
 import com.winlator.cmod.xserver.XKeycode
 import com.winlator.cmod.xserver.XServer
+import io.github.caqingtgas.shioribox.core.dll.DirectX9DllValidator
 import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
 import io.github.caqingtgas.shioribox.core.doctor.CrashContext
 import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
@@ -73,6 +74,11 @@ internal data class DxvkStageSummary(
 internal data class RendererDllOverrides(
     val wineDllOverrides: String,
     val registryPatches: List<WineRegistryEntry>,
+)
+
+internal data class DetectedNativeDx9Dll(
+    val dllBaseName: String,
+    val file: File,
 )
 
 private data class DxvkFiles(val x64: Map<String, File> = emptyMap(), val x32: Map<String, File> = emptyMap()) {
@@ -133,6 +139,8 @@ class ShioriLaunchOrchestrator(
         private const val MAINTENANCE_SESSION_ACTIVE = "当前有游戏正在运行，请先退出后再维护底座"
         private const val CLEANUP_NOT_CONFIRMED = "无法确认旧 Wine 进程和服务端锁已释放，未清理套接字或离线修改注册表"
         private const val CDROM_MARKER = ".shiori_virtual_cdrom_e"
+        internal const val MANAGED_DX9_OVERRIDES_MARKER = ".shiori_managed_dx9_overrides"
+        private const val MAX_MANAGED_DX9_MARKER_BYTES = 16 * 1024L
         private var resetWarmOnExit = false
         private var warmServer: WarmWineServer? = null
         private var warmExpiry: ScheduledFuture<*>? = null
@@ -359,6 +367,42 @@ class ShioriLaunchOrchestrator(
         private fun isDxvk(renderer: RendererBackend): Boolean =
             renderer == RendererBackend.DXVK_MODERN || renderer == RendererBackend.DXVK_SAREK
 
+        internal fun detectUserNativeDirectX9Dlls(
+            gameDir: File,
+            workingDir: File,
+            syswow64Dir: File,
+            system32Dir: File,
+        ): List<DetectedNativeDx9Dll> {
+            val dirs = buildList {
+                add(syswow64Dir)
+                add(system32Dir)
+                add(workingDir)
+                val gameCanon = runCatching { gameDir.canonicalPath }.getOrDefault(gameDir.absolutePath)
+                val workCanon = runCatching { workingDir.canonicalPath }.getOrDefault(workingDir.absolutePath)
+                if (gameCanon != workCanon) {
+                    add(gameDir)
+                }
+            }
+            val seenPaths = hashSetOf<String>()
+            val detected = mutableListOf<DetectedNativeDx9Dll>()
+            for (dir in dirs) {
+                if (!Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+                for (file in dir.listFiles().orEmpty()) {
+                    if (!DirectX9DllValidator.isWhitelistedDllName(file.name)) continue
+                    if (!Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
+                    val validated = DirectX9DllValidator.validateNativeDll(file, file.name) ?: continue
+                    val absPath = file.absolutePath
+                    if (seenPaths.add(absPath)) {
+                        detected += DetectedNativeDx9Dll(
+                            dllBaseName = validated.dllBaseName,
+                            file = file,
+                        )
+                    }
+                }
+            }
+            return detected.sortedWith(compareBy({ it.dllBaseName }, { it.file.absolutePath }))
+        }
+
         /** Generate registry and environment modes from one effective backend decision. */
         internal fun buildRendererDllOverrides(
             renderer: RendererBackend,
@@ -366,10 +410,13 @@ class ShioriLaunchOrchestrator(
             candidates: List<HookDllCandidate>,
             disabledHookDlls: Set<String>,
             videoSafeMode: Boolean = false,
+            nativeDirectX9BaseNames: Set<String> = emptySet(),
+            previouslyManagedDirectX9BaseNames: Set<String> = emptySet(),
         ): RendererDllOverrides {
             val disabled = disabledHookDlls.mapTo(hashSetOf(), ::normalizedDllBase)
             val common = stagedDxvk.commonStagedDlls.mapTo(hashSetOf(), ::normalizedDllBase)
             val asymmetric = stagedDxvk.asymmetricStagedDlls.mapTo(hashSetOf(), ::normalizedDllBase)
+            val rendererDllBases = RENDERER_OVERRIDE_DLLS.mapTo(hashSetOf(), ::normalizedDllBase)
             val useDxvk = isDxvk(renderer)
             val enabledHooks = candidates.asSequence().filter { it.safeToAutoOverride && !it.blockedAsCoreSystem }
                 .map { normalizedDllBase(it.dllBaseName) }
@@ -404,6 +451,23 @@ class ShioriLaunchOrchestrator(
                     patches += WineRegistryEntry(DLL_OVERRIDE_SECTION, "*$name", "", RegValueType.DELETE)
                 }
             }
+            val activeNativeDx9 = nativeDirectX9BaseNames
+                .asSequence()
+                .map(::normalizedDllBase)
+                .filter { it.isNotBlank() && it !in disabled && it !in rendererDllBases }
+                .toSortedSet()
+            for (baseName in activeNativeDx9) {
+                modes[baseName] = "n,b"
+                patches += WineRegistryEntry(DLL_OVERRIDE_SECTION, baseName, "n,b")
+            }
+            val staleManagedDx9 = previouslyManagedDirectX9BaseNames
+                .asSequence()
+                .map(::normalizedDllBase)
+                .filter { it.isNotBlank() && it !in activeNativeDx9 && it !in rendererDllBases }
+                .toSortedSet()
+            for (baseName in staleManagedDx9) {
+                patches += WineRegistryEntry(DLL_OVERRIDE_SECTION, baseName, "", RegValueType.DELETE)
+            }
             if (videoSafeMode) {
                 modes["winegstreamer"] = ""
                 modes["mfplat"] = ""
@@ -412,6 +476,45 @@ class ShioriLaunchOrchestrator(
             val activeCandidates = candidates.filterNot { normalizedDllBase(it.dllBaseName) in disabled }
             val overrides = HookDllScanner.buildWineDllOverrides(candidates = activeCandidates, extraOverrides = modes)
             return RendererDllOverrides(overrides, patches)
+        }
+
+        internal fun readManagedDirectX9Overrides(prefixRoot: File, winePrefix: File): Set<String> {
+            val marker = File(winePrefix, MANAGED_DX9_OVERRIDES_MARKER)
+            if (runCatching { ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, marker) }.isFailure) {
+                return emptySet()
+            }
+            val path = marker.toPath()
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || marker.length() > MAX_MANAGED_DX9_MARKER_BYTES) {
+                return emptySet()
+            }
+            return runCatching {
+                marker.readText(Charsets.UTF_8)
+                    .lineSequence()
+                    .map(::normalizedDllBase)
+                    .filter { DirectX9DllValidator.isWhitelistedDllName("$it.dll") }
+                    .toSortedSet()
+            }.getOrDefault(emptySet())
+        }
+
+        internal fun writeManagedDirectX9Overrides(prefixRoot: File, winePrefix: File, activeBaseNames: Set<String>) {
+            val marker = File(winePrefix, MANAGED_DX9_OVERRIDES_MARKER)
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, marker)
+            val normalized = activeBaseNames
+                .asSequence()
+                .map(::normalizedDllBase)
+                .filter { DirectX9DllValidator.isWhitelistedDllName("$it.dll") }
+                .toSortedSet()
+            if (normalized.isEmpty()) {
+                if (Files.exists(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    Files.deleteIfExists(marker.toPath())
+                }
+            } else {
+                ArchiveExtractor.writeTextIfChangedNoFollow(
+                    rootDir = prefixRoot,
+                    target = marker,
+                    content = normalized.joinToString("\n") + "\n",
+                )
+            }
         }
 
         internal fun unityWindowSafeLaunchArgs(request: VnLaunchRequest): List<String> {
@@ -833,9 +936,27 @@ class ShioriLaunchOrchestrator(
                 }
             }
         }
+        val detectedNativeDx9 = detectUserNativeDirectX9Dlls(gameDirCanon, workingDir, syswow64Dir, system32Dir)
+        val nativeDx9BaseNames = detectedNativeDx9.mapTo(linkedSetOf()) { it.dllBaseName }
+        val disabledNormalized = request.disabledHookDlls.mapTo(hashSetOf(), ::normalizedDllBase)
+        val activeManagedDx9BaseNames = nativeDx9BaseNames
+            .asSequence()
+            .map(::normalizedDllBase)
+            .filter { it.isNotBlank() && it !in disabledNormalized }
+            .toSortedSet()
+        val previouslyManagedDx9 = readManagedDirectX9Overrides(prefixRoot, winePrefix)
+        if (detectedNativeDx9.isNotEmpty()) {
+            LauncherLogger.info(
+                logsDir,
+                "DirectX9",
+                "Detected user native DirectX 9.0c DLLs: ${nativeDx9BaseNames.sorted().joinToString(", ")} (${detectedNativeDx9.size} file(s))",
+            )
+        }
         val rendererOverrides = buildRendererDllOverrides(
             effectiveRenderer, dxvkFiles.summary, request.hookDllCandidates,
             request.disabledHookDlls, request.videoSafeMode,
+            nativeDirectX9BaseNames = nativeDx9BaseNames,
+            previouslyManagedDirectX9BaseNames = previouslyManagedDx9,
         )
         val signature = buildWarmServerSignature(
             request, useArm64Ec, effectiveLocale, effectiveRenderer, safeResolution, cdRomDir,
@@ -854,6 +975,7 @@ class ShioriLaunchOrchestrator(
                 }
                 cncDll?.let { add(warmRevision(it)) }
                 cncConfig?.let { add(warmRevision(it)) }
+                addAll(detectedNativeDx9.map { warmRevision(it.file) })
             },
         )
         val saved = synchronized(sessionStateLock) { warmServer.takeUnless { resetWarmOnExit } }
@@ -899,6 +1021,7 @@ class ShioriLaunchOrchestrator(
             ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, systemReg)
             val tReg = System.currentTimeMillis()
             WineRegistryPatcher.patchFile(userReg, userRegPatches + rendererOverrides.registryPatches)
+            writeManagedDirectX9Overrides(prefixRoot, winePrefix, activeManagedDx9BaseNames)
             val systemPatches = buildList {
                 addAll(CjkProfileGenerator.buildSystemRegPatches(effectiveLocale))
                 addAll(CjkProfileGenerator.buildOfflineServiceTrimPatches())
@@ -1158,6 +1281,7 @@ class ShioriLaunchOrchestrator(
         val winePrefixDir = container.winePrefix
 
         acquireSessionSlotOrThrow(logsDir, onStage)
+        var xServerRef: XServer? = null
         var xConnector: XConnectorEpoll? = null
         var shmConnector: XConnectorEpoll? = null
         var alsaConnector: XConnectorEpoll? = null
@@ -1177,6 +1301,7 @@ class ShioriLaunchOrchestrator(
                 runCatching { surfaceHost.attachXServer(null) }
                 surfaceAttached = false
             }
+            runCatching { xServerRef?.shutdownInputDispatcher() }
             // Stop both X11 and SHM before unmapping memory shared by the two connectors.
             val alsaStopped = runCatching { alsaConnector?.stop() ?: true }.getOrDefault(false)
             val xStopped = runCatching { xConnector?.stop() ?: true }.getOrDefault(false)
@@ -1276,6 +1401,7 @@ class ShioriLaunchOrchestrator(
             )
             val screenInfo = runCatching { ScreenInfo(prepared.safeResolution) }.getOrDefault(ScreenInfo(1280, 720))
             xServer = XServer(screenInfo)
+            xServerRef = xServer
             fun maybeRecordFirstVisibleWindow(window: Window) {
                 val started = launchStartNanos.get()
                 if (started == 0L || firstWindowMapMs.get() >= 0L) return
@@ -1774,6 +1900,7 @@ class ShioriLaunchOrchestrator(
                         terminatedByUser = userStopped,
                         detectedRegistryTool = registryHelper,
                         isRegistryHelper = registryToolLaunch,
+                        lastCanvasBlackRatio = lastCanvasSnapshot.get()?.blackRatio,
                     ),
                 )
                 onFinished(

@@ -510,6 +510,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun importUserDirectX9LocalFile(uri: Uri) {
+        if (!runtimeTaskBusy.compareAndSet(false, true)) return
+        _isMaintenanceBusy.value = true
+        viewModelScope.launch {
+            try {
+                runCatching {
+                    app.launchOrchestrator.withMaintenanceLock("DIRECTX9_IMPORT") {
+                        val res = runtimeManager.importUserDirectX9LocalFile(uri) { p ->
+                            _runtimeProgress.value = p
+                        }
+                        res.onSuccess { summary ->
+                            _messages.tryEmit(
+                                "已导入 ${summary.importedDllNames.size} 项原生 DirectX 9.0c 组件（共 ${summary.installedFileCount} 个文件），启动相关游戏时将自动启用",
+                            )
+                        }.onFailure { err ->
+                            _messages.tryEmit(
+                                "DirectX 9.0c 导入失败：${err.message ?: "请确认所选文件为微软官方安装包或有效 d3dx9 / d3dcompiler 组件"}",
+                            )
+                        }
+                    }
+                }.onFailure { err ->
+                    _messages.tryEmit("无法开始 DirectX 9.0c 导入：${err.message ?: "请先退出运行中的游戏"}")
+                }
+            } finally {
+                _runtimeProgress.value = null
+                _isMaintenanceBusy.value = false
+                refreshRuntimeStatus()
+                runtimeTaskBusy.set(false)
+            }
+        }
+    }
+
+    fun clearUserDirectX9Dlls() {
+        if (!runtimeTaskBusy.compareAndSet(false, true)) return
+        _isMaintenanceBusy.value = true
+        viewModelScope.launch {
+            try {
+                runCatching {
+                    app.launchOrchestrator.withMaintenanceLock("DIRECTX9_CLEAR") {
+                        val res = runtimeManager.clearUserDirectX9Dlls { p ->
+                            _runtimeProgress.value = p
+                        }
+                        res.onSuccess { removed ->
+                            if (removed > 0) {
+                                _messages.tryEmit("已清除 $removed 个用户导入的 DirectX 9.0c 文件，已恢复 Wine 内置库")
+                            } else {
+                                _messages.tryEmit("当前未导入自定义 DirectX 9.0c 组件")
+                            }
+                        }.onFailure { err ->
+                            _messages.tryEmit("恢复 Wine 内置库失败：${err.message ?: "未知错误"}")
+                        }
+                    }
+                }.onFailure { err ->
+                    _messages.tryEmit("无法开始 DirectX 9.0c 清理：${err.message ?: "请先退出运行中的游戏"}")
+                }
+            } finally {
+                _runtimeProgress.value = null
+                _isMaintenanceBusy.value = false
+                refreshRuntimeStatus()
+                runtimeTaskBusy.set(false)
+            }
+        }
+    }
+
     fun openSaveManager(game: GameEntryEntity) {
         val token = saveDialogTokenCounter.incrementAndGet()
         _saveDialog.value = SaveDialogState(game = game, locations = emptyList(), isBusy = true)

@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.10"><img src="https://img.shields.io/badge/Release-v0.2.10-5B8DEF.svg?style=flat-square" alt="Release: v0.2.10" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.11"><img src="https://img.shields.io/badge/Release-v0.2.11-5B8DEF.svg?style=flat-square" alt="Release: v0.2.11" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.10`（真机实证驱动诊断精准度与只读可观测性增强版 · 待真机覆写验真）**  
-> 本版基于 `v0.2.9` 手机真机 5 局自动回传闭环实证（已确认先 `-k15` 退服零崩落盘与 Android 16 `/proc` 放行），在严守核心启停与 Unity 启动参数不变量前提下落地四项精准改进：1）**`CrashDoctorEngine` 4 项修复**：批处理注册表工具免受 GBK `U+FFFD` 误判 `locale-or-path`（保留真实失败告警）、`zink-device-lost` 突破 15s 早退窗口并抑制重复 `graphics-init`、新增 `d3dcompiler-shader-error` 规则及过滤常规 WoW64 `init_peb` 启动提示；2）**非桌面 Z 序合绘截帧与退前抓帧**：`GLRenderer` 软件兜底按 Z 序合绘并排除桌面壳窗口，`VnGameActivity` 于 `Surface` 卸载前有界缓存退出帧（140ms 预算）；3）**全链路只读可观测性增强**：新增可见窗口口径 `firstWindowMapMs` 与 `5s/15s/30s/60s` + `firstWin+2s` 心跳、`/proc/<pid>/io` 与 `/proc/<pid>/fd` 只读探针、`main,system,crash` 多缓冲流式 `logcat` 尾读、第三方 `Software\*` 脱敏节名及 `prefixGenerationAtExit` 跨局防混校验；4）**安全边界与质量门禁**：Release 运行入口硬关闭、无调试深链、无私域地址与令牌、原生 `.so` 路径脱敏（`-ffile-prefix-map` + `--strip-debug`）；服务端全量单元测试 **198/198 通过**（`:core-vn` 64 + `:core-runtime` 95 + `:app` 39）、双包 9/9 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、Release APK 全量 571 条目通过零私域/零令牌/零深链/零宿主路径核验。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.11`（Unity/ARM64EC 默认虚拟桌面、异步 X11 输入防 ANR 与合规本地 DirectX 9.0c 导入版 · 待真机覆写验真）**  
+> 本版基于 `v0.2.10` 手机真机实测成果（已验证 64 位 Unity 2021 + ARM64EC + FEXCore + DXVK 在虚拟桌面下正常出画游玩，以及退前截帧、多缓冲 `logcat`、`HotIo`、`ApplicationExitInfo` ANR 捕获与第三方 `Software\*` 节名探针全通）落地三项关键演进：1）**Unity / ARM64EC 默认开启虚拟桌面**：`AdrenoPresetRouter` 与旧库一次性无损迁移自动为 Unity 与 ARM64EC 作品默认开启虚拟桌面（尊重后续手动关闭，32 位 WoW64 保持默认关闭）；2）**全链路异步输入根治 ANR 与头尾双保堆栈**：`XServer` 全部键鼠输入离主线程经 256 容量有界单线程队列异步派发，原生 `xconnector_epoll.c` 启用 `SO_SNDTIMEO = 1000ms` + `MSG_NOSIGNAL` 写保护并异步断开僵死客户端；`AppCrashTracker` 升级头 44 KiB + 尾 20 KiB 双保 ANR 堆栈采集，同时在黑屏主动退出时静默留存 `d3dcompiler-shader-error` 诊断摘要；3）**D1 合规用户自备 DirectX 9.0c 本地导入与自动 `=n,b` 覆写**：代码仓与 APK 零内置微软专有二进制，支持「底座」页本地导入用户自备 `.dll`/`.zip`/`.cab`/官方 `directx_Jun2010_redist.exe`（`cabextract` 纯被动非执行解包 + 白名单与 PE32/PE64 校验分流至 `syswow64`/`system32`），启动自动追加原生 `=n,b` 覆写并支持一键无损清理还原。服务端全量单元测试 **224/224 通过**（`:core-vn` 70 + `:core-runtime` 110 + `:app` 44）、NDK 重编 `libwinlator.so` 后双包 9/9 ARM64 `.so` 满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、DEX 零 API 34 `Path.of`；Release 运行入口硬关闭、无调试深链、无私域地址与令牌、原生 `.so` 路径脱敏（Release APK 571 条目核验通过）。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

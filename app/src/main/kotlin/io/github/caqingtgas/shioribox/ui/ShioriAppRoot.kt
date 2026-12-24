@@ -81,6 +81,7 @@ fun ShioriAppRoot(
     windowSizeClass: WindowSizeClass,
     onPickGameDirectory: () -> Unit,
     onImportLocalRuntimePack: () -> Unit,
+    onImportUserDirectX9: () -> Unit,
     onPickSaveImportFile: () -> Unit,
     onLaunchGame: (GameEntryEntity) -> Unit,
     onOpenOfficialVcRedist: () -> Unit,
@@ -243,6 +244,9 @@ fun ShioriAppRoot(
                             onReinitializePrefix = viewModel::reinitializePrefix,
                             onImportLocalPack = onImportLocalRuntimePack,
                             onOpenOfficialVcRedist = onOpenOfficialVcRedist,
+                            onImportUserDirectX9 = onImportUserDirectX9,
+                            onClearUserDirectX9 = viewModel::clearUserDirectX9Dlls,
+                            isBusy = isMaintenanceBusy || runtimeProgress != null,
                         )
                     }
 
