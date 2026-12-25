@@ -1,16 +1,58 @@
 {
   "schemaVersion": 1,
-  "rulesVersion": 2026122501,
+  "rulesVersion": 2026122502,
   "minAppVersionCode": 21,
-  "publishedAtUtc": "2026-12-25T12:30:00Z",
-  "notesZh": "ShioriBox v0.3.0 初始云端兼容规则基线（零行为覆写，验证 ECDSA P-256 验签与热更管线）。",
+  "publishedAtUtc": "2026-12-25T16:00:00Z",
+  "notesZh": "v0.3.0 首条实战热更：为 32 位 WoW64 + DXVK 注入 2048 MiB 显存上限与 D3D9 内存/帧率收敛，为 SystemNNN 外部启动器补齐 cnc-ddraw 默认路由，并细化 DXVK 显存分配失败诊断。",
   "runtimeCatalogOverrides": [],
   "engineFingerprints": [],
   "chromiumEngineIds": [],
   "packerSectionNames": [],
-  "presetRules": [],
-  "launchEnvPolicies": [],
+  "presetRules": [
+    {
+      "ruleId": "systemnnn-default-cnc-ddraw",
+      "engineIds": [
+        "systemnnn"
+      ],
+      "requiresD3d9": false,
+      "requiresD3d11": false,
+      "renderer": "CNC_DDRAW",
+      "noteZh": "SystemNNN 2D 引擎及其外部启动器默认使用 cnc-ddraw 托管渲染。"
+    }
+  ],
+  "launchEnvPolicies": [
+    {
+      "policyId": "wow64-dxvk-32bit-vmem-tuning",
+      "renderers": [
+        "DXVK_MODERN",
+        "DXVK_SAREK"
+      ],
+      "useArm64Ec": false,
+      "setEnv": {
+        "WRAPPER_VMEM_MAX_SIZE": "2048",
+        "DXVK_CONFIG": "d3d9.maxAvailableMemory = 2048; d3d9.textureMemory = 64; dxvk.numCompilerThreads = 2; d3d9.presentInterval = 1"
+      },
+      "unsetEnv": []
+    }
+  ],
   "cncDdrawDefaults": {},
   "cncDdrawSectionOverrides": {},
-  "crashDoctorRules": []
+  "crashDoctorRules": [
+    {
+      "ruleId": "dxvk-memory-alloc-failed",
+      "severity": "HIGH",
+      "titleZh": "DXVK 显存分配失败导致渲染中断",
+      "explanationZh": "DXVK 申请 Vulkan 显存失败（与 32 位指针越界不同）。请确认已拉取最新云端兼容规则；若仍闪退，可在游戏详情页尝试改用 DXVK 1.11.1 Sarek，或导出诊断包进一步排查。",
+      "actionLabelZh": "导出诊断包",
+      "actionType": "EXPORT_DIAGNOSTIC_BUNDLE",
+      "containsAll": [
+        "DxvkMemoryAllocator: Memory allocation failed"
+      ],
+      "containsAny": [],
+      "exitCodeNonZeroOnly": true,
+      "suppressRuleIds": [
+        "graphics-init"
+      ]
+    }
+  ]
 }

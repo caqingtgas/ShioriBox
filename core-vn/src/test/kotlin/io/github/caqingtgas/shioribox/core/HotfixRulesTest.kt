@@ -140,8 +140,42 @@ class HotfixRulesTest {
         assertTrue(valid is RulesVerifyResult.Valid, "Expected Valid but got $valid")
         val parsed = (valid as RulesVerifyResult.Valid).bundle
         assertEquals(HotfixRulesConstants.SUPPORTED_SCHEMA_VERSION, parsed.schemaVersion)
-        assertEquals(HotfixRulesConstants.BUILTIN_RULES_VERSION, parsed.rulesVersion)
+        assertTrue(
+            parsed.rulesVersion >= HotfixRulesConstants.BUILTIN_RULES_VERSION,
+            "Expected rulesVersion >= ${HotfixRulesConstants.BUILTIN_RULES_VERSION} but got ${parsed.rulesVersion}",
+        )
         assertEquals(21, parsed.minAppVersionCode)
+
+        // Verify live #2026122502 rules behavior (systemnnn stub -> CNC_DDRAW, DXVK alloc failure -> dxvk-memory-alloc-failed).
+        val systemNnnStubPreset = AdrenoPresetRouter.recommendPreset(
+            engine = EngineMatch("systemnnn", "SystemNNN", 80, emptyList(), GameLocale.JA_JP, RendererBackend.WINED3D),
+            pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, usesDirectDraw = false, usesDirect3d9 = false, usesDirect3d11 = false),
+            gpuRenderer = "Adreno (TM) 740",
+            hotfixRules = parsed,
+        )
+        assertEquals(RendererBackend.CNC_DDRAW, systemNnnStubPreset.renderer)
+
+        val systemNnnD3d9Preset = AdrenoPresetRouter.recommendPreset(
+            engine = EngineMatch("systemnnn", "SystemNNN", 80, emptyList(), GameLocale.JA_JP, RendererBackend.WINED3D),
+            pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, usesDirectDraw = false, usesDirect3d9 = true, usesDirect3d11 = false),
+            gpuRenderer = "Adreno (TM) 740",
+            hotfixRules = parsed,
+        )
+        assertEquals(RendererBackend.DXVK_MODERN, systemNnnD3d9Preset.renderer)
+
+        val dxvkAllocFindings = CrashDoctorEngine.diagnose(
+            logText = "[22:45:37.791] err:   DxvkMemoryAllocator: Memory allocation failed\n[22:45:37.802] terminate called after throwing an instance of 'dxvk::DxvkError'",
+            context = CrashContext(
+                exitCode = 137,
+                runDurationMs = 17_000L,
+                activeLocale = GameLocale.ZH_CN,
+                wineRuntime = WineRuntimeMode.WOW64_BOX64,
+                renderer = RendererBackend.DXVK_MODERN,
+                videoSafeMode = false,
+            ),
+            hotfixRules = parsed,
+        )
+        assertEquals(listOf("dxvk-memory-alloc-failed"), dxvkAllocFindings.map { it.ruleId })
 
         // App version below minAppVersionCode must be rejected even with a valid signature.
         val tooOldApp = HotfixRulesVerifier.parseAndValidate(

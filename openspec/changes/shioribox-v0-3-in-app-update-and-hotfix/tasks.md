@@ -17,12 +17,12 @@
 - [x] 4.1 落实持久化 Release Keystore 与 ECDSA P-256 规则签名私钥出仓隔离（目录 `700` / 私钥 `400`）+ GitHub Secrets 配置与公开指纹锁定（APK 证书 SHA-256 `c58487e4...`、规则公钥 SPKI SHA-256 `ec8e80f8...`），CI/发布脚本强制 `zipalign -f -P 16 4` 先于 `apksigner sign`、`apksigner verify` v2+v3 与 `openssl dgst -sha256 -verify` 双验签均 `Verified OK`，扫描 APK 零私钥/凭据且 9/9 ARM64 `.so` 通过 16 KiB / `GNU_RELRO` 与全 DEX 零 `Path.of` 校验
 - [x] 4.2 单路限内存跑通三模块全量单元测试 **265/265**（`:core-vn` 78 + `:core-runtime` 127 + `:app` 60）与 `:app:assembleRelease`/`:app:lintVitalRelease`，完成跨模型独立只读复核闭环（1 轮主审 + 1 次定向复验），并同步更新 `README.md`、`docs/意图与产品蓝图.md`、`docs/路线图与里程碑.md`、`CONTRIBUTING.md`（核验 `THIRD_PARTY_NOTICES.md` 13 项与 §4 口径完整对齐）
 
-## 5. 真机实测验收清单（含承接原 `v0.2.9` 未验项 `5.2` / `5.3` · 待真机实测通过后再归档）
-- [ ] 5.1 在骁龙 8s Gen 3 / Android 16 实测手机完成从旧 `.debug` 包向 `v0.3.0` 正式包 `io.github.caqingtgas.shioribox` 的并行迁移（验证 `.vnsave.zip` 存档与 `.shioripack` 底座无损复用），并实测默认未配对态三零零外联与既有 64 位 Unity / 32 位作品回归
-- [ ] 5.2 实测双轨应用内更新全链路：验证启动静默检查（`ETag 304` + `6h` 冷却）、手动检查触发 APK 下载/取消/四重校验后经系统原生安装器覆盖升级，以及云端规则包 ECDSA P-256 验签热更生效与模拟坏包 2 次崩溃熔断回滚
-- [ ] 5.3 [承接原 `shioribox-v0-2-9-debug-telemetry` 5.2] 实测设置页「高级/诊断」显式一次配对（粘贴配对串 → 确认域名与脱敏口令 → `/v1/healthz` 200 落盘 → 一键解绑）、游玩中悬浮胶囊一键手动上报、以及断网/关服场景零卡顿退服与恢复联网自动补传（含本地手动导出 ZIP 兜底）
-- [ ] 5.4 [承接原 `shioribox-v0-2-9-debug-telemetry` 5.3] 确认正常日用安卓平板实机宽屏布局、更新交互与跨端存档体验（若归档时仍缺实体平板，须如实保留待平板真机验真标记，绝不标成已完成）
+## 5. 真机实测验收清单（含承接原 `v0.2.9` 未验项 `5.2` / `5.3` · 首批 7 局主干已验，余项待补验暂不归档）
+- [ ] 5.1 [2026-12-25 首批 7 局手机真机部分验真：已确认正式签名包 `io.github.caqingtgas.shioribox` 顺利安装、`WRAPPER_DISABLE_PLACED=0` 解除 32 位 DXVK 高地址溢出出画（800 帧，约 5 秒于 153 MiB 处遇 4 MiB 分配失败正待热更定因）及 `cnc-ddraw` 托管 `renderer=gdi` 彻底消除黑屏出画（7,100 帧）；余项待补验] 在骁龙 8s Gen 3 / Android 16 实测手机补验默认未配对态三零零外联、360dp 窄屏目视及 64 位 Unity 回归
+- [ ] 5.2 [待真机实测] 实测双轨应用内更新全链路：验证启动静默检查（`ETag 304` + `6h` 冷却）、跨版 App 内一键下载/取消/四重校验并经系统原生安装器覆盖升级，以及云端规则包 ECDSA P-256 验签热更拉取生效、一键恢复内置与模拟坏包 2 次崩溃熔断回滚
+- [ ] 5.3 [2026-12-25 首批 7 局手机真机部分验真：已确认设置页「高级/诊断」常驻显式剪贴板一次配对成功并完成 7 份完整 5 维自动诊断回传（D7 等价原 Debug）；余项承接原 `shioribox-v0-2-9-debug-telemetry` 5.2 待补验] 补验一键解绑清空、游玩中悬浮胶囊一键手动上报，以及断网/关服场景零卡顿退服与恢复联网队列自动补传（含本地手动导出 ZIP 兜底）
+- [ ] 5.4 [承接原 `shioribox-v0-2-9-debug-telemetry` 5.3 · 待实体平板补验] 确认正常日用安卓平板实机宽屏布局、更新交互与跨端存档体验（若归档时仍缺实体平板，须如实保留待平板真机验真标记，绝不标成已完成）
 
 ## Workflow follow-up
-- `v0.3.0` 正式签名包通过手机真机验收并由用户确认后，按 `ADR-002` 阶段 B 触发旧临时 APK 分发清单与历史 `.debug` 预览包退场清理（永久保留个人自建诊断收件服务与离线黄金底座 `.shioripack`）。
-- 验收闭环后同步本变更增量规格至 `openspec/specs/` 并归档至 `openspec/changes/archive/`。
+- `ADR-002` 阶段 B 退场清理已于 2026-12-25 获用户批准执行（下线临时 APK 分发清单与历史 `.debug` 预览包，永久保留个人自建诊断收件服务与离线黄金底座 `.shioripack`）。
+- 真机余项验收闭环后同步本变更增量规格至 `openspec/specs/` 并归档至 `openspec/changes/archive/`。

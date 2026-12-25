@@ -10,7 +10,9 @@ import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.rules.HotfixLaunchEnvPolicy
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesVerifier
 import io.github.caqingtgas.shioribox.core.rules.HotfixRuntimeComponentOverride
+import io.github.caqingtgas.shioribox.core.rules.RulesVerifyResult
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -576,5 +578,101 @@ class HotfixRuntimePolicyTest {
         val status = manager.getStatus()
         assertTrue("noto-sans-cjk" in status.installedIds)
         assertFalse("Hotfix-verified component must not be flagged unverified", "noto-sans-cjk" in status.unverifiedCustomIds)
+    }
+
+    @Test
+    fun repositoryRulesBundleInjects32BitDxvkTuningWithoutAffectingArm64EcOrZink() {
+        var dir: File? = File(System.getProperty("user.dir")).canonicalFile
+        var rulesDir: File? = null
+        while (dir != null) {
+            val candidate = File(dir, "rules/v1")
+            if (File(candidate, "rules-bundle.json").isFile) {
+                rulesDir = candidate
+                break
+            }
+            dir = dir.parentFile
+        }
+        val located = requireNotNull(rulesDir) { "Could not locate rules/v1 from ${System.getProperty("user.dir")}" }
+        val rawBytes = File(located, "rules-bundle.json").readBytes()
+        val sigB64 = File(located, "rules-bundle.json.sig").readText(Charsets.UTF_8)
+
+        val result = HotfixRulesVerifier.parseAndValidate(
+            rawJsonBytes = rawBytes,
+            signatureBase64 = sigB64,
+            appVersionCode = 21,
+        )
+        assertTrue("Expected repository rules-bundle.json to validate, got $result", result is RulesVerifyResult.Valid)
+        val bundle = (result as RulesVerifyResult.Valid).bundle
+
+        fun baseEnv(): MutableMap<String, String> = linkedMapOf(
+            "WRAPPER_DISABLE_PLACED" to "0",
+            "WRAPPER_LOG_LEVEL" to "info,error",
+            "WRAPPER_EXTENSION_BLACKLIST" to "VK_EXT_swapchain_maintenance1;VK_KHR_present_id",
+            "WRAPPER_RESOURCE_TYPE" to "auto",
+        )
+
+        // 1. 32-bit WoW64 + DXVK_MODERN receives 2048 MiB VRAM cap and DXVK_CONFIG tuning.
+        val dxvkModernEnv = baseEnv()
+        val modernApplied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
+            env = dxvkModernEnv,
+            renderer = RendererBackend.DXVK_MODERN,
+            useArm64Ec = false,
+            engineId = "ai6win",
+            gpuGeneration = AdrenoGeneration.ADRENO_7XX_TURNIP,
+            policies = bundle.launchEnvPolicies,
+        )
+        assertEquals(listOf("wow64-dxvk-32bit-vmem-tuning"), modernApplied)
+        assertEquals("2048", dxvkModernEnv["WRAPPER_VMEM_MAX_SIZE"])
+        assertEquals(
+            "d3d9.maxAvailableMemory = 2048; d3d9.textureMemory = 64; dxvk.numCompilerThreads = 2; d3d9.presentInterval = 1",
+            dxvkModernEnv["DXVK_CONFIG"],
+        )
+        assertEquals("0", dxvkModernEnv["WRAPPER_DISABLE_PLACED"])
+        assertEquals("info,error", dxvkModernEnv["WRAPPER_LOG_LEVEL"])
+        assertEquals("VK_EXT_swapchain_maintenance1;VK_KHR_present_id", dxvkModernEnv["WRAPPER_EXTENSION_BLACKLIST"])
+        assertEquals("auto", dxvkModernEnv["WRAPPER_RESOURCE_TYPE"])
+
+        // 2. 32-bit WoW64 + DXVK_SAREK also receives the tuning.
+        val dxvkSarekEnv = baseEnv()
+        val sarekApplied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
+            env = dxvkSarekEnv,
+            renderer = RendererBackend.DXVK_SAREK,
+            useArm64Ec = false,
+            engineId = "ai6win",
+            gpuGeneration = AdrenoGeneration.ADRENO_6XX,
+            policies = bundle.launchEnvPolicies,
+        )
+        assertEquals(listOf("wow64-dxvk-32bit-vmem-tuning"), sarekApplied)
+        assertEquals("2048", dxvkSarekEnv["WRAPPER_VMEM_MAX_SIZE"])
+
+        // 3. 64-bit ARM64EC + DXVK_MODERN (Unity) must remain untouched.
+        val arm64EcEnv = baseEnv()
+        val arm64Applied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
+            env = arm64EcEnv,
+            renderer = RendererBackend.DXVK_MODERN,
+            useArm64Ec = true,
+            engineId = "unity",
+            gpuGeneration = AdrenoGeneration.ADRENO_7XX_TURNIP,
+            policies = bundle.launchEnvPolicies,
+        )
+        assertTrue(arm64Applied.isEmpty())
+        assertFalse("WRAPPER_VMEM_MAX_SIZE" in arm64EcEnv)
+        assertFalse("DXVK_CONFIG" in arm64EcEnv)
+
+        // 4. WINED3D (Zink) and CNC_DDRAW must remain untouched.
+        for (otherRenderer in listOf(RendererBackend.WINED3D, RendererBackend.CNC_DDRAW)) {
+            val otherEnv = baseEnv()
+            val otherApplied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
+                env = otherEnv,
+                renderer = otherRenderer,
+                useArm64Ec = false,
+                engineId = "systemnnn",
+                gpuGeneration = AdrenoGeneration.ADRENO_7XX_TURNIP,
+                policies = bundle.launchEnvPolicies,
+            )
+            assertTrue("Expected no policy for $otherRenderer", otherApplied.isEmpty())
+            assertFalse("WRAPPER_VMEM_MAX_SIZE" in otherEnv)
+            assertFalse("DXVK_CONFIG" in otherEnv)
+        }
     }
 }
