@@ -3,6 +3,7 @@ package io.github.caqingtgas.shioribox
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -10,7 +11,6 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
 import android.widget.Toast
-import android.graphics.Color as AndroidColor
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -25,13 +25,14 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import io.github.caqingtgas.shioribox.diag.DebugTelemetryDeepLinkParser
-import io.github.caqingtgas.shioribox.diag.DeepLinkParseResult
 import io.github.caqingtgas.shioribox.ui.MainViewModel
 import io.github.caqingtgas.shioribox.ui.ShioriAppRoot
 import io.github.caqingtgas.shioribox.ui.game.VnGameActivity
 import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
 import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
+import io.github.caqingtgas.shioribox.update.AppUpdateInstaller
+import io.github.caqingtgas.shioribox.update.ReleaseManifest
+import io.github.caqingtgas.shioribox.update.UpdateInstallPrecheckResult
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -45,6 +46,19 @@ class MainActivity : ComponentActivity() {
             pickGameDirectoryLauncher.launch(null)
         } else {
             Toast.makeText(this, "需要存储读取权限以访问本地 PC 游戏目录", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private val requestUnknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        if (!viewModel.hasPendingInstallAfterPermission()) return@registerForActivityResult
+        val granted = AppUpdateInstaller.canRequestPackageInstalls(this)
+        val pending = viewModel.consumePendingInstallAfterPermission(permissionGranted = granted)
+        if (pending != null) {
+            launchApkInstaller(pending.apkFile, pending.manifest)
+        } else if (!granted) {
+            Toast.makeText(this, "尚未授予安装未知应用权限，可在授权后重新点击立即安装", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -84,9 +98,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null) {
-            handleTelemetryDeepLink(intent)
-        }
 
         setContent {
             val settings by viewModel.settings.collectAsState()
@@ -131,30 +142,66 @@ class MainActivity : ComponentActivity() {
                         runCatching { startActivity(intent) }
                     },
                     onShareFile = { file, mime -> shareLocalFile(file, mime) },
+                    onInstallUpdateApk = { apk, manifest -> launchApkInstaller(apk, manifest) },
                 )
             }
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleTelemetryDeepLink(intent)
+        (application as ShioriBoxApplication).markStartupHealthy()
     }
 
     override fun onResume() {
         super.onResume()
         viewModel.refreshRuntimeStatus()
+        if (viewModel.hasPendingInstallAfterPermission() && AppUpdateInstaller.canRequestPackageInstalls(this)) {
+            val pending = viewModel.consumePendingInstallAfterPermission(permissionGranted = true)
+            if (pending != null) {
+                launchApkInstaller(pending.apkFile, pending.manifest)
+            }
+        }
     }
 
-    private fun handleTelemetryDeepLink(intent: Intent?) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
-        when (val result = DebugTelemetryDeepLinkParser.parse(intent)) {
-            DeepLinkParseResult.NotTelemetryLink -> Unit
-            is DeepLinkParseResult.Valid -> viewModel.proposeTelemetryDeepLink(result.pending)
-            is DeepLinkParseResult.Invalid -> {
-                Toast.makeText(this, "诊断配置链接无效：${result.reasonZh}", Toast.LENGTH_LONG).show()
+    private fun launchApkInstaller(apkFile: File, manifest: ReleaseManifest) {
+        if (!viewModel.isCurrentUpdateTarget(manifest)) {
+            Toast.makeText(this, "更新清单已刷新，请安装最新版本", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!apkFile.isFile) {
+            Toast.makeText(this, "安装包文件不存在，请重新下载", Toast.LENGTH_LONG).show()
+            return
+        }
+        val precheck = AppUpdateInstaller.precheckApkArchive(
+            context = this,
+            apkFile = apkFile,
+            currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
+            manifestExpectedCertSha256 = manifest.signingCertSha256,
+            expectedVersionCode = manifest.versionCode.toLong(),
+            expectedApkSha256 = manifest.apkSha256,
+        )
+        if (precheck is UpdateInstallPrecheckResult.Rejected) {
+            Toast.makeText(this, "安装包安全校验未通过：${precheck.reasonZh}", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!AppUpdateInstaller.canRequestPackageInstalls(this)) {
+            viewModel.markPendingInstallAfterPermission(apkFile, manifest)
+            Toast.makeText(this, "请开启“允许安装未知应用”，授权后返回自动更新", Toast.LENGTH_LONG).show()
+            runCatching {
+                requestUnknownSourcesLauncher.launch(
+                    AppUpdateInstaller.createUnknownSourcesSettingsIntent(packageName),
+                )
+            }.onFailure { err ->
+                viewModel.consumePendingInstallAfterPermission(permissionGranted = false)
+                Toast.makeText(this, "无法打开安装授权页面：${err.message}", Toast.LENGTH_LONG).show()
             }
+            return
+        }
+        if (!viewModel.isCurrentUpdateTarget(manifest)) {
+            Toast.makeText(this, "更新清单已刷新，请安装最新版本", Toast.LENGTH_LONG).show()
+            return
+        }
+        runCatching {
+            startActivity(AppUpdateInstaller.createInstallIntent(this, apkFile))
+        }.onFailure { err ->
+            Toast.makeText(this, "拉起系统安装器失败：${err.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -194,11 +241,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * Strictly validates that the picked SAF tree belongs to Android's local external storage
-     * provider and resolves canonically within the expected storage volume. Cloud / virtual
-     * providers cannot be directly executed by Bionic Wine and return a clear Chinese error.
-     */
     private fun resolveValidatedLocalTreeUri(treeUri: Uri): Result<File> = runCatching {
         if (treeUri.authority != EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY) {
             error("暂不支持网盘或虚拟文档来源，请在本机「内部存储」或标准 SD 卡中选择游戏文件夹")

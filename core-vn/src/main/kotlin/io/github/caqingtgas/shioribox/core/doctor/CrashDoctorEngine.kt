@@ -3,6 +3,8 @@ package io.github.caqingtgas.shioribox.core.doctor
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 
 object CrashDoctorEngine {
     // Keep the original 4 Ki-character head window and an equally sized tail on oversized lines.
@@ -38,7 +40,12 @@ object CrashDoctorEngine {
     private val vk32BitPointerOverflow = Regex("""(?i)\b(?:wine_vkMapMemory2KHR|vkMapMemory2(?:KHR)?)\b[^\r\n]{0,160}\bdoes not fit 32-bit pointer\b""")
     private val dxvkMappingOom = Regex("""(?i)\bDxvkMemoryAllocator:\s*Mapping memory failed with VK_ERROR_OUT_OF_HOST_MEMORY\b""")
 
-    fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
+    @JvmOverloads
+    fun diagnose(
+        logText: String,
+        context: CrashContext,
+        hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
+    ): List<DiagnosticFinding> {
         // Match against bounded text, but redact the original line before clipping displayed evidence.
         fun firstEvidence(matches: (String) -> Boolean): String? = logText.lineSequence().firstOrNull {
             val bounded = abbreviateMiddle(it, LINE_SCAN_LIMIT)
@@ -295,6 +302,58 @@ object CrashDoctorEngine {
             find("missing-import-dll", DiagnosisSeverity.HIGH, "缺少游戏依赖的 DLL",
                 "程序启动时没找到一个依赖库。先确认游戏文件齐全，再用脱敏日志核对缺失项。",
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+        }
+        val extraDoctorRules = hotfixRules?.crashDoctorRules.orEmpty()
+        if (extraDoctorRules.isNotEmpty()) {
+            val nonCommentLines = logText.lineSequence()
+                .filter { it.isNotBlank() && !it.trimStart().startsWith("#") }
+                .map { raw -> raw to abbreviateMiddle(raw, LINE_SCAN_LIMIT) }
+                .toList()
+            for (rule in extraDoctorRules) {
+                if (rule.exitCodeNonZeroOnly && context.exitCode == 0) continue
+                if (rule.ruleId.isBlank() || rule.titleZh.isBlank() ||
+                    rule.explanationZh.isBlank() || rule.actionLabelZh.isBlank()
+                ) {
+                    continue
+                }
+                val allTokens = rule.containsAll.filter { it.isNotBlank() }
+                val anyTokens = rule.containsAny.filter { it.isNotBlank() }
+                if (allTokens.isEmpty() && anyTokens.isEmpty()) continue
+                val allMatched = allTokens.all { token ->
+                    nonCommentLines.any { (_, bounded) -> bounded.contains(token, ignoreCase = true) }
+                }
+                if (!allMatched) continue
+                val anyMatched = anyTokens.isEmpty() || anyTokens.any { token ->
+                    nonCommentLines.any { (_, bounded) -> bounded.contains(token, ignoreCase = true) }
+                }
+                if (!anyMatched) continue
+                val evidenceLine = nonCommentLines.firstOrNull { (_, bounded) ->
+                    allTokens.all { bounded.contains(it, ignoreCase = true) } &&
+                        (anyTokens.isEmpty() || anyTokens.any { bounded.contains(it, ignoreCase = true) })
+                }?.first
+                    ?: nonCommentLines.firstOrNull { (_, bounded) ->
+                        anyTokens.any { bounded.contains(it, ignoreCase = true) }
+                    }?.first
+                    ?: nonCommentLines.firstOrNull { (_, bounded) ->
+                        allTokens.firstOrNull()?.let { bounded.contains(it, ignoreCase = true) } == true
+                    }?.first
+                    ?: continue
+                if (rule.suppressRuleIds.isNotEmpty()) {
+                    val suppressSet = rule.suppressRuleIds.toSet()
+                    findings.removeAll { it.ruleId in suppressSet }
+                }
+                if (findings.none { it.ruleId == rule.ruleId }) {
+                    find(
+                        id = rule.ruleId,
+                        severity = rule.severity,
+                        title = rule.titleZh,
+                        explanation = rule.explanationZh,
+                        label = rule.actionLabelZh,
+                        action = rule.actionType,
+                        line = evidenceLine,
+                    )
+                }
+            }
         }
         if (findings.isEmpty() && (earlyAbort || (regToolFailed && context.exitCode != 0))) {
             if (regToolCleanRun) {

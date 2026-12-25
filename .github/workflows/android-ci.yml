@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+env:
+  OFFICIAL_SIGNING_CERT_SHA256: "c58487e413d555e1bc4402b936f1cce894fb263f5c622df0a8694f9b359d1797"
+  OFFICIAL_RULES_P256_PUBKEY_SPKI_B64: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMi27ly7a3Y69Hc3SCU5QBHBEe3b1XdfDUkh+2D4ZskKYvCIEag61S69xRD6EUKR9iflQ0fMJGIjrVoZO6LwRIg=="
+
 concurrency:
   group: shioribox-ci-${{ github.sha }}
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -77,36 +81,46 @@ jobs:
         if: steps.dedup.outputs.skip != 'true'
         run: ./gradlew :app:assembleDebug :app:assembleRelease :app:lintVitalRelease --no-daemon --max-workers=2 --stacktrace
 
-      - name: Verify APK structure, 16 KiB ELF alignment & third-party notices
+      - name: Verify APK structure, 16 KiB ELF alignment, zero Path.of & third-party notices
         if: steps.dedup.outputs.skip != 'true'
         run: |
           python3 - <<'PY'
-          import os, pathlib, subprocess, tempfile, zipfile
+          import json, os, pathlib, re, subprocess, tempfile, zipfile
 
           ndk_readelf = os.path.join(
               os.environ["ANDROID_HOME"],
               "ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf",
           )
           readelf = ndk_readelf if os.path.isfile(ndk_readelf) else "readelf"
+          dexdump = os.path.join(os.environ["ANDROID_HOME"], "build-tools/35.0.0/dexdump")
+
+          release_signed = pathlib.Path("app/build/outputs/apk/release/app-release.apk")
+          release_unsigned = pathlib.Path("app/build/outputs/apk/release/app-release-unsigned.apk")
+          release_apk = release_signed if release_signed.is_file() else release_unsigned
 
           candidates = [
-              ("debug", "app/build/outputs/apk/debug/app-debug.apk"),
-              ("release-unsigned", "app/build/outputs/apk/release/app-release-unsigned.apk"),
+              ("debug", pathlib.Path("app/build/outputs/apk/debug/app-debug.apk")),
+              ("release", release_apk),
           ]
-          for variant, path in candidates:
-              apk = pathlib.Path(path)
+          for variant, apk in candidates:
               assert apk.is_file(), f"Missing APK: {apk}"
               with zipfile.ZipFile(apk) as z:
                   names = set(z.namelist())
-                  for forbidden in (".jks", ".keystore", ".p12", ".pfx", "keystore.properties"):
+                  for forbidden in (".jks", ".keystore", ".pem", ".p12", ".pfx", "keystore.properties"):
                       assert not any(n.lower().endswith(forbidden) for n in names), f"Keystore artifact in {apk}"
                   assert "lib/arm64-v8a/libvnlocale.so" in names, f"Missing libvnlocale.so in {apk}"
                   assert "lib/arm64-v8a/libwinlator.so" in names, f"Missing libwinlator.so in {apk}"
                   assert "lib/arm64-v8a/libvnzstd.so" in names, f"Missing libvnzstd.so in {apk}"
                   assert "assets/THIRD_PARTY_NOTICES.txt" in names, f"Missing THIRD_PARTY_NOTICES.txt in {apk}"
 
+                  if variant == "release":
+                      for entry in names:
+                          blob = z.read(entry)
+                          assert b"shioribox-debug" not in blob, f"Legacy debug deep-link scheme leaked in {entry}"
+
                   with tempfile.TemporaryDirectory() as td:
                       so_files = sorted(n for n in names if n.startswith("lib/arm64-v8a/") and n.endswith(".so"))
+                      assert len(so_files) == 9, f"Expected 9 arm64 .so files in {apk}, got {len(so_files)}"
                       for so in so_files:
                           extracted = pathlib.Path(td) / pathlib.Path(so).name
                           extracted.write_bytes(z.read(so))
@@ -127,8 +141,6 @@ jobs:
                               elif parts[0] == "GNU_RELRO":
                                   relros.append((int(parts[2], 16), int(parts[5], 16)))
                           assert loads, f"No LOAD segments in {so}"
-                          # Enforce Android 16 KiB GNU_RELRO security check:
-                          # no writable non-RELRO bytes may share a 16 KiB page with GNU_RELRO.
                           for r_va, r_ms in relros:
                               if r_ms <= 0:
                                   continue
@@ -139,7 +151,6 @@ jobs:
                                   if "W" not in flg or ms <= 0:
                                       continue
                                   seg_end = va + ms
-                                  # Writable portion strictly after RELRO end
                                   w_start = max(va, r_end) if va < r_end else va
                                   if w_start < seg_end:
                                       w_start_page = w_start // 0x4000
@@ -147,7 +158,37 @@ jobs:
                                           f"{so}: 16 KiB GNU_RELRO violation — RELRO [{hex(r_va)}, {hex(r_end)}) "
                                           f"shares 16 KiB page with writable data at {hex(w_start)}"
                                       )
-                  print(f"[OK] {variant}: {apk.stat().st_size / 1048576:.2f} MiB, {len(so_files)} arm64 .so libs passed 16 KiB LOAD + RELRO")
+
+                      dex_files = sorted(n for n in names if n.endswith(".dex"))
+                      for dex in dex_files:
+                          extracted_dex = pathlib.Path(td) / pathlib.Path(dex).name
+                          extracted_dex.write_bytes(z.read(dex))
+                          dex_out = subprocess.check_output([dexdump, "-d", str(extracted_dex)], text=True, errors="replace")
+                          assert "Ljava/nio/file/Path;.of:" not in dex_out, f"API 34 Path.of call found in {apk}:{dex}"
+                  print(f"[OK] {variant}: {apk.stat().st_size / 1048576:.2f} MiB, {len(so_files)} arm64 .so + {len(dex_files)} dex verified")
+
+          assert pathlib.Path("rules/v1/rules-bundle.json").is_file(), "Missing rules/v1/rules-bundle.json"
+          assert pathlib.Path("rules/v1/rules-bundle.json.sig").is_file(), "Missing rules/v1/rules-bundle.json.sig"
+
+          # Independently verify checked-in rules bundle signature against the pinned public P-256 key (no secrets needed).
+          pub_b64 = os.environ["OFFICIAL_RULES_P256_PUBKEY_SPKI_B64"].strip()
+          pub_pem = "-----BEGIN PUBLIC KEY-----\n" + "\n".join(pub_b64[i:i+64] for i in range(0, len(pub_b64), 64)) + "\n-----END PUBLIC KEY-----\n"
+          with tempfile.TemporaryDirectory() as td:
+              pub_path = pathlib.Path(td) / "rules-pub.pem"
+              sig_bin = pathlib.Path(td) / "rules.sig.bin"
+              pub_path.write_text(pub_pem, encoding="utf-8")
+              import base64
+              sig_bin.write_bytes(base64.b64decode(pathlib.Path("rules/v1/rules-bundle.json.sig").read_text(encoding="utf-8").strip()))
+              subprocess.check_call(["openssl", "dgst", "-sha256", "-verify", str(pub_path), "-signature", str(sig_bin), "rules/v1/rules-bundle.json"])
+          print("[OK] rules/v1/rules-bundle.json.sig verified against pinned P-256 public key")
+
+          gradle_txt = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          vc = int(re.search(r"\bversionCode\s*=\s*(\d+)", gradle_txt).group(1))
+          vn = re.search(r'\bversionName\s*=\s*"([^"]+)"', gradle_txt).group(1)
+          pathlib.Path("app/build/outputs/apk/version-meta.json").write_text(
+              json.dumps({"versionCode": vc, "versionName": vn}, indent=2) + "\n",
+              encoding="utf-8",
+          )
           PY
 
       - name: Upload built APK artifacts
@@ -157,12 +198,13 @@ jobs:
           name: ShioriBox-APKs-${{ github.sha }}
           path: |
             app/build/outputs/apk/debug/app-debug.apk
-            app/build/outputs/apk/release/app-release-unsigned.apk
+            app/build/outputs/apk/release/app-release*.apk
+            app/build/outputs/apk/version-meta.json
           retention-days: 30
 
   publish-release:
     needs: verify-and-build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'caqingtgas/ShioriBox'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -174,38 +216,111 @@ jobs:
           name: ShioriBox-APKs-${{ github.sha }}
           path: dist-apks
 
-      - name: Prepare release assets (sign if production secrets are configured)
+      - name: Prepare signed unified release assets, SHA256SUMS & release-manifest.json
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RULES_SIGNING_PRIVATE_KEY: ${{ secrets.RULES_SIGNING_PRIVATE_KEY }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           mkdir -p release-assets
-          cp dist-apks/debug/app-debug.apk "release-assets/ShioriBox-${TAG}-preview-debug.apk"
-          cp dist-apks/release/app-release-unsigned.apk "release-assets/ShioriBox-${TAG}-arm64-release-unsigned.apk"
+          RAW_RELEASE="$(ls dist-apks/release/app-release*.apk | head -n 1)"
 
-          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
-            APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
-            ZIPALIGN="$(ls -d "$ANDROID_HOME"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -n 1)"
-            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > release.keystore
-            "$ZIPALIGN" -f -P 16 4 "release-assets/ShioriBox-${TAG}-arm64-release-unsigned.apk" aligned.apk
-            "$APKSIGNER" sign \
-              --ks release.keystore \
-              --ks-pass "env:RELEASE_STORE_PASSWORD" \
-              --ks-key-alias "$RELEASE_KEY_ALIAS" \
-              --key-pass "env:RELEASE_KEY_PASSWORD" \
-              --out "release-assets/ShioriBox-${TAG}-arm64-release-signed.apk" \
-              aligned.apk
-            "$APKSIGNER" verify --verbose "release-assets/ShioriBox-${TAG}-arm64-release-signed.apk"
-            rm -f release.keystore aligned.apk
-          else
-            echo "[ShioriBox] Production signing secrets not configured; publishing clearly labeled preview-debug & arm64-release-unsigned APKs."
+          # Fail-fast on official release tags: ALL 5 signing secrets are mandatory.
+          missing=()
+          [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] || missing+=("RELEASE_KEYSTORE_BASE64")
+          [ -n "${RELEASE_STORE_PASSWORD:-}" ] || missing+=("RELEASE_STORE_PASSWORD")
+          [ -n "${RELEASE_KEY_ALIAS:-}" ] || missing+=("RELEASE_KEY_ALIAS")
+          [ -n "${RELEASE_KEY_PASSWORD:-}" ] || missing+=("RELEASE_KEY_PASSWORD")
+          [ -n "${RULES_SIGNING_PRIVATE_KEY:-}" ] || missing+=("RULES_SIGNING_PRIVATE_KEY")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "[ERROR] Official release tag ${TAG} refused: missing required signing secret(s): ${missing[*]}" >&2
+            exit 1
           fi
+
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1)"
+          ZIPALIGN="$(ls -d "$ANDROID_HOME"/build-tools/*/zipalign 2>/dev/null | sort -V | tail -n 1)"
+          OUT_NAME="ShioriBox-${TAG}-arm64-release.apk"
+          OUT_APK="release-assets/${OUT_NAME}"
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > release.keystore
+          chmod 600 release.keystore
+          trap 'rm -f release.keystore aligned.apk rules-sign.pem rules-pub.pem manifest.sig.bin' EXIT
+
+          "$ZIPALIGN" -f -P 16 4 "$RAW_RELEASE" aligned.apk
+          "$APKSIGNER" sign \
+            --v1-signing-enabled false \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --ks release.keystore \
+            --ks-pass "env:RELEASE_STORE_PASSWORD" \
+            --ks-key-alias "$RELEASE_KEY_ALIAS" \
+            --key-pass "env:RELEASE_KEY_PASSWORD" \
+            --out "$OUT_APK" \
+            aligned.apk
+          VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
+          echo "$VERIFY_OUT"
+          APK_CERT_SHA="$(echo "$VERIFY_OUT" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+          PINNED_CERT_SHA="$(echo "$OFFICIAL_SIGNING_CERT_SHA256" | tr 'A-F' 'a-f')"
+          if [ -z "$APK_CERT_SHA" ] || [ "$APK_CERT_SHA" != "$PINNED_CERT_SHA" ]; then
+            echo "[ERROR] APK cert fingerprint mismatch against independent pinned official cert: expected=${PINNED_CERT_SHA} actual=${APK_CERT_SHA}" >&2
+            exit 1
+          fi
+
+          (cd release-assets && sha256sum "$OUT_NAME" > SHA256SUMS.txt)
+          export TAG OUT_NAME PINNED_CERT_SHA
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+
+          meta = json.loads(pathlib.Path("dist-apks/version-meta.json").read_text(encoding="utf-8"))
+          tag = os.environ["TAG"]
+          out_name = os.environ["OUT_NAME"]
+          apk_path = pathlib.Path("release-assets") / out_name
+          apk_sha = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+          repo = os.environ["GITHUB_REPOSITORY"]
+          manifest = {
+              "schemaVersion": 1,
+              "tagName": tag,
+              "versionCode": int(meta["versionCode"]),
+              "versionName": str(meta["versionName"]),
+              "apkFileName": out_name,
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{out_name}",
+              "apkSha256": apk_sha,
+              "apkSizeBytes": apk_path.stat().st_size,
+              "minAndroidSdk": 26,
+              "signingCertSha256": os.environ["PINNED_CERT_SHA"],
+              "publishedAtUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "releaseNotesZh": f"ShioriBox {tag} 正式版更新，详见 GitHub Release 说明。",
+          }
+          pathlib.Path("release-assets/release-manifest.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          printf '%s' "$RULES_SIGNING_PRIVATE_KEY" > rules-sign.pem
+          chmod 600 rules-sign.pem
+          openssl dgst -sha256 -sign rules-sign.pem release-assets/release-manifest.json | base64 -w0 > release-assets/release-manifest.json.sig
+          # Independently verify release-manifest.json.sig against the hardcoded official P-256 public key before upload.
+          {
+            echo "-----BEGIN PUBLIC KEY-----"
+            echo "$OFFICIAL_RULES_P256_PUBKEY_SPKI_B64" | fold -w 64
+            echo "-----END PUBLIC KEY-----"
+          } > rules-pub.pem
+          base64 -d release-assets/release-manifest.json.sig > manifest.sig.bin
+          openssl dgst -sha256 -verify rules-pub.pem -signature manifest.sig.bin release-assets/release-manifest.json
+          echo "[OK] release-manifest.json.sig verified against independent pinned P-256 public key"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release-assets/*.apk
+          files: |
+            release-assets/ShioriBox-${{ github.ref_name }}-arm64-release.apk
+            release-assets/SHA256SUMS.txt
+            release-assets/release-manifest.json
+            release-assets/release-manifest.json.sig
           generate_release_notes: true

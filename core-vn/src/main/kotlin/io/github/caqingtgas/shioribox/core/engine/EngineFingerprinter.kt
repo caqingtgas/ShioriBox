@@ -4,6 +4,10 @@ import io.github.caqingtgas.shioribox.core.model.EngineMatch
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.rules.HotfixEngineFingerprint
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesVerifier
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -17,7 +21,8 @@ object EngineFingerprinter {
         val signals: List<Signal>,
         val minimum: Int = 50,
         val locale: GameLocale? = GameLocale.JA_JP,
-        val renderer: RendererBackend = RendererBackend.WINED3D
+        val renderer: RendererBackend = RendererBackend.WINED3D,
+        val fromHotfix: Boolean = false,
     )
 
     private val fingerprints = listOf(
@@ -92,8 +97,18 @@ object EngineFingerprinter {
 
     fun listSupportedEngineIds(): List<String> = fingerprints.map { it.id }
 
-    fun isChromiumBasedEngine(engineId: String, gameDir: File, pe: PeInspectionResult? = null): Boolean {
-        if (engineId in chromiumEngineIds) return true
+    @JvmOverloads
+    fun isChromiumBasedEngine(
+        engineId: String,
+        gameDir: File,
+        pe: PeInspectionResult? = null,
+        hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
+    ): Boolean {
+        val normalizedId = engineId.lowercase(Locale.ROOT)
+        if (normalizedId in chromiumEngineIds) return true
+        if (hotfixRules?.chromiumEngineIds.orEmpty().any { it.trim().equals(engineId, ignoreCase = true) }) {
+            return true
+        }
         if (!Files.isDirectory(gameDir.toPath(), NOFOLLOW_LINKS)) return false
         val inventory = Inventory(gameDir, pe)
         return chromiumMarkers.any { marker ->
@@ -101,9 +116,16 @@ object EngineFingerprinter {
         }
     }
 
-    fun identify(gameDir: File, pe: PeInspectionResult): EngineMatch {
+    @JvmOverloads
+    fun identify(
+        gameDir: File,
+        pe: PeInspectionResult,
+        hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
+    ): EngineMatch {
         val inventory = Inventory(gameDir, pe)
-        val match = fingerprints.mapNotNull { fingerprint ->
+        val extraFingerprints = hotfixRules?.engineFingerprints.orEmpty().mapNotNull(::toHotfixFingerprint)
+        val allFingerprints = if (extraFingerprints.isEmpty()) fingerprints else fingerprints + extraFingerprints
+        val match = allFingerprints.mapNotNull { fingerprint ->
             val hits = fingerprint.signals.mapNotNull { signal ->
                 val observed = signal.find(inventory)
                 if (observed.isEmpty()) null else signal.weight to observed
@@ -112,13 +134,39 @@ object EngineFingerprinter {
             val sum = hits.sumOf { it.first }
             val score = (best + (sum - best) / 2).coerceAtMost(100)
             if (score < fingerprint.minimum) null else Match(fingerprint, score, best, hits.flatMap { it.second }.distinct())
-        }.maxWithOrNull(compareBy<Match>({ it.score }, { it.best }))
+        }.maxWithOrNull(compareBy<Match>({ it.score }, { it.best }, { it.engine.fromHotfix }))
         if (match == null) return EngineMatch(
             "generic-win32", "通用 Windows 游戏", 0, emptyList(),
             preferredRenderer = if (pe.usesDirectDraw && !pe.usesDirect3d9 && !pe.usesDirect3d11)
                 RendererBackend.CNC_DDRAW else RendererBackend.WINED3D
         )
         return with(match) { EngineMatch(engine.id, engine.title, score, signals, engine.locale, engine.renderer) }
+    }
+
+    private fun toHotfixFingerprint(fp: HotfixEngineFingerprint): Fingerprint? {
+        if (HotfixRulesVerifier.validateEngineFingerprint(fp) != null) return null
+        val signals = buildList {
+            if (fp.files.isNotEmpty()) {
+                add(file(95, *fp.files.toTypedArray()))
+            }
+            if (fp.dirs.isNotEmpty()) {
+                add(dir(85, *fp.dirs.toTypedArray()))
+            }
+            if (fp.suffixes.isNotEmpty()) {
+                val lowerSuffixes = fp.suffixes.map { it.lowercase(Locale.ROOT) }.toTypedArray()
+                add(suffix(68, *lowerSuffixes))
+            }
+        }
+        if (signals.isEmpty()) return null
+        return Fingerprint(
+            id = fp.id,
+            title = fp.title,
+            signals = signals,
+            minimum = fp.minimum,
+            locale = fp.locale,
+            renderer = fp.preferredRenderer,
+            fromHotfix = true,
+        )
     }
 
     private data class Match(val engine: Fingerprint, val score: Int, val best: Int, val signals: List<String>)

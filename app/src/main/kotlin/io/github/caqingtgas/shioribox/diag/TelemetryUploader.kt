@@ -6,6 +6,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,12 +23,29 @@ sealed class UploadOutcome {
 
 class TelemetryUploader(
     private val httpClient: OkHttpClient = defaultHttpClient(),
+    private val allowInsecureLoopbackForTest: Boolean = false,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+    private val callLock = Any()
+    private val activeCalls = HashSet<Call>()
+
+    fun cancelInFlightCalls() {
+        val snapshot = synchronized(callLock) { activeCalls.toList() }
+        for (call in snapshot) {
+            runCatching { call.cancel() }
+        }
+    }
+
+    private fun isAllowedEndpointUrl(baseUrl: String): Boolean {
+        if (isValidHttpsEndpointUrl(baseUrl)) return true
+        if (!allowInsecureLoopbackForTest) return false
+        val origin = normalizedUrlOrigin(baseUrl) ?: return false
+        return origin.startsWith("http://127.0.0.1:") || origin == "http://127.0.0.1"
+    }
 
     fun healthCheck(endpointUrl: String): HealthCheckResult {
         val base = normalizeHttpsEndpointUrl(endpointUrl)
-        if (!isValidHttpsEndpointUrl(base)) {
+        if (!isAllowedEndpointUrl(base)) {
             return HealthCheckResult(
                 reachable = false,
                 httpCode = null,
@@ -35,6 +53,7 @@ class TelemetryUploader(
                 messageZh = "接收地址必须是以 https:// 开头的合法网址",
             )
         }
+        val expectedOrigin = normalizedUrlOrigin(base)
         val targetUrl = "$base/v1/healthz"
         val startNanos = System.nanoTime()
         val request = try {
@@ -51,10 +70,21 @@ class TelemetryUploader(
             )
         }
 
+        val call = httpClient.newCall(request)
+        synchronized(callLock) { activeCalls.add(call) }
         return try {
-            httpClient.newCall(request).execute().use { response ->
+            call.execute().use { response ->
                 val latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos).coerceAtLeast(0L)
                 val code = response.code
+                val actualOrigin = normalizedUrlOrigin(response.request.url.toString())
+                if (response.isRedirect || (expectedOrigin != null && actualOrigin != expectedOrigin)) {
+                    return HealthCheckResult(
+                        reachable = false,
+                        httpCode = code,
+                        latencyMs = latencyMs,
+                        messageZh = "拒绝跨源或重定向响应（HTTP $code），请填写直达的诊断服务地址",
+                    )
+                }
                 val bodyText = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
                 if (code == 200) {
                     val okFlag = runCatching {
@@ -95,6 +125,8 @@ class TelemetryUploader(
                 latencyMs = latencyMs,
                 messageZh = "连接失败：${e.message ?: e.javaClass.simpleName}",
             )
+        } finally {
+            synchronized(callLock) { activeCalls.remove(call) }
         }
     }
 
@@ -103,15 +135,17 @@ class TelemetryUploader(
         bearerToken: String,
         item: QueuedTelemetryItem,
         zipFile: File,
+        preExecuteAuthorize: () -> Boolean = { true },
     ): UploadOutcome {
         val base = normalizeHttpsEndpointUrl(endpointUrl)
         val token = bearerToken.trim()
-        if (!isValidHttpsEndpointUrl(base) || !isValidBearerToken(token)) {
+        if (!isAllowedEndpointUrl(base) || !isValidBearerToken(token)) {
             return UploadOutcome.RetryableFailure(
                 httpCode = null,
                 messageZh = "未配置有效的 HTTPS 诊断地址或访问令牌",
             )
         }
+        val expectedOrigin = normalizedUrlOrigin(base)
         if (!zipFile.isFile) {
             return UploadOutcome.PermanentFailure(
                 httpCode = 0,
@@ -150,8 +184,30 @@ class TelemetryUploader(
             )
         }
 
+        val call = httpClient.newCall(request)
+        val authorizedToStart = synchronized(callLock) {
+            if (!preExecuteAuthorize()) {
+                false
+            } else {
+                activeCalls.add(call)
+                true
+            }
+        }
+        if (!authorizedToStart) {
+            return UploadOutcome.RetryableFailure(
+                httpCode = null,
+                messageZh = "远程诊断配对已变更或解除，已取消本次上传",
+            )
+        }
         return try {
-            httpClient.newCall(request).execute().use { response ->
+            call.execute().use { response ->
+                val actualOrigin = normalizedUrlOrigin(response.request.url.toString())
+                if (response.isRedirect || (expectedOrigin != null && actualOrigin != expectedOrigin)) {
+                    return UploadOutcome.RetryableFailure(
+                        httpCode = response.code,
+                        messageZh = "拒绝上传重定向或跨源响应（HTTP ${response.code}），已保留原诊断包",
+                    )
+                }
                 val bodyText = runCatching {
                     response.body?.string()?.take(MAX_RECEIPT_BODY_CHARS).orEmpty()
                 }.getOrDefault("")
@@ -168,6 +224,8 @@ class TelemetryUploader(
                 httpCode = null,
                 messageZh = "网络传输失败：${e.message ?: e.javaClass.simpleName}",
             )
+        } finally {
+            synchronized(callLock) { activeCalls.remove(call) }
         }
     }
 
@@ -180,6 +238,8 @@ class TelemetryUploader(
             .connectTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .retryOnConnectionFailure(false)
             .build()
 

@@ -1,7 +1,7 @@
-# ShioriBox（栞匣）模块接口契约（v2.5 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v3.0 冻结基线）
 
-- **状态**：`v2.5` 已冻结生效（承接 `v2.4`，修复 32 位 WoW64 DXVK `WRAPPER_DISABLE_PLACED` 配置冲突、`cnc-ddraw` 强制 GDI 托管 `ddraw.ini`、Mesa Zink `lazy`/`compact` + `WINE_D3D_CONFIG` 环境变量补齐、Adreno D3D9/D3D11 默认 DXVK 路由与一次性受控回填，以及 `CrashDoctorEngine` `vk-32bit-map-overflow` / `dxvk-memory-map-oom` 诊断规则；上述真机图形表现均待真机实测验真）
-- **基线锚点**：`v0.2.13` 候选（基于 `main/408baea`，2026-12-25）
+- **状态**：`v3.0` 已冻结生效（承接 `v2.5`，落地持久化统一正式签名发布、`release-manifest.json` 纯直连 GitHub Releases 一键更新、ECDSA P-256 验签云端兼容规则热更与连续 2 次异常熔断回滚，以及正式包零私域硬编码、零 `BROWSABLE` 深链的常驻显式按需配对回传与 D7 完整诊断等价保障）
+- **基线锚点**：`v0.3.0` 候选（`versionCode = 21`，基于 `main/0f94a00`，2026-12-25）
 - **覆盖范围**：`:core-vn`（纯 JVM Kotlin）、`:core-runtime`（Android Library + NDK）、`:app`（Compose + Room v3 + Debug 诊断）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
@@ -208,11 +208,19 @@ data class GameInspectionReport(
 - `@Serializable enum class RuntimeComponentType { IMAGEFS, WINE_PROTON, BOX64, WOWBOX64, FEXCORE, FONT_CJK, LAV_FILTERS, GRAPHICS_WRAPPER, DXVK, CNC_DDRAW, TURNIP, DIRECTX9 }`
 - `@Serializable data class RuntimeComponentSpec(val id: String, val type: RuntimeComponentType, val displayNameZh: String, val version: String, val requiredForMvp: Boolean, val urls: List<String>, val expectedSha256: String?, val approxSizeBytes: Long, val licenseSpdx: String, val archiveFormat: String)`
 - `object RuntimeCatalog`:
-  - `fun defaultComponents(): List<RuntimeComponentSpec>`（14 项固定 SHA-256 组件：7 项开源必装 `bionic-imagefs` / `proton-10.0-4-x86_64` / `box64-0.4.4` / `noto-sans-cjk` / `lavfilters-0.79.2-x86` / `vulkan-wrapper` / `mesa-zink-gl`；6 项开源可选 `proton-wine-11.0-7-arm64ec` / `fexcore-2605` / `cnc-ddraw` / `dxvk-1.11.1-sarek` / `dxvk-2.4.1` / `turnip`；1 项专有可选 `directx9-jun2010`（`requiredForMvp = false`，客户端按需直连微软官方 CDN 下载，绝不内置于 APK 或开源 `.shioripack`））
+  - `fun defaultComponents(): List<RuntimeComponentSpec>`（14 项内置固定 SHA-256 组件：7 项开源必装 + 6 项开源可选 + 1 项专有可选 `directx9-jun2010`）
+  - `fun effectiveComponents(hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current()): List<RuntimeComponentSpec>`（合并当前已验签生效的云端 `runtimeCatalogOverrides`，严守 `DIRECTX9` 仅允许微软官方 CDN 且 `requiredForMvp = false`）
+  - `fun buildHotfixNoticesAppendix(hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current()): String`（为「开源声明」动态拼接生效中的热更开源组件许可与校验信息）
 - `object Sha256Verifier`:
   - `fun sha256Hex(file: File): String`
   - `fun sha256Hex(bytes: ByteArray): String`
   - `fun verify(file: File, expectedSha256: String): Boolean`
+
+### 1.9 `rules` — 云端兼容规则热更 Schema、ECDSA P-256 验签与熔断存储 (`io.github.caqingtgas.shioribox.core.rules`)
+- `object HotfixRulesConstants`：`SUPPORTED_SCHEMA_VERSION = 1`、`BUILTIN_RULES_VERSION = 2026122501L`、`MAX_BUNDLE_BYTES = 512 KiB`、内置公钥常量 `PINNED_P256_PUBLIC_KEY_SPKI_B64`、环境变量白名单前缀/精确键与 D4–D6 禁用黑名单 `FORBIDDEN_ENV_KEYS`。
+- `@Serializable data class HotfixRulesBundle`：承载 `schemaVersion`、`rulesVersion`、`minAppVersionCode`、`maxAppVersionCode`、`runtimeCatalogOverrides`、`engineFingerprints`、`chromiumEngineIds`、`packerSectionNames`、`presetRules`、`launchEnvPolicies`、`cncDdrawDefaults`、`cncDdrawSectionOverrides`、`crashDoctorRules`（全纯声明式字面匹配，严禁热更任意正则）。
+- `object HotfixRulesVerifier`：纯标准 JCA `EC` + `SHA256withECDSA`（兼容 Android API 26+ 与 JVM 17，零第三方加密依赖、零 `.so`）验签与全语义门控（版本兼容、防降级、`blockedVersions`、HTTPS + 64 位 SHA-256、D4–D6 环境变量硬拦截、`WRAPPER_LOG_LEVEL` 禁 `debug`、`savesettings=0` 与防路径穿越）。
+- `class HotfixRulesStore` & `object HotfixRulesHolder`：原子 `.tmp` 落盘与读取复验签、连续 2 次启动/准备异常自动隔离至 `quarantined_<ver>.json` 并拉黑 `blockedVersions` 回滚内置基线、健康启动复位计数、`resetToBuiltin` 一键恢复内置；`HotfixRulesHolder` 以线程安全 `AtomicReference` 为 `:core-vn` 与 `:core-runtime` 提供 1 秒热生效视图。
 
 ---
 
@@ -381,7 +389,8 @@ interface ActiveVnSession {
   - `WRAPPER_LOG_LEVEL` 仅使用已反汇编证实有效的 `info,error`（绝不传 `debug`）；
   - `WRAPPER_DISABLE_PLACED` 与 `BOX64_MMAP32` 严格互斥（仅在 `!useArm64Ec && BOX64_MMAP32 == "1"` 时置 `1`，默认 `BOX64_MMAP32=0` 下置 `0` 启用 `VK_EXT_map_memory_placed` 保障 32 位 WoW64 DXVK 显存落入 32 位地址空间；反汇编已证实不影响 64 位 Unity DXVK 与 Zink 路径，待真机验真）；
   - Mesa Zink 默认注入 `ZINK_DESCRIPTORS=lazy`、`ZINK_DEBUG=compact`、`MESA_SHADER_CACHE_DISABLE=false`、`MESA_SHADER_CACHE_MAX_SIZE=512MB` 与无软链越界保护的 `MESA_SHADER_CACHE_DIR`；仅在 `WINED3D` 下注入 `WINE_D3D_CONFIG="csmt=0x3,strict_shader_math=0x1,VideoMemorySize=2048,VideoPciVendorID=0x10de,VideoPciDeviceID=0x06c0,renderer=gl"`；
-  - `CNC_DDRAW` 部署 `syswow64/ddraw.dll` 时强制生成/覆写托管 `syswow64/ddraw.ini`（组件缺省模板时优先回退读取既有容器 `syswow64/ddraw.ini` 保全已有非托管兼容项，否则生成托管 `[ddraw]` 配置；强制 `renderer=gdi`、`savesettings=0`、`devmode=true`、`fullscreen=false`、`windowed=true`、`border=false`、`width=0`、`height=0`、`maintas=true`、`adjmouse=true`、`center_window=1`、`noactivateapp=true`，并改写各游戏分节 `renderer=` 为 `gdi` 同时保留其余兼容项），恒定设置 `CNC_DDRAW_CONFIG_FILE=C:\windows\syswow64\ddraw.ini`、将托管 INI 内容 SHA-256 纳入 `WarmServerSignature.runtimeRevision` 并在热命中时核验目标文件字节一致性；
+  - `CNC_DDRAW` 部署 `syswow64/ddraw.dll` 时强制生成/覆写托管 `syswow64/ddraw.ini`（组件缺省模板时优先读取首次覆写前留存的原始基线 `.shiori_ddraw_ini.base`，保证“热更→恢复内置”后彻底清除热更新增键/分节并保全原有非托管用户项；全局与所有游戏分节均强制锁定 `savesettings=0`，默认强制 `renderer=gdi`、`devmode=true`、`fullscreen=false`、`windowed=true`、`border=false`、`width=0`、`height=0`、`maintas=true`、`adjmouse=true`、`center_window=1`、`noactivateapp=true`，并合并经校验的云端 `cncDdrawDefaults`/`cncDdrawSectionOverrides`），恒定设置 `CNC_DDRAW_CONFIG_FILE=C:\windows\syswow64\ddraw.ini`、将托管 INI 内容 SHA-256 与云端规则版本号 `hotfix-rules:<ver>` 纳入 `WarmServerSignature.runtimeRevision` 并在热命中时核验目标文件字节一致性；
+  - 启动前通过 `applyHotfixLaunchEnvPolicies` 合并经 `HotfixRulesVerifier.isAllowedHotfixEnvMutation` 二次校验的云端白名单环境变量策略（严守 D4/D5/D6 与 `LD_PRELOAD`/`PATH`/`WINESERVER`/`WINEPREFIX`/`WRAPPER_DISABLE_PLACED`/`WRAPPER_LOG_LEVEL=debug` 不可直接覆写，全部策略合并结束后统一按 `resolveWrapperDisablePlaced` 强制派生 `WRAPPER_DISABLE_PLACED`，`wineServerPrestartEnvironment` 仍强覆写 `BOX64_WINESERVER_SAFE_ENV`）；
   - DXVK 路由注入单令牌分号黑名单 `WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id`，仅在双架构均具备完整 `d3d11.dll` + `dxgi.dll` 时启用，并以双架构交集同时同步 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]`；
   - 启动前自动扫描容器 `syswow64`/`system32` 与游戏目录内经 `DirectX9DllValidator` 验真的非软链原生 `d3dx9_*.dll`/`d3dcompiler_*.dll`，命中时自动追加 `=n,b` 至 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]` 并纳入 `WarmServerSignature.runtimeRevision`；通过 `.wine/.shiori_managed_dx9_overrides` 记录应用写入键，切换游戏、撤除或禁用库时仅撤销应用曾写入的旧键而保留用户自设值（未导入则保持 Wine 内置不变）；
   - 始终保持 `PROTON_AUDIO_CONVERT=0`、`PROTON_VIDEO_CONVERT=0`、`PROTON_DEMUX=0` 与 `winemenubuilder.exe=d`；Unity 注入 `-force-gfx-direct -force-d3d11-singlethread` 与 Mono 安全 Box64 参数；Chromium/Electron 注入软件合成参数。
@@ -442,17 +451,20 @@ interface ActiveVnSession {
   - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`、`applyRepairAction(gameId, action)`；
   - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus`、展示容器已导入原生 DirectX 9.0c DLL 清单并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。
 
-### 3.3 `AppPreferences`、`UserSettings` 与 Debug 远程诊断隔离 (`io.github.caqingtgas.shioribox.diag`)
-- `data class UserSettings(val themeMode: ThemeMode = ThemeMode.DARK, val gestureConfig: TouchGestureConfig = TouchGestureConfig(), val showCapsuleOnLaunch: Boolean = true, val verboseDiagnostics: Boolean = BuildConfig.DEBUG)`
-- `AppPreferences` 暴露 `settings: StateFlow<UserSettings>`、`telemetryConfig: StateFlow<TelemetryConfig>` 与更新方法；当 `BuildConfig.TELEMETRY_CAPABLE == false`（Release 构建）时，`telemetryConfig` 恒定返回空配置且所有写入方法 no-op。
-- **构建与双 SourceSet 物理隔离**：
-  - `BuildConfig.TELEMETRY_CAPABLE` / `DEFAULT_TELEMETRY_URL` / `DEFAULT_TELEMETRY_TOKEN`：仅 `debug` 变体可选读取本机未入仓的 `telemetry.properties`；`release` 变体硬编码 `false` / `""` / `""`；
-  - `app/src/debug/AndroidManifest.xml` 与 `app/src/debug/.../DebugTelemetryDeepLinkParser.kt` 独占声明并解析调试深链，`app/src/release/.../DebugTelemetryDeepLinkParser.kt` 为空实现，确保 Release APK 物理零调试深链与零配置凭据。
-- **Debug 诊断采集与队列管线**（仅 `BuildConfig.TELEMETRY_CAPABLE == true` 激活）：
-  - `AppCrashTracker`：链式 `UncaughtExceptionHandler` + API 30+ `ApplicationExitInfo` 异常退出收集，采用「读取 `peekPendingCrashReport` → 持久入队 → `acknowledgePendingCrashReport`」两阶段交接防丢报；trace 读取采用 `readStreamHeadAndTailUtf8`（头 44 KiB + 尾 20 KiB，总计 ≤ 64 KiB，同时保全主线程栈与 `Waiting Channels` 且 UTF-8 边界无损）；
-  - `MultiEngineLogCollector`（只读 `NOFOLLOW_LINKS` 多引擎日志与 depth-1 目录浅清单）、`RegistrySectionDiff`（`user.reg`/`system.reg` 节级基线与退出增量 diff）、`IncrementalTelemetryPacker`（14 MiB 硬上限单局增量 ZIP + 二进制 `canvas_snapshot.jpg`）；
-  - `TelemetryQueueStore`（20 份 / 64 MiB FIFO 配额、近 200 条已上传去重、启动孤立完整包认领与跨源历史包持久 `holdManualOnly` 隔离）、`TelemetryUploader`（`/v1/healthz` 测连与 `/v1/upload` 强校验 JSON 回执 `ok/status/bundleId/sha256/bytes` 五字段防假 200 误删）、`TelemetryCoordinator`（应用级 `SupervisorJob` 作用域、单次 `RuntimeInstallStatus` 快照复用并优先采用退出锁内采集的 `outcome.runtimeStatusAtExit`，同时对异步 `reg_diff.txt` 与 `env_snapshot.txt` 共享前缀读取执行 `outcome.prefixGenerationAtExit` 代次校验——若后续会话已改写共享前缀则显式标注跳过而不混入跨局架构证据；胶囊单包独立上报不挟带历史队列、跨源切换不复用旧凭据且历史包跨重启仅手传、定时退避与断网恢复自动补传）；
-  - `VnGameActivity`：`stopAndFinish()` 在 `verboseDiagnostics == true` 时于 `touchView?.attachSession(null)` 与 `finish()` 前调用 `prepareExitCanvasBeforeSurfaceDetach(140L)`，`onDestroy()` 保持非阻塞；主动退出（`stopReason != "PROCESS_EXITED"`）不弹出 `CrashDoctorDialog` 打断正常退出，但仍将留存的 `outcome.findings` 摘要持久化至 Room 并随诊断包上报。
+### 3.3 `AppPreferences`、统一正式包按需配对与双轨应用内更新 (`diag` / `update` / `rules`)
+- `data class UserSettings(val themeMode: ThemeMode = ThemeMode.DARK, val gestureConfig: TouchGestureConfig = TouchGestureConfig(), val showCapsuleOnLaunch: Boolean = true, val verboseDiagnostics: Boolean = false, val autoCheckUpdates: Boolean = true)`
+- **统一正式包按需配对与默认三零隔离（废除 `src/debug` `BROWSABLE` 深链与编译期私域注入）**：
+  - `app/build.gradle.kts` 彻底移除 `telemetry.properties` 与 `DEFAULT_TELEMETRY_*`，统一正式签名包物理零私域域名、零令牌、零 `BROWSABLE` 深链；
+  - `AppPreferences` 将配对状态持久化在独立私有 `SharedPreferences`（`shioribox_telemetry_pairing`，`MODE_PRIVATE` + `allowBackup="false"`，附单调递增 `pairingGeneration` 与授权时间戳 `pairedAtEpochMs`），同签名正式包覆盖更新永不丢失；未配对或暂停状态下 `TelemetryConfig.isActive == false`，严格维持「三零」（主动注销网络监听回调至 0、零游戏胶囊上报入口、零崩溃队列落盘）；
+  - 设置页「高级/诊断」常驻显式「远程诊断回传」入口：支持剪贴板粘贴 `shioribox-pair://v1?url=...&token=...`（经纯文本解析器 `TelemetryPairingParser` 校验）或手动输入 → 弹窗展示目标地址与脱敏令牌并实调直达 `/v1/healthz` 返回同源 `HTTP 200`（拒绝跨源或 3xx 重定向）后方可落盘 → 自动推进系统退出游标屏蔽配对前历史异常、隔离在途采集/排队/发送代次（切源时在途旧任务拒入队、旧队列转手传、发送前复核归属，解除配对立即取消在途请求并清空队列及临时文件且防重启复活）并联动开启 `verboseDiagnostics = true`（`rawDebugMode` 解绑 `BuildConfig.DEBUG` 改为由 `verboseDiagnostics` 驱动，守住 D7 详尽诊断 100% 等价）；
+- **本体轨一键更新（`io.github.caqingtgas.shioribox.update`）**：
+  - `ReleaseManifest` / `ReleaseManifestValidator` / `AppUpdateChecker`：纯直连 `https://github.com/caqingtgas/ShioriBox/releases/latest/download/release-manifest.json`（零 `api.github.com` 限流），支持 `ETag / 304`、6 小时启动冷却、严格本仓 `apkUrl` 前缀与可选 P-256 `.sig` 验签；
+  - `AppUpdateDownloader`：流式 OkHttp 下载至 `cacheDir/updates/*.part`（`awaitCancellation` 即时中止阻塞读 + 精确字节数与 `apkSha256` 强校验 + 完整包秒复用 + 启动自动清理旧包与 24h 残留）；
+  - `AppUpdateInstaller`：`PackageManager.getPackageArchiveInfo` 预检包名、严格匹配选定清单 `versionCode` / `apkSha256` 且高于当前版本、同签名证书 SHA-256 指纹一致 → 无 `FLAG_ACTIVITY_NEW_TASK` 的 `canRequestPackageInstalls()` 授权引导（待装状态存于 `MainViewModel` 耐受旋转/重建且单次消费）→ `FileProvider`（`updates/`）+ `Intent.ACTION_VIEW` 拉起 Android 系统标准更新弹窗。
+- **热更同步轨（`io.github.caqingtgas.shioribox.rules.HotfixRulesSyncer`）**：
+  - 纯直连 `https://raw.githubusercontent.com/caqingtgas/ShioriBox/main/rules/v1/rules-bundle.json` + `.sig`（`ETag / 304` + 6h 冷却 + 512 KiB 硬上限），验签校验通过即更新 `HotfixRulesHolder` 1 秒热生效；应用启动（`APP_BOOT`）与游戏准备（`GAME_PREPARE`）分阶段独立熔断计数，仅由同阶段同版本成功清零且同版本 HTTP 200 重取不重置计数，支持设置页一键恢复内置规则。
+- **诊断采集与队列管线**（在 `telemetryConfig.isActive == true` 时激活，完整保留 D7）：
+  - `AppCrashTracker`（未捕获异常回调同时服务本地热更规则熔断守卫；仅已配对启用时落盘崩溃与读取 API 30+ `ApplicationExitInfo` 头 44 KiB + 尾 20 KiB）、`MultiEngineLogCollector`、`RegistrySectionDiff`、`IncrementalTelemetryPacker`、`TelemetryQueueStore`、`TelemetryUploader`、`TelemetryCoordinator`、`VnGameActivity`（退前有界 GL 截帧、胶囊「上报」仅已配对启用可见、主动退出不弹诊断框但留存摘要）。
 
 ---
 

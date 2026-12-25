@@ -61,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -134,6 +135,7 @@ class VnGameActivity : ComponentActivity() {
         autoFitWindowState.value = initialSettings.gestureConfig.autoFitActiveWindow
 
         setContent {
+            val telemetryCfg by app.preferences.telemetryConfig.collectAsState()
             ShioriBoxTheme(themeMode = initialSettings.themeMode) {
                 VnGameScreen(
                     isLaunching = isLaunchingState.value,
@@ -143,6 +145,7 @@ class VnGameActivity : ComponentActivity() {
                     precisionMode = precisionModeState.value,
                     autoFitWindow = autoFitWindowState.value,
                     initialCapsuleExpanded = initialSettings.showCapsuleOnLaunch,
+                    telemetryActive = telemetryCfg.isActive,
                     crashOutcome = crashOutcomeState.value,
                     gameTitle = currentGame?.title ?: "视觉小说",
                     onTouchViewReady = { view ->
@@ -220,12 +223,14 @@ class VnGameActivity : ComponentActivity() {
                 view.setAutoFitActiveWindow(game.autoFitWindow)
                 launchBannerState.value = "正在启动《${game.title}》…"
 
+                val launchRulesVersion = io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder.current()?.rulesVersion
                 val session = withContext(Dispatchers.IO) {
                     runCatching {
                         if (activityClosed.get()) return@runCatching null
                         val verbose = app.preferences.settings.value.verboseDiagnostics
+                        val telemetryActive = app.preferences.telemetryConfig.value.isActive
                         val request = app.repository.buildLaunchRequest(game, verboseDiagnostics = verbose)
-                        sessionRegBaseline = if (BuildConfig.TELEMETRY_CAPABLE) {
+                        sessionRegBaseline = if (telemetryActive) {
                             runCatching { app.telemetryCoordinator.captureRegistryBaseline() }.getOrNull()
                         } else {
                             null
@@ -276,7 +281,7 @@ class VnGameActivity : ComponentActivity() {
                                         exitCode = outcome.exitCode,
                                         diagnosisTitle = outcome.findings.firstOrNull()?.titleZh,
                                     )
-                                    if (BuildConfig.TELEMETRY_CAPABLE) {
+                                    if (app.preferences.telemetryConfig.value.isActive) {
                                         app.telemetryCoordinator.enqueueSessionExitAsync(
                                             game = game,
                                             outcome = outcome,
@@ -304,9 +309,11 @@ class VnGameActivity : ComponentActivity() {
                             activeSessionRef.getAndSet(null)?.stopGracefully("ACTIVITY_CLOSED_EARLY")
                             return@runCatching null
                         }
+                        runCatching { app.hotfixRulesSyncer.markGamePrepareHealthy(launchRulesVersion) }
                         started
                     }
                 }.getOrElse { err ->
+                    runCatching { app.hotfixRulesSyncer.recordGamePrepareCrash(launchRulesVersion) }
                     if (!activityClosed.get()) {
                         isLaunchingState.value = false
                         launchErrorState.value = err.message ?: "启动过程中出现未知异常，请导出诊断包排查"
@@ -375,7 +382,7 @@ class VnGameActivity : ComponentActivity() {
         tags: Set<ReportPhenomenonTag>,
         note: String,
     ) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        if (!app.preferences.telemetryConfig.value.isActive) return
         enterImmersiveMode()
         if (!manualReportInFlight.compareAndSet(false, true)) {
             Toast.makeText(this, "正在上报当前现场，请稍候", Toast.LENGTH_SHORT).show()
@@ -486,6 +493,7 @@ private fun VnGameScreen(
     precisionMode: Boolean,
     autoFitWindow: Boolean,
     initialCapsuleExpanded: Boolean,
+    telemetryActive: Boolean,
     crashOutcome: VnSessionOutcome?,
     gameTitle: String,
     onTouchViewReady: (VnDirectTouchView) -> Unit,
@@ -642,7 +650,7 @@ private fun VnGameScreen(
                             highlighted = false,
                             onClick = onToggleSoftKeyboard,
                         )
-                        if (BuildConfig.TELEMETRY_CAPABLE) {
+                        if (telemetryActive) {
                             CapsuleAction(
                                 icon = Icons.Rounded.BugReport,
                                 label = "上报",
@@ -675,8 +683,8 @@ private fun VnGameScreen(
             }
         }
 
-        // 悬浮胶囊快捷现象上报浮卡（靠上居中，不遮挡底部字幕区，仅 Debug 构建可用）
-        if (BuildConfig.TELEMETRY_CAPABLE) {
+        // 悬浮胶囊快捷现象上报浮卡（靠上居中，不遮挡底部字幕区，仅已配对并启用回传时可用）
+        if (telemetryActive) {
             AnimatedVisibility(
                 visible = showReportSheet,
                 enter = fadeIn(),

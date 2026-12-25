@@ -9,14 +9,19 @@ import org.junit.Test
 class TelemetryConfigTest {
 
     @Test
-    fun telemetryConfigValidatesHttpsUrlAndMasksTokens() {
+    fun telemetryConfigValidatesHttpsUrlActiveStateAndMasksTokens() {
         val valid = TelemetryConfig(
             enabled = true,
             endpointUrl = "https://telemetry.example.test/diag",
             bearerToken = "tok_1234567890abcdef",
         )
         assertTrue(valid.isConfigured)
+        assertTrue(valid.isActive)
         assertEquals("tok_****cdef", valid.maskedToken())
+
+        val disabled = valid.copy(enabled = false)
+        assertTrue(disabled.isConfigured)
+        assertFalse(disabled.isActive)
 
         val shortToken = valid.copy(bearerToken = "short8")
         assertTrue(shortToken.isConfigured)
@@ -27,6 +32,7 @@ class TelemetryConfigTest {
 
         val emptyToken = valid.copy(bearerToken = "")
         assertFalse(emptyToken.isConfigured)
+        assertFalse(emptyToken.isActive)
         assertEquals("未设置", emptyToken.maskedToken())
 
         assertFalse(valid.copy(endpointUrl = "http://example.invalid/diag").isConfigured)
@@ -35,77 +41,41 @@ class TelemetryConfigTest {
     }
 
     @Test
-    fun releaseBuildAlwaysResolvesToDisabledEmptyConfig() {
-        val resolved = resolveTelemetryConfig(
-            telemetryCapable = false,
-            defaultUrl = "https://telemetry.example.test/diag",
-            defaultToken = "tok_1234567890abcdef",
-            userOverridden = true,
+    fun unpairedOrMalformedStoredValuesAlwaysResolveFailClosedThreeZeros() {
+        val empty = resolveTelemetryConfig(storedEnabled = true, storedUrl = "", storedToken = "")
+        assertFalse(empty.enabled)
+        assertFalse(empty.isConfigured)
+        assertFalse(empty.isActive)
+        assertEquals("", empty.endpointUrl)
+        assertEquals("", empty.bearerToken)
+
+        val httpOnly = resolveTelemetryConfig(
             storedEnabled = true,
-            storedUrl = "https://example.invalid/diag",
-            storedToken = "tok_override_12345678",
+            storedUrl = "http://example.invalid/diag",
+            storedToken = "tok_valid_123456",
         )
-        assertFalse(resolved.enabled)
-        assertEquals("", resolved.endpointUrl)
-        assertEquals("", resolved.bearerToken)
-        assertFalse(resolved.isUsingBuildDefault)
-        assertFalse(resolved.isConfigured)
-    }
+        assertFalse(httpOnly.enabled)
+        assertFalse(httpOnly.isActive)
 
-    @Test
-    fun debugBuildUsesBuildDefaultsWhenNotOverriddenAndRespectsUserOverrides() {
-        val withDefault = resolveTelemetryConfig(
-            telemetryCapable = true,
-            defaultUrl = "https://telemetry.example.test/diag/",
-            defaultToken = "tok_default_12345678",
-            userOverridden = false,
-            storedEnabled = false,
-            storedUrl = "",
-            storedToken = "",
+        val pairedActive = resolveTelemetryConfig(
+            storedEnabled = true,
+            storedUrl = "https://telemetry.example.test/diag/",
+            storedToken = "  tok_paired_123456  ",
         )
-        assertTrue(withDefault.enabled)
-        assertTrue(withDefault.isUsingBuildDefault)
-        assertEquals("https://telemetry.example.test/diag", withDefault.endpointUrl)
-        assertEquals("tok_default_12345678", withDefault.bearerToken)
+        assertTrue(pairedActive.enabled)
+        assertTrue(pairedActive.isConfigured)
+        assertTrue(pairedActive.isActive)
+        assertEquals("https://telemetry.example.test/diag", pairedActive.endpointUrl)
+        assertEquals("tok_paired_123456", pairedActive.bearerToken)
 
-        val withoutDefault = resolveTelemetryConfig(
-            telemetryCapable = true,
-            defaultUrl = "",
-            defaultToken = "",
-            userOverridden = false,
+        val pairedPaused = resolveTelemetryConfig(
             storedEnabled = false,
-            storedUrl = "",
-            storedToken = "",
+            storedUrl = "https://telemetry.example.test/diag/",
+            storedToken = "tok_paired_123456",
         )
-        assertFalse(withoutDefault.enabled)
-        assertFalse(withoutDefault.isUsingBuildDefault)
-        assertFalse(withoutDefault.isConfigured)
-
-        val invalidHttpDefault = resolveTelemetryConfig(
-            telemetryCapable = true,
-            defaultUrl = "http://example.invalid/diag",
-            defaultToken = "tok_default_12345678",
-            userOverridden = false,
-            storedEnabled = false,
-            storedUrl = "",
-            storedToken = "",
-        )
-        assertFalse(invalidHttpDefault.enabled)
-        assertFalse(invalidHttpDefault.isUsingBuildDefault)
-
-        val userOverridden = resolveTelemetryConfig(
-            telemetryCapable = true,
-            defaultUrl = "https://telemetry.example.test/diag",
-            defaultToken = "tok_default_12345678",
-            userOverridden = true,
-            storedEnabled = false,
-            storedUrl = "https://example.invalid/custom/",
-            storedToken = "tok_custom_98765432",
-        )
-        assertFalse(userOverridden.enabled)
-        assertFalse(userOverridden.isUsingBuildDefault)
-        assertEquals("https://example.invalid/custom", userOverridden.endpointUrl)
-        assertEquals("tok_custom_98765432", userOverridden.bearerToken)
+        assertFalse(pairedPaused.enabled)
+        assertTrue(pairedPaused.isConfigured)
+        assertFalse(pairedPaused.isActive)
     }
 
     @Test

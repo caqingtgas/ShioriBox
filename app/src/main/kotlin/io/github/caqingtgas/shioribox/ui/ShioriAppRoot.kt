@@ -56,9 +56,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
-import io.github.caqingtgas.shioribox.diag.PendingTelemetryDeepLink
+import io.github.caqingtgas.shioribox.diag.TelemetryPairingPayload
 import io.github.caqingtgas.shioribox.diag.endpointOrigin
 import io.github.caqingtgas.shioribox.ui.library.GameDetailPanel
 import io.github.caqingtgas.shioribox.ui.library.InfoBadge
@@ -66,6 +65,7 @@ import io.github.caqingtgas.shioribox.ui.library.LibraryScreen
 import io.github.caqingtgas.shioribox.ui.library.SaveManagerDialog
 import io.github.caqingtgas.shioribox.ui.runtime.RuntimeScreen
 import io.github.caqingtgas.shioribox.ui.settings.SettingsScreen
+import io.github.caqingtgas.shioribox.update.ReleaseManifest
 import java.io.File
 
 private enum class TopDestination(val label: String, val icon: ImageVector) {
@@ -85,11 +85,13 @@ fun ShioriAppRoot(
     onLaunchGame: (GameEntryEntity) -> Unit,
     onOpenOfficialVcRedist: () -> Unit,
     onShareFile: (File, String) -> Unit,
+    onInstallUpdateApk: (File, ReleaseManifest) -> Unit,
 ) {
     val workGroups by viewModel.workGroups.collectAsState()
     val selectedGroupDir by viewModel.selectedGroupDirPath.collectAsState()
     val runtimeStatus by viewModel.runtimeStatus.collectAsState()
     val runtimeProgress by viewModel.runtimeProgress.collectAsState()
+    val catalog by viewModel.catalog.collectAsState()
     val isMaintenanceBusy by viewModel.isMaintenanceBusy.collectAsState()
     val isResettingWarm by viewModel.isResettingWarm.collectAsState()
     val logStats by viewModel.logStats.collectAsState()
@@ -98,7 +100,16 @@ fun ShioriAppRoot(
     val telemetryQueueStatus by viewModel.telemetryQueueStatus.collectAsState()
     val isTestingTelemetry by viewModel.isTestingTelemetry.collectAsState()
     val isFlushingTelemetry by viewModel.isFlushingTelemetry.collectAsState()
-    val pendingTelemetryDeepLink by viewModel.pendingTelemetryDeepLink.collectAsState()
+    val pendingPairing by viewModel.pendingPairing.collectAsState()
+    val isVerifyingPairing by viewModel.isVerifyingPairing.collectAsState()
+    val pairingError by viewModel.pairingError.collectAsState()
+    val hotfixRulesState by viewModel.hotfixRulesState.collectAsState()
+    val availableUpdate by viewModel.availableUpdate.collectAsState()
+    val updateBannerDismissed by viewModel.updateBannerDismissed.collectAsState()
+    val isCheckingUpdates by viewModel.isCheckingUpdates.collectAsState()
+    val updateDownloadProgress by viewModel.updateDownloadProgress.collectAsState()
+    val downloadedUpdate by viewModel.downloadedUpdate.collectAsState()
+    val updateDownloadedReady = UpdateTargetMatcher.isMatchingDownload(availableUpdate, downloadedUpdate)
     val pendingImport by viewModel.pendingImport.collectAsState()
     val saveDialog by viewModel.saveDialog.collectAsState()
 
@@ -119,6 +130,11 @@ fun ShioriAppRoot(
     LaunchedEffect(Unit) {
         viewModel.shareFileEvents.collect { (file, mime) ->
             onShareFile(file, mime)
+        }
+    }
+    LaunchedEffect(Unit) {
+        viewModel.installApkEvents.collect { (apk, manifest) ->
+            onInstallUpdateApk(apk, manifest)
         }
     }
 
@@ -186,6 +202,13 @@ fun ShioriAppRoot(
                                 runtimeReady = runtimeStatus.isReadyToLaunch && !isMaintenanceBusy,
                                 isMaintenanceBusy = isMaintenanceBusy,
                                 isExpandedWidth = isExpandedLayout,
+                                availableUpdate = availableUpdate,
+                                updateBannerDismissed = updateBannerDismissed,
+                                updateDownloadProgress = updateDownloadProgress,
+                                updateDownloadedReady = updateDownloadedReady,
+                                onStartAppUpdate = viewModel::startAppUpdateDownload,
+                                onCancelAppUpdate = viewModel::cancelAppUpdateDownload,
+                                onDismissUpdateBanner = viewModel::dismissUpdateBanner,
                                 onSelectGroup = { viewModel.selectWorkGroup(it.gameDirPath) },
                                 onLaunchGame = onLaunchGame,
                                 onImportDirectory = onPickGameDirectory,
@@ -236,7 +259,7 @@ fun ShioriAppRoot(
                         RuntimeScreen(
                             status = runtimeStatus,
                             progress = runtimeProgress,
-                            catalog = viewModel.catalog,
+                            catalog = catalog,
                             gpuRenderer = remember { viewModel.runtimeManager.getGpuRendererString() },
                             onInstallRequiredOnline = viewModel::installRequiredComponentsOnline,
                             onInstallSingleOnline = viewModel::installSingleComponentOnline,
@@ -257,18 +280,28 @@ fun ShioriAppRoot(
                             onGestureConfigChange = viewModel::setGestureConfig,
                             onShowCapsuleChange = viewModel::setShowCapsuleOnLaunch,
                             onVerboseDiagnosticsChange = viewModel::setVerboseDiagnostics,
+                            onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdates,
                             onExportDiagnosticBundle = { viewModel.exportDiagnosticBundle(selectedGroup?.activeEntry) },
                             onClearDiagnosticLogs = viewModel::clearDiagnosticLogs,
                             onResetWarmContainer = viewModel::resetWarmContainer,
                             isResettingWarm = isResettingWarm,
+                            hotfixRulesState = hotfixRulesState,
+                            availableUpdate = availableUpdate,
+                            isCheckingUpdates = isCheckingUpdates,
+                            updateDownloadProgress = updateDownloadProgress,
+                            updateDownloadedReady = updateDownloadedReady,
+                            onCheckUpdatesNow = viewModel::checkUpdatesManually,
+                            onStartAppUpdate = viewModel::startAppUpdateDownload,
+                            onCancelAppUpdate = viewModel::cancelAppUpdateDownload,
+                            onResetHotfixRules = viewModel::resetHotfixRulesToBuiltin,
                             telemetryConfig = telemetryConfig,
                             telemetryQueueStatus = telemetryQueueStatus,
-                            hasBuildDefaultTelemetry = viewModel.hasBuildDefaultTelemetry,
                             isTestingTelemetry = isTestingTelemetry,
                             isFlushingTelemetry = isFlushingTelemetry,
                             onTelemetryEnabledChange = viewModel::setTelemetryEnabled,
-                            onSaveTelemetryConfig = viewModel::saveTelemetryConfig,
-                            onResetTelemetryToBuildDefault = viewModel::resetTelemetryToBuildDefault,
+                            onPastePairingString = viewModel::proposePairingFromClipboard,
+                            onProposeManualPairing = viewModel::proposeManualPairing,
+                            onUnpairTelemetry = viewModel::unpairTelemetryAndClear,
                             onTestTelemetryConnection = viewModel::testTelemetryConnection,
                             onFlushTelemetryQueue = viewModel::flushTelemetryQueueNow,
                             onClearTelemetryQueue = viewModel::clearTelemetryQueue,
@@ -403,113 +436,119 @@ fun ShioriAppRoot(
             )
         }
 
-        // 远程诊断通道切换确认弹窗（仅 Debug 可用）
-        val telemetryDeepLink = pendingTelemetryDeepLink
-        if (BuildConfig.TELEMETRY_CAPABLE && telemetryDeepLink != null) {
-            TelemetryDeepLinkConfirmDialog(
-                pending = telemetryDeepLink,
+        // 远程诊断配对校验确认弹窗（实调 /v1/healthz == 200 后方可落盘）
+        val pairing = pendingPairing
+        if (pairing != null) {
+            TelemetryPairingVerifyDialog(
+                payload = pairing,
                 currentEndpointUrl = telemetryConfig.endpointUrl,
                 pendingQueueCount = telemetryQueueStatus.pendingCount,
-                onConfirm = viewModel::confirmTelemetryDeepLink,
-                onDismiss = viewModel::dismissTelemetryDeepLink,
+                isVerifying = isVerifyingPairing,
+                errorText = pairingError,
+                onConfirm = viewModel::verifyAndCommitPendingPairing,
+                onDismiss = viewModel::dismissPendingPairing,
             )
         }
     }
 }
 
 @Composable
-private fun TelemetryDeepLinkConfirmDialog(
-    pending: PendingTelemetryDeepLink,
+private fun TelemetryPairingVerifyDialog(
+    payload: TelemetryPairingPayload,
     currentEndpointUrl: String,
     pendingQueueCount: Int,
+    isVerifying: Boolean,
+    errorText: String?,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val currentOrigin = endpointOrigin(currentEndpointUrl)
-    val targetOrigin = endpointOrigin(pending.endpointUrl)
+    val targetOrigin = endpointOrigin(payload.endpointUrl)
     val isCrossOrigin = currentOrigin != null && targetOrigin != null && currentOrigin != targetOrigin
-    val rawToken = pending.bearerToken
-    val tokenPreview = when {
-        !rawToken.isNullOrBlank() -> maskDeepLinkTokenPreview(rawToken)
-        isCrossOrigin -> "跨源切换不复用旧凭据（需重新配置）"
-        else -> "保持当前凭据不变"
-    }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("确认切换远程诊断通道") },
+        onDismissRequest = { if (!isVerifying) onDismiss() },
+        title = { Text("确认并验证远程诊断配对") },
         text = {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "HTTPS 地址",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = pending.endpointUrl,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "目标接收地址",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = payload.endpointUrl,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (isCrossOrigin && pendingQueueCount > 0) {
+                            Text(
+                                text = "检测到跨源更换：现有 $pendingQueueCount 份历史待传包不会自动发往新地址。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "访问令牌",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = payload.maskedToken(),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "配对后行为",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = if (payload.enableAfterApply) {
+                                    "验证 /v1/healthz 通过后启用自动回传与完整调试诊断"
+                                } else {
+                                    "验证 /v1/healthz 通过后保存配置（暂不自动上传）"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     }
-                    if (isCrossOrigin && pendingQueueCount > 0) {
-                        Text(
-                            text = "检测到跨源切换：现有 $pendingQueueCount 份历史待传包不会自动发往新地址。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "访问凭据",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = tokenPreview,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = "自动上传",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            text = if (pending.enableAfterApply) "切换后开启" else "切换后保持关闭",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = if (pending.enableAfterApply) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                }
+                if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = onConfirm,
+                enabled = !isVerifying,
                 shape = RoundedCornerShape(12.dp),
             ) {
                 Text(
-                    text = "确认切换",
+                    text = if (isVerifying) "验证中…" else "验证并配对",
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
@@ -517,7 +556,7 @@ private fun TelemetryDeepLinkConfirmDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss, enabled = !isVerifying) {
                 Text(
                     text = "取消",
                     maxLines = 1,
@@ -527,12 +566,4 @@ private fun TelemetryDeepLinkConfirmDialog(
             }
         },
     )
-}
-
-private fun maskDeepLinkTokenPreview(rawToken: String): String {
-    val trimmed = rawToken.trim()
-    if (trimmed.isEmpty()) return "保持当前凭据不变"
-    if (trimmed.length <= 6) return "••••••（${trimmed.length} 字符）"
-    if (trimmed.length <= 10) return "${trimmed.take(2)}••••${trimmed.takeLast(2)}"
-    return "${trimmed.take(4)}••••${trimmed.takeLast(4)}"
 }

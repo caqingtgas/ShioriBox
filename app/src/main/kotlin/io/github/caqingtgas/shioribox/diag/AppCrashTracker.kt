@@ -41,15 +41,27 @@ object AppCrashTracker {
 
     private val installed = AtomicBoolean(false)
     private val consumeLock = Any()
+    @Volatile
+    private var telemetryActiveProvider: () -> Boolean = { false }
+    @Volatile
+    private var onUncaughtCrashHook: (() -> Unit)? = null
 
-    fun install(context: Context) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
+    fun install(
+        context: Context,
+        isTelemetryActive: () -> Boolean = { false },
+        onUncaughtCrash: (() -> Unit)? = null,
+    ) {
+        telemetryActiveProvider = isTelemetryActive
+        onUncaughtCrashHook = onUncaughtCrash
         if (!installed.compareAndSet(false, true)) return
         val appContext = context.applicationContext
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                writePendingCrashSafely(appContext, thread, throwable)
+                runCatching { onUncaughtCrashHook?.invoke() }
+                if (runCatching { telemetryActiveProvider() }.getOrDefault(false)) {
+                    writePendingCrashSafely(appContext, thread, throwable)
+                }
             } catch (_: Throwable) {
                 // Never throw from the crash handler or swallow the original crash.
             } finally {
@@ -63,13 +75,17 @@ object AppCrashTracker {
      * advancing the cursor yet. Call [acknowledgePendingCrashReport] only after the bundle has been
      * durably enqueued into [TelemetryQueueStore].
      */
-    fun peekPendingCrashReport(context: Context): PendingCrashReport? {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return null
+    fun peekPendingCrashReport(
+        context: Context,
+        telemetryActive: Boolean = true,
+        minAllowedTimestampMs: Long = 0L,
+    ): PendingCrashReport? {
+        if (!telemetryActive) return null
         synchronized(consumeLock) {
             val appContext = context.applicationContext
-            val crashPeek = peekPendingCrashFiles(appContext)
+            val crashPeek = peekPendingCrashFiles(appContext, minAllowedTimestampMs)
             val exitPeek = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                runCatching { peekHistoricalExitReasonsApi30(appContext) }.getOrNull()
+                runCatching { peekHistoricalExitReasonsApi30(appContext, minAllowedTimestampMs) }.getOrNull()
             } else {
                 null
             }
@@ -77,7 +93,7 @@ object AppCrashTracker {
             val exitText = exitPeek?.text
 
             if (crashText.isNullOrBlank() && exitText.isNullOrBlank()) {
-                // Still advance cursor if there were only benign normal exits since last boot.
+                // Still advance cursor if there were only benign or pre-pairing exits since last boot.
                 if (exitPeek != null && exitPeek.maxSeenTs > exitPeek.previousSeenTs) {
                     advanceExitCursorLocked(appContext, exitPeek.maxSeenTs)
                 }
@@ -99,7 +115,6 @@ object AppCrashTracker {
      * Commits consumption of a previously peeked [PendingCrashReport] after durable enqueue.
      */
     fun acknowledgePendingCrashReport(context: Context, report: PendingCrashReport) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
         synchronized(consumeLock) {
             val appContext = context.applicationContext
             for (file in report.sourceCrashFiles) {
@@ -108,6 +123,38 @@ object AppCrashTracker {
             if (report.candidateLastExitTs > 0L) {
                 advanceExitCursorLocked(appContext, report.candidateLastExitTs)
             }
+        }
+    }
+
+    fun clearPendingCrashFiles(
+        context: Context,
+        advanceCursorToEpochMs: Long = System.currentTimeMillis(),
+    ) {
+        synchronized(consumeLock) {
+            val appContext = context.applicationContext
+            val logsDir = File(appContext.filesDir, "logs")
+            if (Files.isDirectory(logsDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                logsDir.listFiles { f ->
+                    Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                        f.name.startsWith(PENDING_PREFIX) &&
+                        f.name.endsWith(PENDING_SUFFIX)
+                }.orEmpty().forEach { f ->
+                    runCatching { Files.deleteIfExists(f.toPath()) }
+                }
+            }
+            if (advanceCursorToEpochMs > 0L) {
+                advanceExitCursorLocked(appContext, advanceCursorToEpochMs)
+            }
+        }
+    }
+
+    /**
+     * Advances the historical exit cursor to at least [minEpochMs] (used when pairing is
+     * authorized or revoked so pre-pairing OS exit records are never retroactively uploaded).
+     */
+    fun advanceExitCursor(context: Context, minEpochMs: Long = System.currentTimeMillis()) {
+        synchronized(consumeLock) {
+            advanceExitCursorLocked(context.applicationContext, minEpochMs)
         }
     }
 
@@ -121,7 +168,7 @@ object AppCrashTracker {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = prefs.getLong(KEY_LAST_SEEN_EXIT_TS, 0L)
         if (candidateTs > existing) {
-            prefs.edit().putLong(KEY_LAST_SEEN_EXIT_TS, candidateTs).apply()
+            prefs.edit().putLong(KEY_LAST_SEEN_EXIT_TS, candidateTs).commit()
         }
     }
 
@@ -163,7 +210,27 @@ object AppCrashTracker {
 
     private data class CrashFilePeek(val text: String?, val latestTs: Long, val files: List<File>)
 
-    private fun peekPendingCrashFiles(appContext: Context): CrashFilePeek {
+    internal data class HistoricalExitRecord(
+        val timestampEpochMs: Long,
+        val reason: Int,
+    )
+
+    internal fun filterAuthorizedAbnormalExitRecords(
+        records: List<HistoricalExitRecord>,
+        lastSeenExitTs: Long,
+        minAllowedTimestampMs: Long,
+        abnormalReasons: Set<Int>,
+    ): List<HistoricalExitRecord> {
+        val effectiveFloor = maxOf(lastSeenExitTs, minAllowedTimestampMs)
+        return records
+            .filter { it.timestampEpochMs > effectiveFloor && it.reason in abnormalReasons }
+            .sortedBy { it.timestampEpochMs }
+    }
+
+    private fun peekPendingCrashFiles(
+        appContext: Context,
+        minAllowedTimestampMs: Long = 0L,
+    ): CrashFilePeek {
         val logsDir = File(appContext.filesDir, "logs")
         if (!Files.isDirectory(logsDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             return CrashFilePeek(null, 0L, emptyList())
@@ -177,12 +244,19 @@ object AppCrashTracker {
 
         val combined = StringBuilder()
         var latestTs = 0L
+        val includedFiles = mutableListOf<File>()
         for (file in pendingFiles) {
             val parsedTs = file.name
                 .removePrefix(PENDING_PREFIX)
                 .removeSuffix(PENDING_SUFFIX)
                 .toLongOrNull()
                 ?: file.lastModified()
+            if (minAllowedTimestampMs > 0L && parsedTs < minAllowedTimestampMs) {
+                // Pre-pairing crash file: discard without uploading.
+                runCatching { Files.deleteIfExists(file.toPath()) }
+                continue
+            }
+            includedFiles.add(file)
             if (parsedTs > latestTs) latestTs = parsedTs
 
             val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
@@ -197,7 +271,7 @@ object AppCrashTracker {
             }
         }
         val result = combined.toString().takeIf { it.isNotBlank() }
-        return CrashFilePeek(result, latestTs, pendingFiles)
+        return CrashFilePeek(result, latestTs, includedFiles)
     }
 
     private data class ExitReasonsPeek(
@@ -208,15 +282,19 @@ object AppCrashTracker {
     )
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun peekHistoricalExitReasonsApi30(appContext: Context): ExitReasonsPeek? {
+    private fun peekHistoricalExitReasonsApi30(
+        appContext: Context,
+        minAllowedTimestampMs: Long = 0L,
+    ): ExitReasonsPeek? {
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
         val history = am.getHistoricalProcessExitReasons(appContext.packageName, 0, 5)
         if (history.isEmpty()) return null
 
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lastSeenTs = prefs.getLong(KEY_LAST_SEEN_EXIT_TS, 0L)
+        val effectiveFloorTs = maxOf(lastSeenTs, minAllowedTimestampMs)
 
-        var maxSeenTs = lastSeenTs
+        var maxSeenTs = effectiveFloorTs
         for (info in history) {
             if (info.timestamp > maxSeenTs) {
                 maxSeenTs = info.timestamp
@@ -232,7 +310,7 @@ object AppCrashTracker {
             ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
         )
         val matched = history
-            .filter { it.timestamp > lastSeenTs && it.reason in abnormalReasons }
+            .filter { it.timestamp > effectiveFloorTs && it.reason in abnormalReasons }
             .sortedBy { it.timestamp }
         if (matched.isEmpty()) {
             return ExitReasonsPeek(null, 0L, lastSeenTs, maxSeenTs)

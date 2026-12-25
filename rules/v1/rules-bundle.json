@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "rulesVersion": 2026122501,
+  "minAppVersionCode": 21,
+  "publishedAtUtc": "2026-12-25T12:30:00Z",
+  "notesZh": "ShioriBox v0.3.0 初始云端兼容规则基线（零行为覆写，验证 ECDSA P-256 验签与热更管线）。",
+  "runtimeCatalogOverrides": [],
+  "engineFingerprints": [],
+  "chromiumEngineIds": [],
+  "packerSectionNames": [],
+  "presetRules": [],
+  "launchEnvPolicies": [],
+  "cncDdrawDefaults": {},
+  "cncDdrawSectionOverrides": {},
+  "crashDoctorRules": []
+}

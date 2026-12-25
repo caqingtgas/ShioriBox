@@ -370,7 +370,7 @@ class ShioriRuntimeManager private constructor(
             localeNls.isFile &&
             updateStamp.isFile
 
-        val catalog = RuntimeCatalog.defaultComponents()
+        val catalog = RuntimeCatalog.effectiveComponents()
         if (imageFsUsrLib.isDirectory) {
             catalog.filter { it.type == RuntimeComponentType.IMAGEFS }.forEach { installed.add(it.id) }
         }
@@ -541,7 +541,7 @@ class ShioriRuntimeManager private constructor(
         onProgress: (RuntimeProgress) -> Unit = {},
     ): String {
         val safeDisplayName = ArchiveExtractor.sanitizeDisplayName(displayName)
-        val catalogById = RuntimeCatalog.defaultComponents().associateBy { it.id }
+        val catalogById = RuntimeCatalog.effectiveComponents().associateBy { it.id }
         val lower = safeDisplayName.lowercase(Locale.ROOT)
         return when {
             lower.endsWith(".shioripack") || isShioriPackZip(tmpFile) -> {
@@ -784,7 +784,7 @@ class ShioriRuntimeManager private constructor(
 
                     ensurePrefixDirsForDx9Import(onProgress)
                     val (summary, installedSlotKeys) = importUserDirectX9FileDetailed(tmpFile, displayName, onProgress)
-                    val spec = RuntimeCatalog.defaultComponents().firstOrNull { it.id == DIRECTX9_COMPONENT_ID }
+                    val spec = RuntimeCatalog.effectiveComponents().firstOrNull { it.id == DIRECTX9_COMPONENT_ID }
                     val matchedOfficial = spec?.expectedSha256?.let { Sha256Verifier.verify(tmpFile, it) } == true
                     val allSlotsVerifiedOfficial = matchedOfficial &&
                         discoverUserDirectX9Entries().all { "${it.archLabel}/${it.normalizedFileName}" in installedSlotKeys }
@@ -2286,7 +2286,7 @@ class ShioriRuntimeManager private constructor(
             require(manifest.entries.isNotEmpty()) { "离线包清单为空" }
 
             val stagingRootPath = staging.toPath().toAbsolutePath().normalize()
-            val catalogById = RuntimeCatalog.defaultComponents().associateBy { it.id }
+            val catalogById = RuntimeCatalog.effectiveComponents().associateBy { it.id }
 
             // Phase 1: strictly validate ALL manifest entries & SHA-256 digests BEFORE modifying live runtime
             val validatedEntries = manifest.entries.mapIndexed { idx, entry ->
@@ -2307,7 +2307,7 @@ class ShioriRuntimeManager private constructor(
                 }
 
                 val spec = catalogById[entry.id]
-                require(spec?.type != RuntimeComponentType.DIRECTX9) {
+                require(entry.id != DIRECTX9_COMPONENT_ID && spec?.type != RuntimeComponentType.DIRECTX9) {
                     "开源离线底座包不支持打包专有 DirectX 9.0c 组件，请在组件清单直接下载或单独导入"
                 }
                 val verifiedOfficial = if (spec != null && !spec.expectedSha256.isNullOrBlank()) {
@@ -2330,7 +2330,7 @@ class ShioriRuntimeManager private constructor(
                 onProgress(RuntimeProgress(entry.id, "安装 ${entry.fileName}…", pct))
                 val spec = catalogById[entry.id]
                 if (spec != null) {
-                    require(spec.type != RuntimeComponentType.DIRECTX9) {
+                    require(entry.id != DIRECTX9_COMPONENT_ID && spec.type != RuntimeComponentType.DIRECTX9) {
                         "开源离线底座包不支持打包专有 DirectX 9.0c 组件，请在组件清单直接下载或单独导入"
                     }
                     deployArtifactForSpec(spec, file, onProgress)

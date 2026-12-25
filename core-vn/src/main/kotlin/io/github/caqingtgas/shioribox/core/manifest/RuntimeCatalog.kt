@@ -1,7 +1,99 @@
 package io.github.caqingtgas.shioribox.core.manifest
 
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesVerifier
+
 /** Pinned runtime catalog: 13 open-source artifacts plus optional on-demand Microsoft DirectX 9.0c direct download (zero bundled proprietary files). */
 object RuntimeCatalog {
+    @JvmOverloads
+    fun effectiveComponents(
+        hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
+    ): List<RuntimeComponentSpec> {
+        val defaults = defaultComponents()
+        val overrides = hotfixRules?.runtimeCatalogOverrides.orEmpty()
+        if (overrides.isEmpty()) return defaults
+
+        val merged = LinkedHashMap<String, RuntimeComponentSpec>(defaults.size + overrides.size)
+        for (component in defaults) {
+            merged[component.id] = component
+        }
+        for (override in overrides) {
+            val existing = merged[override.id]
+            if (HotfixRulesVerifier.validateRuntimeComponentOverride(override, existing) != null) {
+                continue
+            }
+            if (existing != null) {
+                val mergedType = override.type ?: existing.type
+                val mergedRequired = if (mergedType == RuntimeComponentType.DIRECTX9) {
+                    false
+                } else {
+                    override.requiredForMvp ?: existing.requiredForMvp
+                }
+                merged[override.id] = existing.copy(
+                    type = mergedType,
+                    displayNameZh = override.displayNameZh ?: existing.displayNameZh,
+                    version = override.version ?: existing.version,
+                    requiredForMvp = mergedRequired,
+                    urls = override.urls ?: existing.urls,
+                    expectedSha256 = override.expectedSha256 ?: existing.expectedSha256,
+                    approxSizeBytes = override.approxSizeBytes ?: existing.approxSizeBytes,
+                    licenseSpdx = override.licenseSpdx ?: existing.licenseSpdx,
+                    archiveFormat = override.archiveFormat ?: existing.archiveFormat,
+                )
+            } else {
+                val type = override.type ?: continue
+                if (type == RuntimeComponentType.DIRECTX9) continue
+                val displayNameZh = override.displayNameZh ?: continue
+                val version = override.version ?: continue
+                val urls = override.urls ?: continue
+                val expectedSha256 = override.expectedSha256 ?: continue
+                val approxSizeBytes = override.approxSizeBytes ?: continue
+                val licenseSpdx = override.licenseSpdx ?: continue
+                val archiveFormat = override.archiveFormat ?: continue
+                merged[override.id] = RuntimeComponentSpec(
+                    id = override.id,
+                    type = type,
+                    displayNameZh = displayNameZh,
+                    version = version,
+                    requiredForMvp = override.requiredForMvp ?: false,
+                    urls = urls,
+                    expectedSha256 = expectedSha256,
+                    approxSizeBytes = approxSizeBytes,
+                    licenseSpdx = licenseSpdx,
+                    archiveFormat = archiveFormat,
+                )
+            }
+        }
+        return merged.values.toList()
+    }
+
+    @JvmOverloads
+    fun buildHotfixNoticesAppendix(
+        hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
+    ): String {
+        if (hotfixRules == null || hotfixRules.runtimeCatalogOverrides.isEmpty()) return ""
+        val defaultById = defaultComponents().associateBy { it.id }
+        val effective = effectiveComponents(hotfixRules)
+        val changed = effective.filter { spec -> defaultById[spec.id] != spec }
+        if (changed.isEmpty()) return ""
+
+        return buildString {
+            appendLine("=== 云端兼容规则动态组件归属补充（规则版本 ${hotfixRules.rulesVersion}）===")
+            if (hotfixRules.publishedAtUtc.isNotBlank()) {
+                appendLine("发布时间：${hotfixRules.publishedAtUtc}")
+            }
+            for (spec in changed) {
+                val tag = if (spec.id in defaultById) "热更覆盖" else "新增组件"
+                appendLine()
+                appendLine("[$tag] ${spec.displayNameZh} (${spec.id}) ${spec.version}")
+                appendLine("  开源许可：${spec.licenseSpdx}")
+                appendLine("  下载源：${spec.urls.joinToString(" | ")}")
+                appendLine("  SHA-256：${spec.expectedSha256.orEmpty()}")
+            }
+        }.trimEnd()
+    }
+
     fun defaultComponents(): List<RuntimeComponentSpec> = listOf(
         // Parts are concatenated in order, then verified against the full imagefs digest.
         RuntimeComponentSpec(

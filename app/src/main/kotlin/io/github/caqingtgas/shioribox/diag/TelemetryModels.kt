@@ -6,21 +6,24 @@ data class TelemetryConfig(
     val enabled: Boolean = false,
     val endpointUrl: String = "",
     val bearerToken: String = "",
-    val isUsingBuildDefault: Boolean = false,
+    val pairingGeneration: Long = 0L,
+    val pairedAtEpochMs: Long = 0L,
 ) {
     val isConfigured: Boolean
         get() = isValidHttpsEndpointUrl(endpointUrl) && isValidBearerToken(bearerToken)
 
+    val isActive: Boolean
+        get() = enabled && isConfigured
+
     fun maskedToken(): String = maskTelemetryToken(bearerToken)
 }
 
-data class PendingTelemetryDeepLink(
+data class TelemetryPairingPayload(
     val endpointUrl: String,
-    val bearerToken: String?,
+    val bearerToken: String,
     val enableAfterApply: Boolean = true,
 ) {
-    fun maskedToken(): String =
-        if (bearerToken.isNullOrBlank()) "保留当前令牌" else maskTelemetryToken(bearerToken)
+    fun maskedToken(): String = maskTelemetryToken(bearerToken)
 }
 
 data class TelemetryQueueStatus(
@@ -53,10 +56,9 @@ data class RegistryBaselineSnapshot(
     val systemRegSections: Map<String, String>,
 )
 
-sealed class DeepLinkParseResult {
-    data object NotTelemetryLink : DeepLinkParseResult()
-    data class Valid(val pending: PendingTelemetryDeepLink) : DeepLinkParseResult()
-    data class Invalid(val reasonZh: String) : DeepLinkParseResult()
+sealed class PairingParseResult {
+    data class Valid(val payload: TelemetryPairingPayload) : PairingParseResult()
+    data class Invalid(val reasonZh: String) : PairingParseResult()
 }
 
 internal fun maskTelemetryToken(rawToken: String): String {
@@ -118,6 +120,16 @@ internal fun endpointOrigin(rawUrl: String): String? {
     val host = uri.host?.lowercase() ?: return null
     val portSuffix = if (uri.port != -1 && uri.port != 443) ":${uri.port}" else ""
     return "https://$host$portSuffix"
+}
+
+internal fun normalizedUrlOrigin(rawUrl: String): String? {
+    val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "https" && scheme != "http") return null
+    val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+    val defaultPort = if (scheme == "https") 443 else 80
+    val portSuffix = if (uri.port != -1 && uri.port != defaultPort) ":${uri.port}" else ""
+    return "$scheme://$host$portSuffix"
 }
 
 internal fun isValidHttpsEndpointUrl(rawUrl: String): Boolean {

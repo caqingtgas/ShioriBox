@@ -1,7 +1,6 @@
 package io.github.caqingtgas.shioribox.data
 
 import android.content.Context
-import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.diag.TelemetryConfig
 import io.github.caqingtgas.shioribox.diag.isValidBearerToken
 import io.github.caqingtgas.shioribox.diag.isValidHttpsEndpointUrl
@@ -16,11 +15,14 @@ data class UserSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val gestureConfig: TouchGestureConfig = TouchGestureConfig(),
     val showCapsuleOnLaunch: Boolean = true,
-    val verboseDiagnostics: Boolean = BuildConfig.DEBUG,
+    val verboseDiagnostics: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
 )
 
 class AppPreferences(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("shioribox_prefs", Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_MAIN, Context.MODE_PRIVATE)
+    private val telemetryPrefs = appContext.getSharedPreferences(PREFS_TELEMETRY_PAIRING, Context.MODE_PRIVATE)
 
     private val _settings = MutableStateFlow(readSettings())
     val settings: StateFlow<UserSettings> = _settings.asStateFlow()
@@ -46,7 +48,8 @@ class AppPreferences(context: Context) {
             themeMode = theme,
             gestureConfig = gesture,
             showCapsuleOnLaunch = prefs.getBoolean("show_capsule", true),
-            verboseDiagnostics = prefs.getBoolean("verbose_diagnostics", BuildConfig.DEBUG),
+            verboseDiagnostics = prefs.getBoolean("verbose_diagnostics", false),
+            autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
         )
     }
 
@@ -78,96 +81,120 @@ class AppPreferences(context: Context) {
         _settings.value = readSettings()
     }
 
-    fun hasBuildDefaultTelemetry(): Boolean {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return false
-        val defaultUrl = normalizeHttpsEndpointUrl(BuildConfig.DEFAULT_TELEMETRY_URL)
-        val defaultToken = BuildConfig.DEFAULT_TELEMETRY_TOKEN.trim()
-        return isValidHttpsEndpointUrl(defaultUrl) && isValidBearerToken(defaultToken)
+    fun updateAutoCheckUpdates(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_check_updates", enabled).apply()
+        _settings.value = readSettings()
     }
 
-    fun updateTelemetryConfig(enabled: Boolean, endpointUrl: String, bearerToken: String) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
+    /**
+     * Persists user-verified pairing credentials in app-private storage (allowBackup=false).
+     * Automatically activates verboseDiagnostics when enabled so D7 diagnostics stay complete in Release builds.
+     */
+    fun pairTelemetry(
+        endpointUrl: String,
+        bearerToken: String,
+        enabled: Boolean = true,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): TelemetryConfig {
         val cleanUrl = normalizeHttpsEndpointUrl(endpointUrl)
         val cleanToken = bearerToken.trim()
-        prefs.edit()
-            .putBoolean(KEY_TELEMETRY_USER_OVERRIDDEN, true)
-            .putBoolean(KEY_TELEMETRY_ENABLED, enabled)
+        val effectiveEnable = enabled && isValidHttpsEndpointUrl(cleanUrl) && isValidBearerToken(cleanToken)
+        val nextGeneration = telemetryPrefs.getLong(KEY_TELEMETRY_PAIRING_GENERATION, 0L) + 1L
+        telemetryPrefs.edit()
+            .putBoolean(KEY_TELEMETRY_ENABLED, effectiveEnable)
             .putString(KEY_TELEMETRY_URL, cleanUrl)
             .putString(KEY_TELEMETRY_TOKEN, cleanToken)
-            .apply()
-        _telemetryConfig.value = readTelemetryConfig()
+            .putLong(KEY_TELEMETRY_PAIRING_GENERATION, nextGeneration)
+            .putLong(KEY_TELEMETRY_PAIRED_AT_MS, nowEpochMs)
+            .commit()
+        val updated = readTelemetryConfig()
+        _telemetryConfig.value = updated
+        if (effectiveEnable && !_settings.value.verboseDiagnostics) {
+            updateVerboseDiagnostics(true)
+        }
+        return updated
     }
 
     fun setTelemetryEnabled(enabled: Boolean) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
         val current = _telemetryConfig.value
-        prefs.edit()
-            .putBoolean(KEY_TELEMETRY_USER_OVERRIDDEN, true)
-            .putBoolean(KEY_TELEMETRY_ENABLED, enabled)
-            .putString(KEY_TELEMETRY_URL, current.endpointUrl)
-            .putString(KEY_TELEMETRY_TOKEN, current.bearerToken)
-            .apply()
+        val effectiveEnable = enabled && current.isConfigured
+        telemetryPrefs.edit()
+            .putBoolean(KEY_TELEMETRY_ENABLED, effectiveEnable)
+            .commit()
         _telemetryConfig.value = readTelemetryConfig()
+        if (effectiveEnable && !_settings.value.verboseDiagnostics) {
+            updateVerboseDiagnostics(true)
+        }
     }
 
-    fun resetTelemetryToBuildDefault() {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
-        prefs.edit()
-            .remove(KEY_TELEMETRY_USER_OVERRIDDEN)
+    fun unpairTelemetry(): Long {
+        val nextGeneration = telemetryPrefs.getLong(KEY_TELEMETRY_PAIRING_GENERATION, 0L) + 1L
+        telemetryPrefs.edit()
             .remove(KEY_TELEMETRY_ENABLED)
             .remove(KEY_TELEMETRY_URL)
             .remove(KEY_TELEMETRY_TOKEN)
-            .apply()
+            .remove(KEY_TELEMETRY_PAIRED_AT_MS)
+            .putLong(KEY_TELEMETRY_PAIRING_GENERATION, nextGeneration)
+            .commit()
         _telemetryConfig.value = readTelemetryConfig()
+        return nextGeneration
     }
 
     private fun readTelemetryConfig(): TelemetryConfig = resolveTelemetryConfig(
-        telemetryCapable = BuildConfig.TELEMETRY_CAPABLE,
-        defaultUrl = BuildConfig.DEFAULT_TELEMETRY_URL,
-        defaultToken = BuildConfig.DEFAULT_TELEMETRY_TOKEN,
-        userOverridden = prefs.getBoolean(KEY_TELEMETRY_USER_OVERRIDDEN, false),
-        storedEnabled = prefs.getBoolean(KEY_TELEMETRY_ENABLED, false),
-        storedUrl = prefs.getString(KEY_TELEMETRY_URL, "") ?: "",
-        storedToken = prefs.getString(KEY_TELEMETRY_TOKEN, "") ?: "",
+        storedEnabled = telemetryPrefs.getBoolean(KEY_TELEMETRY_ENABLED, false),
+        storedUrl = telemetryPrefs.getString(KEY_TELEMETRY_URL, "") ?: "",
+        storedToken = telemetryPrefs.getString(KEY_TELEMETRY_TOKEN, "") ?: "",
+        pairingGeneration = telemetryPrefs.getLong(KEY_TELEMETRY_PAIRING_GENERATION, 0L),
+        pairedAtEpochMs = telemetryPrefs.getLong(KEY_TELEMETRY_PAIRED_AT_MS, 0L),
     )
 
     companion object {
-        private const val KEY_TELEMETRY_USER_OVERRIDDEN = "telemetry_user_overridden"
+        private const val PREFS_MAIN = "shioribox_prefs"
+        private const val PREFS_TELEMETRY_PAIRING = "shioribox_telemetry_pairing"
         private const val KEY_TELEMETRY_ENABLED = "telemetry_enabled"
         private const val KEY_TELEMETRY_URL = "telemetry_url"
         private const val KEY_TELEMETRY_TOKEN = "telemetry_token"
+        private const val KEY_TELEMETRY_PAIRING_GENERATION = "telemetry_pairing_generation"
+        private const val KEY_TELEMETRY_PAIRED_AT_MS = "telemetry_paired_at_ms"
+
+        /** Fast lock-free check for crash handlers before full preference state is available. */
+        fun isTelemetryPairedAndEnabled(context: Context): Boolean {
+            val sp = context.applicationContext.getSharedPreferences(PREFS_TELEMETRY_PAIRING, Context.MODE_PRIVATE)
+            return resolveTelemetryConfig(
+                storedEnabled = sp.getBoolean(KEY_TELEMETRY_ENABLED, false),
+                storedUrl = sp.getString(KEY_TELEMETRY_URL, "") ?: "",
+                storedToken = sp.getString(KEY_TELEMETRY_TOKEN, "") ?: "",
+                pairingGeneration = sp.getLong(KEY_TELEMETRY_PAIRING_GENERATION, 0L),
+                pairedAtEpochMs = sp.getLong(KEY_TELEMETRY_PAIRED_AT_MS, 0L),
+            ).isActive
+        }
     }
 }
 
 internal fun resolveTelemetryConfig(
-    telemetryCapable: Boolean,
-    defaultUrl: String,
-    defaultToken: String,
-    userOverridden: Boolean,
     storedEnabled: Boolean,
     storedUrl: String,
     storedToken: String,
+    pairingGeneration: Long = 0L,
+    pairedAtEpochMs: Long = 0L,
 ): TelemetryConfig {
-    if (!telemetryCapable) return TelemetryConfig()
-    val normDefaultUrl = normalizeHttpsEndpointUrl(defaultUrl)
-    val normDefaultToken = defaultToken.trim()
-    val hasValidDefault = isValidHttpsEndpointUrl(normDefaultUrl) && isValidBearerToken(normDefaultToken)
-    if (!userOverridden) {
-        return if (hasValidDefault) {
-            TelemetryConfig(
-                enabled = true,
-                endpointUrl = normDefaultUrl,
-                bearerToken = normDefaultToken,
-                isUsingBuildDefault = true,
-            )
-        } else {
-            TelemetryConfig()
-        }
+    val cleanUrl = normalizeHttpsEndpointUrl(storedUrl)
+    val cleanToken = storedToken.trim()
+    val valid = isValidHttpsEndpointUrl(cleanUrl) && isValidBearerToken(cleanToken)
+    if (!valid) {
+        return TelemetryConfig(
+            enabled = false,
+            endpointUrl = "",
+            bearerToken = "",
+            pairingGeneration = pairingGeneration,
+            pairedAtEpochMs = 0L,
+        )
     }
     return TelemetryConfig(
         enabled = storedEnabled,
-        endpointUrl = normalizeHttpsEndpointUrl(storedUrl),
-        bearerToken = storedToken.trim(),
-        isUsingBuildDefault = false,
+        endpointUrl = cleanUrl,
+        bearerToken = cleanToken,
+        pairingGeneration = pairingGeneration,
+        pairedAtEpochMs = pairedAtEpochMs,
     )
 }

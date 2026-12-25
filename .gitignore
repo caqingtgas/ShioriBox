@@ -10,6 +10,10 @@ build/
 local.properties
 *.keystore
 *.jks
+*.p12
+*.pfx
+*.pem
+*.key
 *.apk
 *.aab
 
@@ -43,6 +47,9 @@ samples/local/
 .env
 .env.*
 keystore.properties
+signing.properties
+rules-signing.*
+signing/
 telemetry.properties
 *.telemetry.properties
 *.shioripack

@@ -87,9 +87,37 @@
 - **WHEN** 用户先以 ARM64EC + FEXCore 启动 64 位作品，随后切回 WoW64 + Box64 启动 32 位经典作品
 - **THEN** 两次切换均自动重链 `system32/drivers/*.sys` 并双向恢复 `Wow64` 注册表映射，不发生 `MountMgr`/`SharedGpuResources` `c0000142` 加载失败或无虚拟桌面 `explorer.exe` 秒退
 
-### Requirement: `wineserver` 无损注册表落盘与保守 Box64 守护配置（D4 · `v0.2.8` 待真机验真）
-`WarmWineServer.stopAll` MUST 先向健康在跑的 `wineserver` 发送 `-k15`（`SIGTERM -> flush_registry()`）并轮询最多 400ms 确认退服与 `.reg` 写盘，随后再清扫残留客户端；Box64 `wineserver` 单独启用保守 DynaRec（`STRONGMEM=2, BIGBLOCK=0, CALLRET=0, FASTNAN=0`），注册表工具退出强制冷落盘；MUST NOT 退回 `-k9`、裸 `-k` 或先杀客户端再停服。（`v0.2.8` 已过服务端单测与隔离实调，待真机覆写补证。）
+### Requirement: `wineserver` 无损注册表落盘与保守 Box64 守护配置（D4 · 手机真机已验真）
+`WarmWineServer.stopAll` MUST 先向健康在跑的 `wineserver` 发送 `-k15`（`SIGTERM -> flush_registry()`）并轮询最多 400ms 确认退服与 `.reg` 写盘，随后再清扫残留客户端；Box64 `wineserver` 单独启用保守 DynaRec（`STRONGMEM=2, BIGBLOCK=0, CALLRET=0, FASTNAN=0`），注册表工具退出强制冷落盘；MUST NOT 退回 `-k9`、裸 `-k` 或先杀客户端再停服。
 
 #### Scenario: 注册表工具退出时安全写盘且不触发 Box64 `wineserver` 崩溃
 - **WHEN** 可执行注册表辅助工具写入键值后退出并触发 `WarmWineServer.stopAll`
 - **THEN** 停服流程先向 `wineserver` 发送 `-k15` 触发原子 `flush_registry()` 并记录写盘前后 `.reg` 字节数与时间戳，再清扫残留后台服务，注册表写入持久保留
+
+### Requirement: Debug 诊断探针只读无侵入与 D4/D5/D6/Unity 不变量隔离
+向运行时层新增的 5 维诊断探针（画布缩略与黑屏率采样、X11 窗口树只读转储、分时运行态心跳、SELinux `/proc` 读错显式化、`.reg` 前后段只读比对与现场快照）MUST 严格保持只读无副作用、单次采样有界耗时与异常隔离，且 MUST NOT 修改既有 D4（`WarmWineServer.stopAll` 先 `-k15` 退服再清客户端及 Box64 `wineserver` 保守 DynaRec）、D5（`WRAPPER_LOG_LEVEL=info,error` 与分号黑名单）、D6（ARM64EC/FEXCore 驱动重链与无虚拟桌面约束）以及 Unity 启动参数。
+
+#### Scenario: 诊断采样异常或关闭时零影响容器启停核心行为
+- **WHEN** 心跳、画布采样或 `.reg` 对比过程中发生 I/O 或权限异常，或关闭详细诊断
+- **THEN** 异常被局部吞并并记入诊断摘要，不中断游戏进程，不改变 `WarmWineServer.stopAll` 先 `-k15` 后清客户端的执行顺序、Box64 参数与 Unity 启动命令行
+
+### Requirement: 异步 X11 输入派发与写超时断连防 ANR（`v0.2.11` · 手机真机已验真）
+`XServer` 的 `injectPointer*` 与 `injectKey*` MUST 迁离 Android 主线程，经 256 容量单线程有界异步派发器执行（尾端移动合并、键鼠按键严格 FIFO）；底层 `xconnector_epoll.c` MUST 对已接受客户端配置 `SO_SNDTIMEO = 1000ms` 并使用 `MSG_NOSIGNAL` 发送，写超时或断管时异步断开僵死连接而不阻塞主线程。
+
+#### Scenario: 后端 X11 客户端僵死时前台触控与返回键不发生 ANR
+- **WHEN** 某 Wine 客户端停止读取 X11 socket 而用户持续触屏或退出游戏
+- **THEN** 输入派发在后台异步处理并在 1000ms 写超时后安全断开僵死客户端，主线程保持响应无 ANR
+
+### Requirement: 合规按需 DirectX 9.0c 统一组件与纯被动双架构提取（D1 · `v0.2.12` 手机真机已验真）
+可选组件 `directx9-jun2010` MUST 以 D1 合规方式并入 `RuntimeCatalog` 可选清单（仓库、APK 与 `.shioripack` 均零内置、零再分发）：仅在用户主动触发时直连微软官方 CDN 下载并强校验固定 SHA-256（支持合作式实时取消）或经统一「导入离线包」识别本地文件，由内置 `cabextract` 纯被动非执行提取 31 种 / 62 个双架构原生 `d3dx9_24..43` + `d3dcompiler_33..43` DLL，按 PE 架构分流并自动写入 `=n,b` 覆写，同时 `.shioripack` 原子拒绝打包非开源组件。
+
+#### Scenario: 用户按需拉取 DirectX 9.0c 并保护 `.shioripack` 开源纯净性
+- **WHEN** 用户在底座页点击下载 DirectX 9.0c，随后导出 `.shioripack` 离线包
+- **THEN** 客户端直连微软官方地址并校验 SHA-256 后被动提取 62 个双架构原生 DLL 启用 `=n,b` 覆写，而 `.shioripack` 拒绝包含该专有组件
+
+### Requirement: 32 位 WoW64 DXVK 显存映射修复、`cnc-ddraw` 托管 GDI 与 Zink/WineD3D 补齐（`v0.2.13` 待手机真机验真）
+系统 MUST 解除 32 位 WoW64 环境下 `WRAPPER_DISABLE_PLACED=1` 与 `BOX64_MMAP32=0` 互斥（不影响 64 位 Unity DXVK 与 Zink）；部署 `CNC_DDRAW` 时 MUST 生成/覆写托管 `syswow64/ddraw.ini`（强制 `renderer=gdi` 并保留其余兼容项、设置 `CNC_DDRAW_CONFIG_FILE` 并纳入温热签名与字节一致性校验）；默认补齐 `ZINK_DESCRIPTORS=lazy`、`ZINK_DEBUG=compact`、`MESA_SHADER_CACHE_*` 与仅 `WINED3D` 注入的 `WINE_D3D_CONFIG`。（手机真机图形表现待补验。）
+
+#### Scenario: 32 位 DDraw 与 DXVK 作品分别应用托管 GDI 与 32 位安全显存映射
+- **WHEN** 分别启动 `CNC_DDRAW` 路线与 32 位 WoW64 `DXVK` 路线视觉小说
+- **THEN** `CNC_DDRAW` 强制生效 `renderer=gdi` 托管 `ddraw.ini`，32 位 `DXVK` 不注入冲突高地址映射标志且 64 位 Unity 路径保持原样

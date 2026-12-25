@@ -10,6 +10,8 @@ import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 import java.util.Locale
 
 object AdrenoPresetRouter {
@@ -33,10 +35,12 @@ object AdrenoPresetRouter {
         engine: EngineMatch,
         pe: PeInspectionResult,
         gpuRenderer: String?,
-        localeOverride: GameLocale? = null
+        localeOverride: GameLocale? = null,
+        hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
     ): LaunchPreset {
         val gpu = detectAdrenoGeneration(gpuRenderer)
-        val isChromiumEngine = engine.engineId.lowercase(Locale.ROOT) in CHROMIUM_ENGINE_IDS
+        val isChromiumEngine = engine.engineId.lowercase(Locale.ROOT) in CHROMIUM_ENGINE_IDS ||
+            hotfixRules?.chromiumEngineIds.orEmpty().any { it.trim().equals(engine.engineId, ignoreCase = true) }
         val modern64 = pe.architecture in setOf(PeArchitecture.X86_64, PeArchitecture.ARM64) &&
             engine.engineId in setOf("unity", "unreal")
         val usesDirect3d = pe.usesDirect3d9 || pe.usesDirect3d11 || pe.requiresD3dx9 ||
@@ -59,7 +63,7 @@ object AdrenoPresetRouter {
         } else {
             WineRuntimeMode.WOW64_BOX64
         }
-        return LaunchPreset(
+        var preset = LaunchPreset(
             wineRuntime = wineRuntime,
             renderer = renderer,
             vulkanDriver = driver,
@@ -74,5 +78,38 @@ object AdrenoPresetRouter {
                 if (preferDxvk && gpu == AdrenoGeneration.OTHER_GPU) add("未识别到支持的 Adreno 型号，默认使用 WineD3D。")
             }
         )
+        val hasD3d9 = pe.usesDirect3d9 || pe.requiresD3dx9
+        for (rule in hotfixRules?.presetRules.orEmpty()) {
+            val engineMatches = rule.engineIds.isEmpty() ||
+                rule.engineIds.any { it.equals(engine.engineId, ignoreCase = true) }
+            val archMatches = rule.peArchitectures.isEmpty() || pe.architecture in rule.peArchitectures
+            val gpuMatches = rule.gpuGenerations.isEmpty() || gpu in rule.gpuGenerations
+            val packedMatches = rule.requiresPacked == null || pe.isPacked == rule.requiresPacked
+            val d3d9Matches = rule.requiresD3d9 == null || hasD3d9 == rule.requiresD3d9
+            val d3d11Matches = rule.requiresD3d11 == null || pe.usesDirect3d11 == rule.requiresD3d11
+            val ddrawMatches = rule.requiresDirectDraw == null || pe.usesDirectDraw == rule.requiresDirectDraw
+            if (!engineMatches || !archMatches || !gpuMatches || !packedMatches ||
+                !d3d9Matches || !d3d11Matches || !ddrawMatches
+            ) {
+                continue
+            }
+            val nextRenderer = if (isChromiumEngine) {
+                RendererBackend.WINED3D
+            } else {
+                rule.renderer ?: preset.renderer
+            }
+            val nextNotes = if (!rule.noteZh.isNullOrBlank() && rule.noteZh !in preset.notesZh) {
+                preset.notesZh + rule.noteZh
+            } else {
+                preset.notesZh
+            }
+            preset = preset.copy(
+                renderer = nextRenderer,
+                wineRuntime = rule.wineRuntime ?: preset.wineRuntime,
+                virtualDesktop = rule.virtualDesktop ?: preset.virtualDesktop,
+                notesZh = nextNotes,
+            )
+        }
+        return preset
     }
 }

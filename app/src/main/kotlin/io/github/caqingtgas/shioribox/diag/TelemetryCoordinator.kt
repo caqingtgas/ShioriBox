@@ -51,41 +51,124 @@ class TelemetryCoordinator(
     private val drainMutex = Mutex()
     private val drainPendingAgain = AtomicBoolean(false)
     private val retryJobRef = AtomicReference<Job?>(null)
-    private val networkCallbackRegistered = AtomicBoolean(false)
+    private val networkCallbackLock = Any()
+    private var activeNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private val networkSubscriptionGate = NetworkSubscriptionGate(
+        onRegister = {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@NetworkSubscriptionGate false
+            val callback = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val cfg = preferences.telemetryConfig.value
+                    if (!cfg.isActive) return
+                    if (queueStore.snapshotStatus().pendingCount <= 0) return
+                    scope.launch {
+                        drainQueue(ignoreBackoff = false, requireAutoEnabled = true)
+                    }
+                }
+            }
+            val registered = runCatching {
+                cm.registerDefaultNetworkCallback(callback)
+                true
+            }.getOrDefault(false)
+            if (registered) {
+                synchronized(networkCallbackLock) { activeNetworkCallback = callback }
+            }
+            registered
+        },
+        onUnregister = {
+            val existing = synchronized(networkCallbackLock) {
+                val cb = activeNetworkCallback
+                activeNetworkCallback = null
+                cb
+            } ?: return@NetworkSubscriptionGate
+            runCatching {
+                val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return@runCatching
+                cm.unregisterNetworkCallback(existing)
+            }
+        },
+    )
 
     private val _queueStatus = MutableStateFlow(
-        if (BuildConfig.TELEMETRY_CAPABLE) queueStore.snapshotStatus() else TelemetryQueueStatus(),
+        if (preferences.telemetryConfig.value.isConfigured) queueStore.snapshotStatus() else TelemetryQueueStatus(),
     )
     val queueStatus: StateFlow<TelemetryQueueStatus> = _queueStatus.asStateFlow()
 
     fun onAppStartup() {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
+        val cfg = preferences.telemetryConfig.value
+        if (!cfg.isActive) {
+            // Strict Three-Zeros when unpaired/disabled: zero network callbacks, zero crash reads, zero background traffic.
+            unregisterNetworkRecoveryCallback()
+            return
+        }
         registerNetworkRecoveryCallbackOnce()
+        val capturedGen = cfg.pairingGeneration
+        val capturedOrigin = normalizedUrlOrigin(cfg.endpointUrl).orEmpty()
         scope.launch {
             refreshStatus(isUploading = false)
-            val cfg = preferences.telemetryConfig.value
-            if (cfg.enabled && cfg.isConfigured) {
-                val pendingCrash = runCatching { AppCrashTracker.peekPendingCrashReport(appContext) }.getOrNull()
-                if (pendingCrash != null) {
-                    val enqueued = runCatching { enqueueCrashBundle(pendingCrash) }.onFailure { err ->
-                        LauncherLogger.error(
-                            runtimeManager.getLogsDir(),
-                            "Telemetry",
-                            "Failed to pack pending crash bundle: ${err.message}",
-                            err,
-                        )
-                    }.getOrDefault(false)
-                    if (enqueued) {
-                        AppCrashTracker.acknowledgePendingCrashReport(appContext, pendingCrash)
-                    }
+            val pendingCrash = runCatching {
+                AppCrashTracker.peekPendingCrashReport(
+                    context = appContext,
+                    telemetryActive = true,
+                    minAllowedTimestampMs = cfg.pairedAtEpochMs,
+                )
+            }.getOrNull()
+            if (pendingCrash != null) {
+                val enqueued = runCatching {
+                    enqueueCrashBundle(pendingCrash, capturedGen, capturedOrigin)
+                }.onFailure { err ->
+                    LauncherLogger.error(
+                        runtimeManager.getLogsDir(),
+                        "Telemetry",
+                        "Failed to pack pending crash bundle: ${err.message}",
+                        err,
+                    )
+                }.getOrDefault(false)
+                if (enqueued) {
+                    AppCrashTracker.acknowledgePendingCrashReport(appContext, pendingCrash)
                 }
-                drainQueue(ignoreBackoff = false, requireAutoEnabled = true)
             }
+            drainQueue(ignoreBackoff = false, requireAutoEnabled = true)
         }
     }
 
+    /**
+     * Atomically commits a verified pairing transition (first pair, credential update, or cross-origin switch):
+     * advances pairing generation, sets historical crash boundary, cancels in-flight sends, holds/invalidates
+     * prior endpoint tasks, and updates network subscription.
+     */
+    suspend fun applyVerifiedPairing(
+        endpointUrl: String,
+        bearerToken: String,
+        enableAfterApply: Boolean,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ): TelemetryConfig {
+        val updated = preferences.pairTelemetry(
+            endpointUrl = endpointUrl,
+            bearerToken = bearerToken,
+            enabled = enableAfterApply,
+            nowEpochMs = nowEpochMs,
+        )
+        // Never retroactively pick up OS exit records from before this pairing authorization.
+        AppCrashTracker.advanceExitCursor(appContext, nowEpochMs)
+
+        // Every pairing generation transition (whether cross-origin or same-origin credential rotation)
+        // revokes in-flight sends and holds prior-generation items as manual-only so they never cause
+        // cross-endpoint delivery or automatic retry loops.
+        retryJobRef.getAndSet(null)?.cancel()
+        uploader.cancelInFlightCalls()
+        withContext(Dispatchers.IO) {
+            queueStore.invalidateOnEndpointSwitch(updated.pairingGeneration)
+            drainMutex.withLock {
+                queueStore.invalidateOnEndpointSwitch(updated.pairingGeneration)
+                refreshStatus(isUploading = false)
+            }
+        }
+        onAutoUploadPreferenceChanged()
+        return updated
+    }
+
     fun holdExistingQueueForManualOnly(): Int {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return 0
         val marked = queueStore.markAllPendingManualOnly()
         if (marked > 0) {
             scheduleNextRetryIfNeeded()
@@ -94,37 +177,50 @@ class TelemetryCoordinator(
     }
 
     fun onAutoUploadPreferenceChanged() {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
         val cfg = preferences.telemetryConfig.value
-        if (cfg.enabled && cfg.isConfigured) {
+        if (cfg.isActive) {
+            registerNetworkRecoveryCallbackOnce()
             scope.launch {
+                refreshStatus(isUploading = false)
                 drainQueue(ignoreBackoff = false, requireAutoEnabled = true)
             }
         } else {
+            unregisterNetworkRecoveryCallback()
             retryJobRef.getAndSet(null)?.cancel()
+            uploader.cancelInFlightCalls()
+            refreshStatus(isUploading = false)
+        }
+    }
+
+    suspend fun unpairAndClearAll(): Int {
+        unregisterNetworkRecoveryCallback()
+        retryJobRef.getAndSet(null)?.cancel()
+        val unpairGeneration = preferences.unpairTelemetry()
+        uploader.cancelInFlightCalls()
+        // Immediately bump queue floor & wipe files under queueStore.lock so no late pack can enqueue.
+        val immediateRemoved = withContext(Dispatchers.IO) {
+            queueStore.invalidateOnUnpair(unpairGeneration)
+        }
+        return withContext(Dispatchers.IO) {
+            drainMutex.withLock {
+                val extraRemoved = queueStore.invalidateOnUnpair(unpairGeneration)
+                AppCrashTracker.clearPendingCrashFiles(appContext)
+                _queueStatus.value = TelemetryQueueStatus()
+                immediateRemoved + extraRemoved
+            }
         }
     }
 
     private fun registerNetworkRecoveryCallbackOnce() {
-        if (!networkCallbackRegistered.compareAndSet(false, true)) return
-        runCatching {
-            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    val cfg = preferences.telemetryConfig.value
-                    if (!cfg.enabled || !cfg.isConfigured) return
-                    if (queueStore.snapshotStatus().pendingCount <= 0) return
-                    scope.launch {
-                        drainQueue(ignoreBackoff = false, requireAutoEnabled = true)
-                    }
-                }
-            })
-        }
+        networkSubscriptionGate.ensureRegistered()
+    }
+
+    private fun unregisterNetworkRecoveryCallback() {
+        networkSubscriptionGate.ensureUnregistered()
     }
 
     fun captureRegistryBaseline(): RegistryBaselineSnapshot? {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return null
-        if (!preferences.telemetryConfig.value.enabled) return null
+        if (!preferences.telemetryConfig.value.isActive) return null
         return runCatching {
             RegistrySectionDiff.captureBaseline(runtimeManager.getPrefixDir())
         }.getOrNull()
@@ -135,12 +231,16 @@ class TelemetryCoordinator(
         outcome: VnSessionOutcome,
         regBaseline: RegistryBaselineSnapshot?,
     ) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
         val cfg = preferences.telemetryConfig.value
-        if (!cfg.enabled || !cfg.isConfigured) return
+        if (!cfg.isActive) return
+        val capturedGeneration = cfg.pairingGeneration
+        val capturedOrigin = normalizedUrlOrigin(cfg.endpointUrl).orEmpty()
 
         scope.launch {
             runCatching {
+                if (!isPairingStillAuthorized(capturedGeneration, capturedOrigin, requireActive = true)) {
+                    return@runCatching
+                }
                 val nowMs = System.currentTimeMillis()
                 val sessionStartEpochMs = (nowMs - outcome.durationMs).coerceAtLeast(0L)
                 val logsDir = runtimeManager.getLogsDir()
@@ -212,6 +312,8 @@ class TelemetryCoordinator(
                     game = game,
                     canvas = canvas,
                     runtimeStatusOverride = statusSnapshot,
+                    pairingGeneration = capturedGeneration,
+                    targetOrigin = capturedOrigin,
                 ) {
                     putJsonObject("outcome") {
                         put("exitCode", outcome.exitCode)
@@ -227,7 +329,7 @@ class TelemetryCoordinator(
                     }
                 }
 
-                val outZip = queueStore.allocateZipFile(bundleId)
+                val stagedZip = queueStore.allocateStagingZipFile(bundleId, capturedGeneration)
                 val packed = IncrementalTelemetryPacker.pack(
                     input = TelemetryBundleInput(
                         bundleId = bundleId,
@@ -249,21 +351,28 @@ class TelemetryCoordinator(
                         engineLogs = engineLogs,
                         canvasSnapshotJpeg = canvas?.jpegBytes,
                     ),
-                    outputZip = outZip,
+                    outputZip = stagedZip,
                 )
 
-                val enqueued = queueStore.enqueue(
-                    QueuedTelemetryItem(
+                val finalZipName = queueStore.allocateZipFile(packed.bundleId).name
+                val enqueued = queueStore.enqueueStaged(
+                    item = QueuedTelemetryItem(
                         bundleId = packed.bundleId,
                         sessionId = packed.sessionId,
                         trigger = packed.trigger,
-                        zipFileName = packed.zipFile.name,
+                        zipFileName = finalZipName,
                         sizeBytes = packed.sizeBytes,
                         sha256Hex = packed.sha256Hex,
                         appVersion = BuildConfig.VERSION_NAME,
                         deviceLabel = deviceLabel(),
                         createdAtEpochMs = nowMs,
+                        pairingGeneration = capturedGeneration,
+                        targetOrigin = capturedOrigin,
                     ),
+                    stagedFile = packed.zipFile,
+                    isAuthorizedLocked = {
+                        isPairingStillAuthorized(capturedGeneration, capturedOrigin, requireActive = true)
+                    },
                 )
                 refreshStatus(isUploading = false)
                 if (enqueued) {
@@ -287,9 +396,12 @@ class TelemetryCoordinator(
         note: String,
         regBaseline: RegistryBaselineSnapshot?,
     ): Result<String> {
-        if (!BuildConfig.TELEMETRY_CAPABLE) {
-            return Result.failure(IllegalStateException("当前构建未启用远程诊断"))
+        val activeCfg = preferences.telemetryConfig.value
+        if (!activeCfg.isActive) {
+            return Result.failure(IllegalStateException("请先在设置页完成远程诊断配对并开启回传"))
         }
+        val capturedGeneration = activeCfg.pairingGeneration
+        val capturedOrigin = normalizedUrlOrigin(activeCfg.endpointUrl).orEmpty()
         return withContext(Dispatchers.IO) {
             runCatching {
                 val live = runCatching {
@@ -349,6 +461,8 @@ class TelemetryCoordinator(
                     game = game,
                     canvas = canvas,
                     runtimeStatusOverride = statusSnapshot,
+                    pairingGeneration = capturedGeneration,
+                    targetOrigin = capturedOrigin,
                 ) {
                     putJsonObject("manualReport") {
                         putJsonArray("tags") {
@@ -364,7 +478,7 @@ class TelemetryCoordinator(
                     }
                 }
 
-                val outZip = queueStore.allocateZipFile(bundleId)
+                val stagedZip = queueStore.allocateStagingZipFile(bundleId, capturedGeneration)
                 val packed = IncrementalTelemetryPacker.pack(
                     input = TelemetryBundleInput(
                         bundleId = bundleId,
@@ -385,31 +499,41 @@ class TelemetryCoordinator(
                         engineLogs = engineLogs,
                         canvasSnapshotJpeg = canvas?.jpegBytes,
                     ),
-                    outputZip = outZip,
+                    outputZip = stagedZip,
                 )
 
-                queueStore.enqueue(
-                    QueuedTelemetryItem(
+                val finalZipName = queueStore.allocateZipFile(packed.bundleId).name
+                val enqueued = queueStore.enqueueStaged(
+                    item = QueuedTelemetryItem(
                         bundleId = packed.bundleId,
                         sessionId = packed.sessionId,
                         trigger = packed.trigger,
-                        zipFileName = packed.zipFile.name,
+                        zipFileName = finalZipName,
                         sizeBytes = packed.sizeBytes,
                         sha256Hex = packed.sha256Hex,
                         appVersion = BuildConfig.VERSION_NAME,
                         deviceLabel = deviceLabel(),
                         createdAtEpochMs = nowMs,
+                        pairingGeneration = capturedGeneration,
+                        targetOrigin = capturedOrigin,
                     ),
+                    stagedFile = packed.zipFile,
+                    isAuthorizedLocked = {
+                        isPairingStillAuthorized(capturedGeneration, capturedOrigin, requireActive = false)
+                    },
                 )
                 refreshStatus(isUploading = false)
+                if (!enqueued) {
+                    return@runCatching "远程诊断配对已变更或解除，本次上报已取消"
+                }
 
                 val cfg = preferences.telemetryConfig.value
-                if (!cfg.isConfigured) {
-                    return@runCatching "现场诊断已暂存本地队列，请在设置中配置远程服务后上传"
+                if (!cfg.isConfigured || cfg.pairingGeneration != capturedGeneration) {
+                    return@runCatching "远程诊断通道已变更，本次诊断未自动发送"
                 }
 
                 // Upload ONLY this manually captured bundle; never piggyback unrelated historical queued bundles.
-                when (val outcome = uploadSingleBundle(packed.bundleId)) {
+                when (val outcome = uploadSingleBundle(packed.bundleId, capturedGeneration, capturedOrigin)) {
                     is UploadOutcome.Accepted ->
                         if (outcome.duplicate) "现场诊断已确认送达（幂等去重）" else "现场诊断已上报完成"
                     is UploadOutcome.PermanentFailure ->
@@ -427,32 +551,26 @@ class TelemetryCoordinator(
         }
     }
 
-    suspend fun testConnection(endpointUrl: String): HealthCheckResult {
-        if (!BuildConfig.TELEMETRY_CAPABLE) {
-            return HealthCheckResult(
-                reachable = false,
-                httpCode = null,
-                latencyMs = 0L,
-                messageZh = "当前构建未启用远程诊断",
-            )
-        }
-        return withContext(Dispatchers.IO) {
-            uploader.healthCheck(endpointUrl)
-        }
+    suspend fun testConnection(endpointUrl: String): HealthCheckResult = withContext(Dispatchers.IO) {
+        uploader.healthCheck(endpointUrl)
     }
 
     suspend fun flushQueueNow(): String {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return "当前构建未启用远程诊断"
         return withContext(Dispatchers.IO) {
             val cfg = preferences.telemetryConfig.value
             if (!cfg.isConfigured) {
-                return@withContext "请先填写有效的 HTTPS 诊断地址与访问令牌"
+                return@withContext "请先在设置页完成远程诊断配对"
             }
             val current = queueStore.snapshotStatus()
             if (current.pendingCount == 0) {
                 return@withContext "当前没有待上传的诊断包"
             }
-            val summary = drainQueue(ignoreBackoff = true, requireAutoEnabled = false)
+            val summary = drainQueue(
+                ignoreBackoff = true,
+                requireAutoEnabled = false,
+                pinnedManualGeneration = cfg.pairingGeneration,
+                pinnedManualOrigin = normalizedUrlOrigin(cfg.endpointUrl).orEmpty(),
+            )
             when {
                 summary.uploaded > 0 && summary.remaining == 0 ->
                     "已上传 ${summary.uploaded} 份诊断包"
@@ -467,7 +585,6 @@ class TelemetryCoordinator(
     }
 
     suspend fun clearQueue(): Int {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return 0
         return withContext(Dispatchers.IO) {
             drainMutex.withLock {
                 val removed = queueStore.clearAll()
@@ -477,7 +594,14 @@ class TelemetryCoordinator(
         }
     }
 
-    private suspend fun enqueueCrashBundle(report: PendingCrashReport): Boolean {
+    private suspend fun enqueueCrashBundle(
+        report: PendingCrashReport,
+        capturedGeneration: Long,
+        capturedOrigin: String,
+    ): Boolean {
+        if (!isPairingStillAuthorized(capturedGeneration, capturedOrigin, requireActive = true)) {
+            return false
+        }
         val nowMs = System.currentTimeMillis()
         val sessionId = "crash_${report.crashTimestampEpochMs}"
         val bundleId = IncrementalTelemetryPacker.generateBundleId(
@@ -501,6 +625,8 @@ class TelemetryCoordinator(
             game = null,
             canvas = null,
             runtimeStatusOverride = statusSnapshot,
+            pairingGeneration = capturedGeneration,
+            targetOrigin = capturedOrigin,
         ) {
             putJsonObject("crash") {
                 put("crashTimestampEpochMs", report.crashTimestampEpochMs)
@@ -509,7 +635,7 @@ class TelemetryCoordinator(
             }
         }
 
-        val outZip = queueStore.allocateZipFile(bundleId)
+        val stagedZip = queueStore.allocateStagingZipFile(bundleId, capturedGeneration)
         val packed = IncrementalTelemetryPacker.pack(
             input = TelemetryBundleInput(
                 bundleId = bundleId,
@@ -522,35 +648,47 @@ class TelemetryCoordinator(
                 crashReportText = report.crashReportText,
                 exitReasonsText = report.exitReasonsText,
             ),
-            outputZip = outZip,
+            outputZip = stagedZip,
         )
-        val enqueued = queueStore.enqueue(
-            QueuedTelemetryItem(
+        val finalZipName = queueStore.allocateZipFile(packed.bundleId).name
+        val enqueued = queueStore.enqueueStaged(
+            item = QueuedTelemetryItem(
                 bundleId = packed.bundleId,
                 sessionId = packed.sessionId,
                 trigger = packed.trigger,
-                zipFileName = packed.zipFile.name,
+                zipFileName = finalZipName,
                 sizeBytes = packed.sizeBytes,
                 sha256Hex = packed.sha256Hex,
                 appVersion = BuildConfig.VERSION_NAME,
                 deviceLabel = deviceLabel(),
                 createdAtEpochMs = nowMs,
+                pairingGeneration = capturedGeneration,
+                targetOrigin = capturedOrigin,
             ),
+            stagedFile = packed.zipFile,
+            isAuthorizedLocked = {
+                isPairingStillAuthorized(capturedGeneration, capturedOrigin, requireActive = true)
+            },
         )
         refreshStatus(isUploading = false)
         return enqueued
     }
 
-    private suspend fun uploadSingleBundle(bundleId: String): UploadOutcome = drainMutex.withLock {
+    private suspend fun uploadSingleBundle(
+        bundleId: String,
+        expectedGeneration: Long,
+        expectedOrigin: String,
+    ): UploadOutcome = drainMutex.withLock {
         val cfg = preferences.telemetryConfig.value
-        if (!cfg.isConfigured) {
-            return@withLock UploadOutcome.RetryableFailure(null, "未配置有效的远程诊断通道")
+        val liveOrigin = normalizedUrlOrigin(cfg.endpointUrl).orEmpty()
+        if (!cfg.isConfigured || cfg.pairingGeneration != expectedGeneration || liveOrigin != expectedOrigin) {
+            return@withLock UploadOutcome.RetryableFailure(null, "远程诊断通道已变更或解除，已停止本次上传")
         }
-        val item = queueStore.findPendingById(bundleId)
+        val item = queueStore.findAutoSendEligibleById(bundleId, expectedGeneration, expectedOrigin)
             ?: return@withLock if (queueStore.isAlreadyUploaded(bundleId)) {
                 UploadOutcome.Accepted(200, duplicate = true, messageZh = "已上传诊断包（$bundleId）")
             } else {
-                UploadOutcome.PermanentFailure(0, "待上传诊断包不在本地队列")
+                UploadOutcome.RetryableFailure(null, "诊断包所属配对已变更或已移出队列")
             }
         val zipFile = runCatching { queueStore.resolveZipFile(item) }.getOrNull()
         if (zipFile == null || !zipFile.isFile) {
@@ -566,6 +704,13 @@ class TelemetryCoordinator(
                 bearerToken = cfg.bearerToken,
                 item = item,
                 zipFile = zipFile,
+                preExecuteAuthorize = {
+                    val live = preferences.telemetryConfig.value
+                    live.isConfigured &&
+                        live.pairingGeneration == expectedGeneration &&
+                        normalizedUrlOrigin(live.endpointUrl).orEmpty() == expectedOrigin &&
+                        queueStore.findAutoSendEligibleById(bundleId, expectedGeneration, expectedOrigin) != null
+                },
             )
             val doneAt = System.currentTimeMillis()
             when (outcome) {
@@ -591,19 +736,21 @@ class TelemetryCoordinator(
 
     private fun scheduleNextRetryIfNeeded() {
         val cfg = preferences.telemetryConfig.value
-        if (!BuildConfig.TELEMETRY_CAPABLE || !cfg.enabled || !cfg.isConfigured) {
+        if (!cfg.isActive) {
             retryJobRef.getAndSet(null)?.cancel()
             return
         }
-        val nextAt = queueStore.earliestNextRetryEpochMs(includeManualOnly = false) ?: run {
+        val nextAt = queueStore.earliestNextRetryEpochMs(
+            includeManualOnly = false,
+            expectedGeneration = cfg.pairingGeneration,
+        ) ?: run {
             retryJobRef.getAndSet(null)?.cancel()
             return
         }
         val waitMs = (nextAt - System.currentTimeMillis()).coerceAtLeast(1_000L)
         val newJob = scope.launch {
             delay(waitMs)
-            val liveCfg = preferences.telemetryConfig.value
-            if (liveCfg.enabled && liveCfg.isConfigured) {
+            if (preferences.telemetryConfig.value.isActive) {
                 drainQueue(ignoreBackoff = false, requireAutoEnabled = true)
             }
         }
@@ -621,8 +768,11 @@ class TelemetryCoordinator(
     private suspend fun drainQueue(
         ignoreBackoff: Boolean,
         requireAutoEnabled: Boolean,
+        pinnedManualGeneration: Long? = null,
+        pinnedManualOrigin: String? = null,
     ): DrainSummary {
-        if (!BuildConfig.TELEMETRY_CAPABLE) {
+        val cfg = preferences.telemetryConfig.value
+        if (!cfg.isConfigured || (requireAutoEnabled && !cfg.enabled)) {
             return DrainSummary(0, 0, 0, null)
         }
         if (!ignoreBackoff) {
@@ -633,7 +783,12 @@ class TelemetryCoordinator(
             }
             var summary: DrainSummary? = null
             try {
-                summary = drainLocked(ignoreBackoff = false, requireAutoEnabled = requireAutoEnabled)
+                summary = drainLocked(
+                    ignoreBackoff = false,
+                    requireAutoEnabled = requireAutoEnabled,
+                    pinnedManualGeneration = pinnedManualGeneration,
+                    pinnedManualOrigin = pinnedManualOrigin,
+                )
                 return summary
             } finally {
                 drainMutex.unlock()
@@ -647,7 +802,12 @@ class TelemetryCoordinator(
             }
         } else {
             return drainMutex.withLock {
-                drainLocked(ignoreBackoff = true, requireAutoEnabled = requireAutoEnabled)
+                drainLocked(
+                    ignoreBackoff = true,
+                    requireAutoEnabled = requireAutoEnabled,
+                    pinnedManualGeneration = pinnedManualGeneration,
+                    pinnedManualOrigin = pinnedManualOrigin,
+                )
             }
         }
     }
@@ -655,6 +815,8 @@ class TelemetryCoordinator(
     private fun drainLocked(
         ignoreBackoff: Boolean,
         requireAutoEnabled: Boolean,
+        pinnedManualGeneration: Long? = null,
+        pinnedManualOrigin: String? = null,
     ): DrainSummary {
         var uploaded = 0
         var dropped = 0
@@ -662,71 +824,21 @@ class TelemetryCoordinator(
         var hitRetryableFailure = false
         refreshStatus(isUploading = true)
         try {
-            while (true) {
-                val cfg = preferences.telemetryConfig.value
-                if (!cfg.isConfigured || (requireAutoEnabled && !cfg.enabled)) {
-                    break
-                }
-                val nowMs = System.currentTimeMillis()
-                // Manual flush (`!requireAutoEnabled`) explicitly authorizes sending held cross-origin items;
-                // automatic background drains strictly exclude held historical items across restarts.
-                val eligible = queueStore.peekEligible(
-                    nowEpochMs = nowMs,
-                    ignoreBackoff = ignoreBackoff,
-                    includeManualOnly = !requireAutoEnabled,
-                )
-                if (eligible.isEmpty()) break
-
-                hitRetryableFailure = false
-                for (item in eligible) {
-                    val liveCfg = preferences.telemetryConfig.value
-                    if (!liveCfg.isConfigured || (requireAutoEnabled && !liveCfg.enabled)) {
-                        hitRetryableFailure = true
-                        break
-                    }
-                    val zipFile = runCatching { queueStore.resolveZipFile(item) }.getOrNull()
-                    if (zipFile == null || !zipFile.isFile) {
-                        queueStore.dropUnretryable(item.bundleId, "本地诊断包文件不存在，已移出队列")
-                        dropped++
-                        continue
-                    }
-
-                    val outcome = uploader.uploadBundle(
-                        endpointUrl = liveCfg.endpointUrl,
-                        bearerToken = liveCfg.bearerToken,
-                        item = item,
-                        zipFile = zipFile,
-                    )
-                    val doneAt = System.currentTimeMillis()
-                    when (outcome) {
-                        is UploadOutcome.Accepted -> {
-                            queueStore.markUploaded(item.bundleId, outcome.messageZh, doneAt)
-                            uploaded++
-                            lastMessage = outcome.messageZh
-                        }
-                        is UploadOutcome.PermanentFailure -> {
-                            queueStore.dropUnretryable(item.bundleId, outcome.messageZh, doneAt)
-                            dropped++
-                            lastMessage = outcome.messageZh
-                        }
-                        is UploadOutcome.RetryableFailure -> {
-                            val backoffMs = computeBackoffMs(item.attempts)
-                            queueStore.recordRetryableFailure(
-                                bundleId = item.bundleId,
-                                errorText = outcome.messageZh,
-                                nextRetryAfterEpochMs = doneAt + backoffMs,
-                                nowEpochMs = doneAt,
-                            )
-                            lastMessage = outcome.messageZh
-                            hitRetryableFailure = true
-                            break
-                        }
-                    }
-                    refreshStatus(isUploading = true)
-                }
-                if (hitRetryableFailure) break
-                if (!drainPendingAgain.getAndSet(false)) break
-            }
+            val result = drainQueueLockedCore(
+                queueStore = queueStore,
+                uploader = uploader,
+                readLiveConfig = { preferences.telemetryConfig.value },
+                ignoreBackoff = ignoreBackoff,
+                requireAutoEnabled = requireAutoEnabled,
+                consumePendingAgain = { drainPendingAgain.getAndSet(false) },
+                onProgress = { refreshStatus(isUploading = true) },
+                pinnedManualGeneration = pinnedManualGeneration,
+                pinnedManualOrigin = pinnedManualOrigin,
+            )
+            uploaded = result.uploaded
+            dropped = result.dropped
+            lastMessage = result.lastMessage
+            hitRetryableFailure = result.hitRetryableFailure
         } finally {
             refreshStatus(isUploading = false)
         }
@@ -745,6 +857,18 @@ class TelemetryCoordinator(
         )
     }
 
+    private fun isPairingStillAuthorized(
+        expectedGeneration: Long,
+        expectedOrigin: String,
+        requireActive: Boolean,
+    ): Boolean {
+        val live = preferences.telemetryConfig.value
+        val enabledOk = if (requireActive) live.isActive else live.isConfigured
+        if (!enabledOk) return false
+        if (live.pairingGeneration != expectedGeneration) return false
+        return normalizedUrlOrigin(live.endpointUrl).orEmpty() == expectedOrigin
+    }
+
     private fun refreshStatus(isUploading: Boolean) {
         _queueStatus.value = queueStore.snapshotStatus(isUploading = isUploading)
     }
@@ -757,6 +881,8 @@ class TelemetryCoordinator(
         game: GameEntryEntity?,
         canvas: CanvasFrameSnapshot?,
         runtimeStatusOverride: RuntimeInstallStatus? = null,
+        pairingGeneration: Long = 0L,
+        targetOrigin: String = "",
         extra: JsonObjectBuilder.() -> Unit = {},
     ): String {
         val status = runtimeStatusOverride ?: runCatching { runtimeManager.getStatus() }.getOrNull()
@@ -770,6 +896,8 @@ class TelemetryCoordinator(
             put("sessionId", sessionId)
             put("trigger", trigger)
             put("capturedAtEpochMs", capturedAtEpochMs)
+            put("pairingGeneration", pairingGeneration)
+            put("targetOrigin", targetOrigin)
             put("device", deviceLabel())
             put("androidRelease", Build.VERSION.RELEASE)
             put("androidSdk", Build.VERSION.SDK_INT)
@@ -821,10 +949,179 @@ class TelemetryCoordinator(
     private fun deviceLabel(): String =
         "${Build.MANUFACTURER} ${Build.MODEL}".trim()
 
+    internal class NetworkSubscriptionGate(
+        private val onRegister: () -> Boolean,
+        private val onUnregister: () -> Unit,
+    ) {
+        private val lock = Any()
+        private var registered = false
+
+        val isRegistered: Boolean
+            get() = synchronized(lock) { registered }
+
+        fun ensureRegistered(): Boolean = synchronized(lock) {
+            if (registered) return@synchronized false
+            val ok = onRegister()
+            if (ok) {
+                registered = true
+            }
+            ok
+        }
+
+        fun ensureUnregistered(): Boolean = synchronized(lock) {
+            if (!registered) return@synchronized false
+            registered = false
+            onUnregister()
+            true
+        }
+    }
+
+    internal data class DrainCoreResult(
+        val uploaded: Int,
+        val dropped: Int,
+        val lastMessage: String?,
+        val hitRetryableFailure: Boolean,
+    )
+
     companion object {
         private const val TRIGGER_SESSION_EXIT = "session_exit"
         private const val TRIGGER_MANUAL_CAPSULE = "manual_capsule"
         private const val TRIGGER_APP_CRASH = "app_crash"
+
+        internal fun drainQueueLockedCore(
+            queueStore: TelemetryQueueStore,
+            uploader: TelemetryUploader,
+            readLiveConfig: () -> TelemetryConfig,
+            ignoreBackoff: Boolean,
+            requireAutoEnabled: Boolean,
+            consumePendingAgain: () -> Boolean = { false },
+            onProgress: () -> Unit = {},
+            onBeforeItemRecheck: (QueuedTelemetryItem) -> Unit = {},
+            isConfigValid: (TelemetryConfig) -> Boolean = { it.isConfigured },
+            pinnedManualGeneration: Long? = null,
+            pinnedManualOrigin: String? = null,
+        ): DrainCoreResult {
+            var uploaded = 0
+            var dropped = 0
+            var lastMessage: String? = null
+            var hitRetryableFailure = false
+            val initialCfg = readLiveConfig()
+            val manualGen = if (!requireAutoEnabled) pinnedManualGeneration ?: initialCfg.pairingGeneration else null
+            val manualOrigin = if (!requireAutoEnabled) {
+                pinnedManualOrigin ?: normalizedUrlOrigin(initialCfg.endpointUrl).orEmpty()
+            } else null
+
+            while (true) {
+                val cfg = readLiveConfig()
+                if (!isConfigValid(cfg) || (requireAutoEnabled && !cfg.enabled)) {
+                    break
+                }
+                if (!requireAutoEnabled &&
+                    (cfg.pairingGeneration != manualGen || normalizedUrlOrigin(cfg.endpointUrl).orEmpty() != manualOrigin)
+                ) {
+                    break
+                }
+                val nowMs = System.currentTimeMillis()
+                val eligible = queueStore.peekEligible(
+                    nowEpochMs = nowMs,
+                    ignoreBackoff = ignoreBackoff,
+                    includeManualOnly = !requireAutoEnabled,
+                    expectedGeneration = if (requireAutoEnabled) cfg.pairingGeneration else null,
+                )
+                if (eligible.isEmpty()) break
+
+                hitRetryableFailure = false
+                for (item in eligible) {
+                    onBeforeItemRecheck(item)
+                    val liveCfg = readLiveConfig()
+                    if (!isConfigValid(liveCfg) || (requireAutoEnabled && !liveCfg.enabled)) {
+                        hitRetryableFailure = true
+                        break
+                    }
+                    val liveOrigin = normalizedUrlOrigin(liveCfg.endpointUrl).orEmpty()
+                    if (!requireAutoEnabled && (liveCfg.pairingGeneration != manualGen || liveOrigin != manualOrigin)) {
+                        hitRetryableFailure = true
+                        break
+                    }
+                    // Re-verify live queue ownership & pairing generation immediately before HTTP send.
+                    val authorizedItem = if (requireAutoEnabled) {
+                        queueStore.findAutoSendEligibleById(
+                            bundleId = item.bundleId,
+                            expectedGeneration = liveCfg.pairingGeneration,
+                            expectedOrigin = liveOrigin,
+                        )
+                    } else {
+                        queueStore.findPendingById(item.bundleId)
+                    } ?: continue
+
+                    val zipFile = runCatching { queueStore.resolveZipFile(authorizedItem) }.getOrNull()
+                    if (zipFile == null || !zipFile.isFile) {
+                        queueStore.dropUnretryable(authorizedItem.bundleId, "本地诊断包文件不存在，已移出队列")
+                        dropped++
+                        continue
+                    }
+
+                    val expectedGenForCall = liveCfg.pairingGeneration
+                    val expectedOriginForCall = liveOrigin
+                    val outcome = uploader.uploadBundle(
+                        endpointUrl = liveCfg.endpointUrl,
+                        bearerToken = liveCfg.bearerToken,
+                        item = authorizedItem,
+                        zipFile = zipFile,
+                        preExecuteAuthorize = {
+                            val latest = readLiveConfig()
+                            val latestOrigin = normalizedUrlOrigin(latest.endpointUrl).orEmpty()
+                            if (!isConfigValid(latest) || latest.pairingGeneration != expectedGenForCall || latestOrigin != expectedOriginForCall) {
+                                false
+                            } else if (requireAutoEnabled) {
+                                latest.enabled &&
+                                    queueStore.findAutoSendEligibleById(
+                                        bundleId = authorizedItem.bundleId,
+                                        expectedGeneration = expectedGenForCall,
+                                        expectedOrigin = expectedOriginForCall,
+                                    ) != null
+                            } else {
+                                queueStore.findPendingById(authorizedItem.bundleId) != null
+                            }
+                        },
+                    )
+                    val doneAt = System.currentTimeMillis()
+                    when (outcome) {
+                        is UploadOutcome.Accepted -> {
+                            queueStore.markUploaded(authorizedItem.bundleId, outcome.messageZh, doneAt)
+                            uploaded++
+                            lastMessage = outcome.messageZh
+                        }
+                        is UploadOutcome.PermanentFailure -> {
+                            queueStore.dropUnretryable(authorizedItem.bundleId, outcome.messageZh, doneAt)
+                            dropped++
+                            lastMessage = outcome.messageZh
+                        }
+                        is UploadOutcome.RetryableFailure -> {
+                            val backoffMs = computeBackoffMs(authorizedItem.attempts)
+                            queueStore.recordRetryableFailure(
+                                bundleId = authorizedItem.bundleId,
+                                errorText = outcome.messageZh,
+                                nextRetryAfterEpochMs = doneAt + backoffMs,
+                                nowEpochMs = doneAt,
+                            )
+                            lastMessage = outcome.messageZh
+                            hitRetryableFailure = true
+                            break
+                        }
+                    }
+                    onProgress()
+                }
+                if (hitRetryableFailure) break
+                if (!consumePendingAgain()) break
+            }
+            return DrainCoreResult(
+                uploaded = uploaded,
+                dropped = dropped,
+                lastMessage = lastMessage,
+                hitRetryableFailure = hitRetryableFailure,
+            )
+        }
 
         internal fun computeBackoffMs(attempts: Int): Long {
             val clampedShift = attempts.coerceIn(0, 6)

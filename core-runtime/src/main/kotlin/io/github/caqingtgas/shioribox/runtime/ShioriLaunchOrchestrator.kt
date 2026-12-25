@@ -24,6 +24,7 @@ import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
 import io.github.caqingtgas.shioribox.core.doctor.CrashContext
 import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
+import io.github.caqingtgas.shioribox.core.engine.AdrenoPresetRouter
 import io.github.caqingtgas.shioribox.core.engine.EngineFingerprinter
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
 import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
@@ -32,6 +33,7 @@ import io.github.caqingtgas.shioribox.core.locale.RegValueType
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
 import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
+import io.github.caqingtgas.shioribox.core.model.AdrenoGeneration
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
@@ -39,6 +41,9 @@ import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.pe.PeInspector
+import io.github.caqingtgas.shioribox.core.rules.HotfixLaunchEnvPolicy
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesVerifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -608,38 +613,265 @@ class ShioriLaunchOrchestrator(
             // unless Box64's own MMAP32 placement mode is active (Winlator-CMOD mutual-exclusion rule).
             if (!useArm64Ec && box64Mmap32 == "1") "1" else "0"
 
+        internal const val CNC_DDRAW_BASELINE_FILENAME = ".shiori_ddraw_ini.base"
+        private const val CNC_DDRAW_EMPTY_BASELINE_SENTINEL = "; ShioriBox pristine cnc-ddraw baseline: none\n"
+
+        internal data class CncDdrawTemplatePlan(
+            val templateText: String?,
+            val baselineSnapshotToPersist: String? = null,
+        )
+
         internal fun resolveCncDdrawIniTemplate(
             componentIni: File?,
             prefixRoot: File,
             prefixIni: File,
-        ): String? {
+        ): String? = resolveCncDdrawIniTemplatePlan(componentIni, prefixRoot, prefixIni).templateText
+
+        internal fun resolveCncDdrawIniTemplatePlan(
+            componentIni: File?,
+            prefixRoot: File,
+            prefixIni: File,
+            baselineIni: File = File(prefixIni.parentFile, CNC_DDRAW_BASELINE_FILENAME),
+        ): CncDdrawTemplatePlan {
             val fromComponent = componentIni?.takeIf {
                 Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) &&
                     it.length() <= MAX_UPSTREAM_CNC_DDRAW_INI_BYTES
             }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
-            if (fromComponent != null) return fromComponent
+            if (fromComponent != null) {
+                return CncDdrawTemplatePlan(templateText = fromComponent, baselineSnapshotToPersist = null)
+            }
+            val fromBaseline = baselineIni.takeIf {
+                runCatching { ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, it) }.isSuccess &&
+                    Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                    it.length() <= MAX_UPSTREAM_CNC_DDRAW_INI_BYTES
+            }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+            if (fromBaseline != null) {
+                val effectiveText = if (fromBaseline == CNC_DDRAW_EMPTY_BASELINE_SENTINEL || fromBaseline.isBlank()) {
+                    null
+                } else {
+                    fromBaseline
+                }
+                return CncDdrawTemplatePlan(templateText = effectiveText, baselineSnapshotToPersist = null)
+            }
             val fromPrefix = prefixIni.takeIf {
                 runCatching { ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, it) }.isSuccess &&
                     Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) &&
                     it.length() <= MAX_UPSTREAM_CNC_DDRAW_INI_BYTES
             }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
-            return fromPrefix
+            return CncDdrawTemplatePlan(
+                templateText = fromPrefix,
+                baselineSnapshotToPersist = fromPrefix ?: CNC_DDRAW_EMPTY_BASELINE_SENTINEL,
+            )
         }
 
-        internal fun buildShioriCncDdrawIni(upstreamIniText: String?): String {
+        internal fun stageManagedCncDdrawIni(
+            componentIni: File?,
+            prefixRoot: File,
+            prefixIni: File,
+            hotfixDefaults: Map<String, String> = emptyMap(),
+            hotfixSectionOverrides: Map<String, Map<String, String>> = emptyMap(),
+            baselineIni: File = File(prefixIni.parentFile, CNC_DDRAW_BASELINE_FILENAME),
+        ): String {
+            val plan = resolveCncDdrawIniTemplatePlan(componentIni, prefixRoot, prefixIni, baselineIni)
+            plan.baselineSnapshotToPersist?.let { snapshot ->
+                ArchiveExtractor.writeTextIfChangedNoFollow(prefixRoot, baselineIni, snapshot)
+            }
+            val rendered = buildShioriCncDdrawIni(
+                upstreamIniText = plan.templateText,
+                hotfixDefaults = hotfixDefaults,
+                hotfixSectionOverrides = hotfixSectionOverrides,
+            )
+            ArchiveExtractor.writeTextIfChangedNoFollow(prefixRoot, prefixIni, rendered)
+            return rendered
+        }
+
+        private data class ValidatedCncDdrawSection(
+            val displayName: String,
+            val entries: LinkedHashMap<String, String>,
+        )
+
+        private val HOTFIX_FORBIDDEN_RUNTIME_ENV_KEYS = setOf(
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "PATH",
+            "WINESERVER",
+            "WINEPREFIX",
+            "WINELOADER",
+            "WINEDLLPATH",
+            "WINEDLLOVERRIDES",
+            "WINE_NO_DUPLICATE_EXPLORER",
+            "WRAPPER_DISABLE_PLACED",
+            "HOME",
+            "USER",
+            "TMPDIR",
+            "PREFIX",
+            "DISPLAY",
+            "VK_ICD_FILENAMES",
+            "CNC_DDRAW_CONFIG_FILE",
+        )
+        private val ALLOWED_WRAPPER_LOG_LEVEL_TOKENS = setOf("info", "error", "shader", "validation", "bcn")
+        private val REQUIRED_DXVK_BLACKLIST_TOKENS = setOf("VK_EXT_swapchain_maintenance1", "VK_KHR_present_id")
+
+        private fun isSafeHotfixEnvMutation(
+            key: String,
+            value: String?,
+            renderer: RendererBackend,
+        ): Boolean {
+            if (!HotfixRulesVerifier.isAllowedHotfixEnvMutation(key, value)) return false
+            val upperKey = key.uppercase(Locale.ROOT)
+            if (upperKey in HOTFIX_FORBIDDEN_RUNTIME_ENV_KEYS) return false
+            if (upperKey == "WRAPPER_LOG_LEVEL" && value != null) {
+                val tokens = value.split(',').map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }
+                if (tokens.isEmpty() || tokens.any { it !in ALLOWED_WRAPPER_LOG_LEVEL_TOKENS }) return false
+            }
+            if (upperKey == "WRAPPER_EXTENSION_BLACKLIST") {
+                if (value == null) {
+                    if (isDxvk(renderer)) return false
+                } else {
+                    if (',' in value) return false
+                    if (isDxvk(renderer)) {
+                        val tokens = value.split(';').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+                        if (!tokens.containsAll(REQUIRED_DXVK_BLACKLIST_TOKENS)) return false
+                    }
+                }
+            }
+            return true
+        }
+
+        internal fun applyHotfixLaunchEnvPolicies(
+            env: MutableMap<String, String>,
+            renderer: RendererBackend,
+            useArm64Ec: Boolean,
+            engineId: String,
+            gpuGeneration: AdrenoGeneration,
+            policies: List<HotfixLaunchEnvPolicy>,
+        ): List<String> {
+            if (policies.isEmpty()) return emptyList()
+            val appliedPolicyIds = mutableListOf<String>()
+            var anyBox64Mmap32Mutated = false
+            for (policy in policies) {
+                val rendererMatch = policy.renderers.isEmpty() || renderer in policy.renderers
+                val arm64Match = policy.useArm64Ec == null || policy.useArm64Ec == useArm64Ec
+                val engineMatch = policy.engineIds.isEmpty() || policy.engineIds.any { it.equals(engineId, ignoreCase = true) }
+                val gpuMatch = policy.gpuGenerations.isEmpty() || gpuGeneration in policy.gpuGenerations
+                if (!rendererMatch || !arm64Match || !engineMatch || !gpuMatch) continue
+
+                var mutated = false
+
+                for (key in policy.unsetEnv) {
+                    if (isSafeHotfixEnvMutation(key, null, renderer)) {
+                        env.remove(key)
+                        mutated = true
+                        if (key == "BOX64_MMAP32") anyBox64Mmap32Mutated = true
+                    }
+                }
+                for ((key, value) in policy.setEnv) {
+                    if (isSafeHotfixEnvMutation(key, value, renderer)) {
+                        env[key] = value
+                        mutated = true
+                        if (key == "BOX64_MMAP32") anyBox64Mmap32Mutated = true
+                    }
+                }
+                if (mutated) {
+                    appliedPolicyIds.add(policy.policyId)
+                }
+            }
+            // Enforce D5 contract invariant unconditionally after all policies merge:
+            // WRAPPER_DISABLE_PLACED is strictly derived from (!useArm64Ec && BOX64_MMAP32 == "1").
+            if (anyBox64Mmap32Mutated || "WRAPPER_DISABLE_PLACED" in env) {
+                env["WRAPPER_DISABLE_PLACED"] = resolveWrapperDisablePlaced(env["BOX64_MMAP32"], useArm64Ec)
+            }
+            return appliedPolicyIds
+        }
+
+        private fun isSafeCncDdrawSection(section: String): Boolean =
+            section.none { it == '\r' || it == '\n' || it == '\u0000' || it == '[' || it == ']' } && !section.contains("..")
+
+        private fun isSafeCncDdrawKey(key: String): Boolean =
+            key.none { it == '\r' || it == '\n' || it == '\u0000' || it == '=' || it == '[' || it == ']' } && !key.contains("..")
+
+        private fun isSafeCncDdrawValue(value: String): Boolean =
+            value.none { it == '\r' || it == '\n' || it == '\u0000' } && !value.contains("..")
+
+        internal fun buildShioriCncDdrawIni(
+            upstreamIniText: String?,
+            hotfixDefaults: Map<String, String> = emptyMap(),
+            hotfixSectionOverrides: Map<String, Map<String, String>> = emptyMap(),
+        ): String {
+            val effectiveDefaults = LinkedHashMap(SHIORI_CNC_DDRAW_DEFAULTS)
+            for ((rawKey, rawValue) in hotfixDefaults) {
+                if (!isSafeCncDdrawKey(rawKey) || !isSafeCncDdrawValue(rawValue)) continue
+                if (!HotfixRulesVerifier.isValidCncDdrawEntry(rawKey, rawValue)) continue
+                val key = rawKey.trim().lowercase(Locale.ROOT)
+                val value = rawValue.trim()
+                if (key.isEmpty() || key == "savesettings") continue
+                effectiveDefaults[key] = value
+            }
+            effectiveDefaults["savesettings"] = "0"
+            val defaultRenderer = effectiveDefaults["renderer"] ?: "gdi"
+
+            val validatedSections = LinkedHashMap<String, ValidatedCncDdrawSection>()
+            for ((rawSection, rawEntries) in hotfixSectionOverrides) {
+                if (!isSafeCncDdrawSection(rawSection)) continue
+                if (!HotfixRulesVerifier.isValidCncDdrawSectionName(rawSection)) continue
+                val trimmedSection = rawSection.trim()
+                val sectionLower = trimmedSection.lowercase(Locale.ROOT)
+                if (sectionLower.isEmpty() || sectionLower == "ddraw") continue
+                val validEntries = LinkedHashMap<String, String>()
+                for ((rawKey, rawValue) in rawEntries) {
+                    if (!isSafeCncDdrawKey(rawKey) || !isSafeCncDdrawValue(rawValue)) continue
+                    if (!HotfixRulesVerifier.isValidCncDdrawEntry(rawKey, rawValue)) continue
+                    val key = rawKey.trim().lowercase(Locale.ROOT)
+                    val value = rawValue.trim()
+                    if (key.isEmpty() || key == "savesettings") continue
+                    validEntries[key] = value
+                }
+                if (validEntries.isEmpty()) continue
+                validatedSections.getOrPut(sectionLower) {
+                    ValidatedCncDdrawSection(trimmedSection, LinkedHashMap())
+                }.entries.putAll(validEntries)
+            }
+
+            fun appendBeforeTrailingBlanks(out: MutableList<String>, linesToAdd: List<String>) {
+                if (linesToAdd.isEmpty()) return
+                val trailingBlanks = mutableListOf<String>()
+                while (out.isNotEmpty() && out.last().isEmpty()) {
+                    trailingBlanks.add(out.removeAt(out.lastIndex))
+                }
+                out.addAll(linesToAdd)
+                out.addAll(trailingBlanks)
+            }
+
             fun appendDefaults(out: MutableList<String>, written: MutableSet<String>) {
-                for ((k, v) in SHIORI_CNC_DDRAW_DEFAULTS) {
+                val pending = mutableListOf<String>()
+                for ((k, v) in effectiveDefaults) {
                     if (written.add(k)) {
+                        pending.add("$k=$v")
+                    }
+                }
+                appendBeforeTrailingBlanks(out, pending)
+            }
+
+            fun appendRemainingSections(out: MutableList<String>, seenOverrideSections: Set<String>) {
+                for ((sectionLower, override) in validatedSections) {
+                    if (sectionLower in seenOverrideSections) continue
+                    if (out.isNotEmpty() && out.last().isNotEmpty()) {
+                        out.add("")
+                    }
+                    out.add("[${override.displayName}]")
+                    for ((k, v) in override.entries) {
                         out.add("$k=$v")
                     }
                 }
             }
+
             if (upstreamIniText.isNullOrBlank()) {
                 val out = mutableListOf(
                     "; ShioriBox managed cnc-ddraw configuration",
                     "[ddraw]",
                 )
                 appendDefaults(out, linkedSetOf())
+                appendRemainingSections(out, emptySet())
                 return out.joinToString("\n") + "\n"
             }
             val normalized = upstreamIniText.removePrefix("\uFEFF")
@@ -652,6 +884,26 @@ class ShioriLaunchOrchestrator(
             var currentSection: String? = null
             var seenDdrawSection = false
             val writtenDdrawKeys = linkedSetOf<String>()
+            val seenOverrideSections = linkedSetOf<String>()
+            val writtenSectionKeys = hashMapOf<String, MutableSet<String>>()
+
+            fun flushCurrentSection() {
+                val section = currentSection ?: return
+                if (section == "ddraw") {
+                    appendDefaults(out, writtenDdrawKeys)
+                    return
+                }
+                val override = validatedSections[section] ?: return
+                val written = writtenSectionKeys.getOrPut(section) { linkedSetOf() }
+                val pending = mutableListOf<String>()
+                for ((k, v) in override.entries) {
+                    if (written.add(k)) {
+                        pending.add("$k=$v")
+                    }
+                }
+                appendBeforeTrailingBlanks(out, pending)
+            }
+
             for (rawLine in lines) {
                 val trimmed = rawLine.trim()
                 val isComment = trimmed.isEmpty() || trimmed.startsWith(";") || trimmed.startsWith("#")
@@ -665,12 +917,13 @@ class ShioriLaunchOrchestrator(
                     } else null
                 } else null
                 if (sectionHeaderName != null) {
-                    if (currentSection == "ddraw") {
-                        appendDefaults(out, writtenDdrawKeys)
-                    }
+                    flushCurrentSection()
                     currentSection = sectionHeaderName
                     if (sectionHeaderName == "ddraw") {
                         seenDdrawSection = true
+                    }
+                    if (sectionHeaderName in validatedSections) {
+                        seenOverrideSections.add(sectionHeaderName)
                     }
                     out.add(rawLine)
                     continue
@@ -679,23 +932,40 @@ class ShioriLaunchOrchestrator(
                     val eqIdx = rawLine.indexOf('=')
                     if (eqIdx > 0) {
                         val key = rawLine.substring(0, eqIdx).trim().lowercase(Locale.ROOT)
-                        if (currentSection == "ddraw" && key in SHIORI_CNC_DDRAW_DEFAULTS) {
+                        val section = currentSection
+                        if (section == "ddraw" && key in effectiveDefaults) {
                             if (writtenDdrawKeys.add(key)) {
-                                out.add("$key=${SHIORI_CNC_DDRAW_DEFAULTS.getValue(key)}")
+                                out.add("$key=${effectiveDefaults.getValue(key)}")
                             }
                             continue
                         }
-                        if (currentSection != null && currentSection != "ddraw" && key == "renderer") {
-                            out.add("renderer=gdi")
-                            continue
+                        if (section != null && section != "ddraw") {
+                            if (key == "savesettings") {
+                                val written = writtenSectionKeys.getOrPut(section) { linkedSetOf() }
+                                if (written.add("savesettings")) {
+                                    out.add("savesettings=0")
+                                }
+                                continue
+                            }
+                            val sectionOverride = validatedSections[section]
+                            if (sectionOverride != null && key in sectionOverride.entries) {
+                                val written = writtenSectionKeys.getOrPut(section) { linkedSetOf() }
+                                if (written.add(key)) {
+                                    out.add("$key=${sectionOverride.entries.getValue(key)}")
+                                }
+                                continue
+                            }
+                            if (key == "renderer") {
+                                out.add("renderer=$defaultRenderer")
+                                continue
+                            }
                         }
                     }
                 }
                 out.add(rawLine)
             }
-            if (currentSection == "ddraw") {
-                appendDefaults(out, writtenDdrawKeys)
-            }
+            flushCurrentSection()
+            appendRemainingSections(out, seenOverrideSections)
             if (!seenDdrawSection) {
                 val header = mutableListOf(
                     "; ShioriBox managed cnc-ddraw configuration",
@@ -1001,6 +1271,7 @@ class ShioriLaunchOrchestrator(
     ): PreparedRuntimeLaunch {
         val logsDir = runtimeManager.getLogsDir()
         val t0 = System.currentTimeMillis()
+        val activeHotfix = HotfixRulesHolder.current()
 
         // 1. Validate canonical executable boundary & determine exact working directory
         val gameDirCanon = request.gameDir.canonicalFile
@@ -1109,9 +1380,16 @@ class ShioriLaunchOrchestrator(
             )
         }
         val cncIniDest = File(syswow64Dir, "ddraw.ini")
-        val patchedCncIni = if (effectiveRenderer == RendererBackend.CNC_DDRAW && cncDll != null) {
-            val templateText = resolveCncDdrawIniTemplate(cncConfig, prefixRoot, cncIniDest)
-            buildShioriCncDdrawIni(templateText)
+        val cncIniBaseline = File(syswow64Dir, CNC_DDRAW_BASELINE_FILENAME)
+        val cncIniTemplatePlan = if (effectiveRenderer == RendererBackend.CNC_DDRAW && cncDll != null) {
+            resolveCncDdrawIniTemplatePlan(cncConfig, prefixRoot, cncIniDest, cncIniBaseline)
+        } else null
+        val patchedCncIni = if (cncIniTemplatePlan != null) {
+            buildShioriCncDdrawIni(
+                upstreamIniText = cncIniTemplatePlan.templateText,
+                hotfixDefaults = activeHotfix?.cncDdrawDefaults.orEmpty(),
+                hotfixSectionOverrides = activeHotfix?.cncDdrawSectionOverrides.orEmpty(),
+            )
         } else null
         val patchedCncIniBytes = patchedCncIni?.toByteArray(Charsets.UTF_8)
         val rendererOverrides = buildRendererDllOverrides(
@@ -1140,6 +1418,7 @@ class ShioriLaunchOrchestrator(
                     add("cnc-ddraw-ini:${Sha256Verifier.sha256Hex(it)}")
                 }
                 addAll(detectedNativeDx9.map { warmRevision(it.file) })
+                activeHotfix?.rulesVersion?.let { add("hotfix-rules:$it") }
             },
         )
         val saved = synchronized(sessionStateLock) { warmServer.takeUnless { resetWarmOnExit } }
@@ -1182,6 +1461,9 @@ class ShioriLaunchOrchestrator(
                     "$dxvkId staged system32=${dxvkFiles.summary.stagedX64Dlls} syswow64=${dxvkFiles.summary.stagedX32Dlls}")
             }
             cncDll?.let { ArchiveExtractor.safeCopyFileNoFollow(it, prefixRoot, File(syswow64Dir, "ddraw.dll")) }
+            cncIniTemplatePlan?.baselineSnapshotToPersist?.let { snapshot ->
+                ArchiveExtractor.writeTextIfChangedNoFollow(prefixRoot, cncIniBaseline, snapshot)
+            }
             patchedCncIni?.let {
                 ArchiveExtractor.writeTextIfChangedNoFollow(prefixRoot, cncIniDest, it)
             }
@@ -1345,20 +1627,6 @@ class ShioriLaunchOrchestrator(
         // Locale variables for libvnlocale.so + Wine ntdll
         env.putAll(CjkProfileGenerator.buildLocaleEnvVars(effectiveLocale))
 
-        if (dllOverrides.isNotBlank()) {
-            env["WINEDLLOVERRIDES"] = dllOverrides
-        }
-
-        // LD_PRELOAD: libvnlocale.so (fixes Bionic C.UTF-8 trap for BOTH Box64 and ARM64EC)
-        val preloads = mutableListOf<String>()
-        val vnLocaleSo = File(appContext.applicationInfo.nativeLibraryDir, "libvnlocale.so")
-        if (vnLocaleSo.isFile) preloads.add(vnLocaleSo.absolutePath)
-        val sysvShmSo = File(imageFsRoot, "usr/lib/libandroid-sysvshm.so")
-        if (sysvShmSo.isFile) preloads.add(sysvShmSo.absolutePath)
-        if (preloads.isNotEmpty()) {
-            env["LD_PRELOAD"] = preloads.joinToString(":")
-        }
-
         // Box64 AVG-stability tuned presets (aligned with Winlator-CMOD Bionic defaults)
         if (useArm64Ec) {
             applyFexCoreEnv(env, request)
@@ -1399,6 +1667,43 @@ class ShioriLaunchOrchestrator(
             if (applyUnityBox64Overrides(env, request)) {
                 LauncherLogger.info(logsDir, "Box64", "Applied Unity/Mono-safe DynaRec flags (BIGBLOCK=0, CALLRET=0, WEAKBARRIER=1)")
             }
+        }
+
+        // Signed cloud hotfix launch environment overrides (applied after Box64/FEX/Zink/DXVK defaults
+        // and before sealing WINEDLLOVERRIDES / LD_PRELOAD; wineserver prestart still enforces BOX64_WINESERVER_SAFE_ENV).
+        val hotfixEnvPolicies = activeHotfix?.launchEnvPolicies.orEmpty()
+        if (hotfixEnvPolicies.isNotEmpty()) {
+            val gpuGeneration = AdrenoPresetRouter.detectAdrenoGeneration(runtimeManager.getGpuRendererString())
+            val appliedPolicyIds = applyHotfixLaunchEnvPolicies(
+                env = env,
+                renderer = effectiveRenderer,
+                useArm64Ec = useArm64Ec,
+                engineId = request.engineId,
+                gpuGeneration = gpuGeneration,
+                policies = hotfixEnvPolicies,
+            )
+            if (appliedPolicyIds.isNotEmpty()) {
+                LauncherLogger.info(
+                    logsDir,
+                    "Hotfix",
+                    "Applied hotfix v${activeHotfix?.rulesVersion} launch env policies: ${appliedPolicyIds.joinToString(", ")} " +
+                        "(renderer=$effectiveRenderer, useArm64Ec=$useArm64Ec, engine=${request.engineId.ifBlank { "unknown" }}, gpu=$gpuGeneration)",
+                )
+            }
+        }
+
+        if (dllOverrides.isNotBlank()) {
+            env["WINEDLLOVERRIDES"] = dllOverrides
+        }
+
+        // LD_PRELOAD: libvnlocale.so (fixes Bionic C.UTF-8 trap for BOTH Box64 and ARM64EC)
+        val preloads = mutableListOf<String>()
+        val vnLocaleSo = File(appContext.applicationInfo.nativeLibraryDir, "libvnlocale.so")
+        if (vnLocaleSo.isFile) preloads.add(vnLocaleSo.absolutePath)
+        val sysvShmSo = File(imageFsRoot, "usr/lib/libandroid-sysvshm.so")
+        if (sysvShmSo.isFile) preloads.add(sysvShmSo.absolutePath)
+        if (preloads.isNotEmpty()) {
+            env["LD_PRELOAD"] = preloads.joinToString(":")
         }
 
         // Assemble command: invoke `box64 wine <WindowsDOSPath>` directly.

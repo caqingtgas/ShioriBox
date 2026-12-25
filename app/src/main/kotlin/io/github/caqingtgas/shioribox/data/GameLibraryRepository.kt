@@ -536,7 +536,7 @@ class GameLibraryRepository(
             gameDao.getById(gameId)
         }
 
-    fun buildLaunchRequest(entity: GameEntryEntity, verboseDiagnostics: Boolean = BuildConfig.DEBUG): VnLaunchRequest {
+    fun buildLaunchRequest(entity: GameEntryEntity, verboseDiagnostics: Boolean = false): VnLaunchRequest {
         val gameDir = File(entity.gameDirPath).canonicalFile
         val exeFile = File(gameDir, entity.executableName).canonicalFile
         if (exeFile.path != gameDir.path && !exeFile.path.startsWith(gameDir.path + File.separator)) {
@@ -718,7 +718,7 @@ class GameLibraryRepository(
         sessionId: String,
         game: GameEntryEntity?,
         extraLogs: Map<String, String> = emptyMap(),
-        rawDebugMode: Boolean = BuildConfig.DEBUG,
+        rawDebugMode: Boolean = false,
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val logsDir = runtimeManager.getLogsDir()

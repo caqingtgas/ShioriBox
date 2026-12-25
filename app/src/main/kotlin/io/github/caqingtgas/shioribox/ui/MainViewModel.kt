@@ -9,6 +9,7 @@ import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesState
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
@@ -19,12 +20,19 @@ import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.data.UserSettings
 import io.github.caqingtgas.shioribox.diag.*
+import io.github.caqingtgas.shioribox.rules.RulesSyncOutcome
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
 import io.github.caqingtgas.shioribox.runtime.WarmServerResetResult
 import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
+import io.github.caqingtgas.shioribox.update.AppUpdateDownloader
+import io.github.caqingtgas.shioribox.update.ReleaseManifest
+import io.github.caqingtgas.shioribox.update.UpdateCheckResult
+import io.github.caqingtgas.shioribox.update.UpdateDownloadProgress
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -33,6 +41,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +66,40 @@ data class SaveDialogState(
     val locations: List<SaveLocationSummary>,
     val isBusy: Boolean = false,
 )
+
+data class DownloadedUpdateArtifact(
+    val versionCode: Int,
+    val tagName: String,
+    val apkSha256: String,
+    val apkFile: File,
+)
+
+data class PendingApkInstallRequest(
+    val apkFile: File,
+    val manifest: ReleaseManifest,
+)
+
+internal object UpdateTargetMatcher {
+    fun isMatchingDownload(
+        manifest: ReleaseManifest?,
+        downloaded: DownloadedUpdateArtifact?,
+    ): Boolean {
+        if (manifest == null || downloaded == null) return false
+        return downloaded.versionCode == manifest.versionCode &&
+            downloaded.apkSha256.equals(manifest.apkSha256, ignoreCase = true) &&
+            downloaded.apkFile.isFile
+    }
+
+    fun isSameTarget(
+        manifest: ReleaseManifest?,
+        versionCode: Int,
+        apkSha256: String,
+    ): Boolean {
+        if (manifest == null) return false
+        return manifest.versionCode == versionCode &&
+            manifest.apkSha256.equals(apkSha256, ignoreCase = true)
+    }
+}
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as ShioriBoxApplication
@@ -89,8 +132,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val telemetryConfig: StateFlow<TelemetryConfig> = preferences.telemetryConfig
     val telemetryQueueStatus: StateFlow<TelemetryQueueStatus> = app.telemetryCoordinator.queueStatus
-    val hasBuildDefaultTelemetry: Boolean
-        get() = preferences.hasBuildDefaultTelemetry()
+    val hotfixRulesState: StateFlow<HotfixRulesState> = app.hotfixRulesSyncer.state
+
+    val catalog: StateFlow<List<RuntimeComponentSpec>> = hotfixRulesState
+        .map { state -> RuntimeCatalog.effectiveComponents(state.activeBundle) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, RuntimeCatalog.effectiveComponents())
 
     private val _isTestingTelemetry = MutableStateFlow(false)
     val isTestingTelemetry: StateFlow<Boolean> = _isTestingTelemetry.asStateFlow()
@@ -98,8 +144,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isFlushingTelemetry = MutableStateFlow(false)
     val isFlushingTelemetry: StateFlow<Boolean> = _isFlushingTelemetry.asStateFlow()
 
-    private val _pendingTelemetryDeepLink = MutableStateFlow<PendingTelemetryDeepLink?>(null)
-    val pendingTelemetryDeepLink: StateFlow<PendingTelemetryDeepLink?> = _pendingTelemetryDeepLink.asStateFlow()
+    private val _isVerifyingPairing = MutableStateFlow(false)
+    val isVerifyingPairing: StateFlow<Boolean> = _isVerifyingPairing.asStateFlow()
+
+    private val _pairingError = MutableStateFlow<String?>(null)
+    val pairingError: StateFlow<String?> = _pairingError.asStateFlow()
+
+    private val _pendingPairing = MutableStateFlow<TelemetryPairingPayload?>(null)
+    val pendingPairing: StateFlow<TelemetryPairingPayload?> = _pendingPairing.asStateFlow()
+
+    private val _availableUpdate = MutableStateFlow<ReleaseManifest?>(null)
+    val availableUpdate: StateFlow<ReleaseManifest?> = _availableUpdate.asStateFlow()
+
+    private val _updateBannerDismissed = MutableStateFlow(false)
+    val updateBannerDismissed: StateFlow<Boolean> = _updateBannerDismissed.asStateFlow()
+
+    private val _isCheckingUpdates = MutableStateFlow(false)
+    val isCheckingUpdates: StateFlow<Boolean> = _isCheckingUpdates.asStateFlow()
+
+    private val _updateDownloadProgress = MutableStateFlow<UpdateDownloadProgress?>(null)
+    val updateDownloadProgress: StateFlow<UpdateDownloadProgress?> = _updateDownloadProgress.asStateFlow()
+
+    private val _downloadedUpdate = MutableStateFlow<DownloadedUpdateArtifact?>(null)
+    val downloadedUpdate: StateFlow<DownloadedUpdateArtifact?> = _downloadedUpdate.asStateFlow()
+
+    private val _installApkEvents = MutableSharedFlow<Pair<File, ReleaseManifest>>(extraBufferCapacity = 2)
+    val installApkEvents: SharedFlow<Pair<File, ReleaseManifest>> = _installApkEvents.asSharedFlow()
+
+    private val updateTargetLock = Any()
+    private val pendingInstallLock = Any()
+    private var pendingInstallAfterPermission: PendingApkInstallRequest? = null
+
+    private var updateDownloadJob: Job? = null
+    @Volatile
+    private var activeDownloadTarget: Pair<Int, String>? = null
+    private val updateCheckBusy = AtomicBoolean(false)
 
     private val _selectedGroupDirPath = MutableStateFlow<String?>(null)
     val selectedGroupDirPath: StateFlow<String?> = _selectedGroupDirPath.asStateFlow()
@@ -131,12 +210,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _shareFileEvents = MutableSharedFlow<Pair<File, String>>(extraBufferCapacity = 4)
     val shareFileEvents: SharedFlow<Pair<File, String>> = _shareFileEvents.asSharedFlow()
 
-    val catalog: List<RuntimeComponentSpec> = RuntimeCatalog.defaultComponents()
-
     init {
         viewModelScope.launch(Dispatchers.IO) {
             repository.refreshLegacyEntriesOnStartup()
             _logStats.value = repository.getDiagnosticLogStats()
+            if (preferences.settings.value.autoCheckUpdates) {
+                checkAllUpdatesInternal(force = false, silent = true)
+            }
         }
         viewModelScope.launch {
             games.collect { entries ->
@@ -377,7 +457,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching {
                     app.launchOrchestrator.withMaintenanceLock("COMPONENT_INSTALL") {
                         val currentStatus = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
-                        val missing = catalog.filter { it.requiredForMvp && it.id !in currentStatus.installedIds }
+                        val missing = catalog.value.filter { it.requiredForMvp && it.id !in currentStatus.installedIds }
                         for (spec in missing) {
                             val res = runtimeManager.installComponentOnline(spec) { p ->
                                 _runtimeProgress.value = p
@@ -634,120 +714,331 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setGestureConfig(config: TouchGestureConfig) = preferences.updateGestureConfig(config)
     fun setShowCapsuleOnLaunch(show: Boolean) = preferences.updateShowCapsuleOnLaunch(show)
     fun setVerboseDiagnostics(enabled: Boolean) = preferences.updateVerboseDiagnostics(enabled)
+    fun setAutoCheckUpdates(enabled: Boolean) = preferences.updateAutoCheckUpdates(enabled)
 
-    fun proposeTelemetryDeepLink(pending: PendingTelemetryDeepLink) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
-        _pendingTelemetryDeepLink.value = pending
+    fun dismissUpdateBanner() {
+        _updateBannerDismissed.value = true
     }
 
-    fun confirmTelemetryDeepLink() {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
-        val pending = _pendingTelemetryDeepLink.value ?: return
-        _pendingTelemetryDeepLink.value = null
+    fun checkUpdatesManually() {
+        viewModelScope.launch(Dispatchers.IO) {
+            checkAllUpdatesInternal(force = true, silent = false)
+        }
+    }
 
-        val urlErr = validateEndpointUrlError(pending.endpointUrl)
-        val normalizedUrl = normalizeHttpsEndpointUrl(pending.endpointUrl)
-        if (urlErr != null || normalizedUrl.isEmpty()) {
-            _messages.tryEmit(urlErr ?: "远程诊断地址必须以 https:// 开头")
+    private suspend fun checkAllUpdatesInternal(force: Boolean, silent: Boolean) {
+        if (!updateCheckBusy.compareAndSet(false, true)) return
+        _isCheckingUpdates.value = true
+        try {
+            val rulesOutcome = runCatching {
+                app.hotfixRulesSyncer.syncIfDue(force = force)
+            }.getOrElse { RulesSyncOutcome.Failed(it.message ?: "规则检查异常") }
+
+            val apkOutcome = runCatching {
+                app.appUpdateChecker.checkForUpdate(force = force)
+            }.getOrElse { UpdateCheckResult.Failed(it.message ?: "版本检查异常") }
+
+            if (apkOutcome is UpdateCheckResult.UpdateAvailable) {
+                val nextManifest = apkOutcome.manifest
+                var staleDownloadedFile: File? = null
+                var staleJob: Job? = null
+                val shouldResetDismiss = synchronized(updateTargetLock) {
+                    val prevTag = _availableUpdate.value?.tagName
+                    _availableUpdate.value = nextManifest
+
+                    val existingDownloaded = _downloadedUpdate.value
+                    if (existingDownloaded != null &&
+                        !UpdateTargetMatcher.isSameTarget(nextManifest, existingDownloaded.versionCode, existingDownloaded.apkSha256)
+                    ) {
+                        _downloadedUpdate.value = null
+                        staleDownloadedFile = existingDownloaded.apkFile
+                    }
+
+                    val activeTarget = activeDownloadTarget
+                    if (activeTarget != null &&
+                        !UpdateTargetMatcher.isSameTarget(nextManifest, activeTarget.first, activeTarget.second)
+                    ) {
+                        staleJob = updateDownloadJob
+                        updateDownloadJob = null
+                        activeDownloadTarget = null
+                        _updateDownloadProgress.value = null
+                    }
+                    force || prevTag != nextManifest.tagName
+                }
+                staleDownloadedFile?.let { runCatching { it.delete() } }
+                staleJob?.cancel()
+
+                synchronized(pendingInstallLock) {
+                    val pending = pendingInstallAfterPermission
+                    if (pending != null &&
+                        !UpdateTargetMatcher.isSameTarget(
+                            nextManifest,
+                            pending.manifest.versionCode,
+                            pending.manifest.apkSha256,
+                        )
+                    ) {
+                        pendingInstallAfterPermission = null
+                    }
+                }
+
+                if (shouldResetDismiss) {
+                    _updateBannerDismissed.value = false
+                }
+            } else if (apkOutcome is UpdateCheckResult.UpToDate) {
+                synchronized(updateTargetLock) {
+                    _availableUpdate.value = null
+                    _downloadedUpdate.value = null
+                }
+                synchronized(pendingInstallLock) {
+                    pendingInstallAfterPermission = null
+                }
+            }
+
+            if (rulesOutcome is RulesSyncOutcome.Updated) {
+                _runtimeStatus.value = runtimeManager.getStatus()
+            }
+
+            if (!silent) {
+                val summary = buildList {
+                    when (apkOutcome) {
+                        is UpdateCheckResult.UpdateAvailable -> add("发现新版本 ${apkOutcome.manifest.tagName}")
+                        UpdateCheckResult.UpToDate -> add("应用已是最新版")
+                        is UpdateCheckResult.Failed -> add("应用更新检查失败：${apkOutcome.messageZh}")
+                    }
+                    when (rulesOutcome) {
+                        is RulesSyncOutcome.Updated -> add("兼容规则已热更新至 #${rulesOutcome.rulesVersion}")
+                        RulesSyncOutcome.UpToDate -> add("兼容规则已是最新")
+                        is RulesSyncOutcome.Failed -> add("规则检查失败：${rulesOutcome.reasonZh}")
+                    }
+                }.joinToString("；")
+                _messages.tryEmit(summary)
+            } else if (rulesOutcome is RulesSyncOutcome.Updated) {
+                _messages.tryEmit("兼容规则已静默更新至 #${rulesOutcome.rulesVersion}")
+            }
+        } finally {
+            _isCheckingUpdates.value = false
+            updateCheckBusy.set(false)
+        }
+    }
+
+    fun startAppUpdateDownload() {
+        val manifest = _availableUpdate.value ?: return
+        val existing = _downloadedUpdate.value
+        if (UpdateTargetMatcher.isMatchingDownload(manifest, existing)) {
+            _installApkEvents.tryEmit(existing!!.apkFile to manifest)
             return
         }
-        val currentCfg = telemetryConfig.value
-        val currentOrigin = endpointOrigin(currentCfg.endpointUrl)
-        val targetOrigin = endpointOrigin(normalizedUrl)
-        val sameOrigin = currentOrigin != null && currentOrigin == targetOrigin
-        val rawToken = pending.bearerToken?.trim()
-        if (!rawToken.isNullOrEmpty()) {
-            val tokenErr = validateBearerTokenError(rawToken)
-            if (tokenErr != null) {
-                _messages.tryEmit(tokenErr)
+        if (existing != null) {
+            _downloadedUpdate.value = null
+        }
+        val currentTarget = activeDownloadTarget
+        if (updateDownloadJob?.isActive == true) {
+            if (currentTarget != null && UpdateTargetMatcher.isSameTarget(manifest, currentTarget.first, currentTarget.second)) {
                 return
             }
+            updateDownloadJob?.cancel()
+            updateDownloadJob = null
         }
-        val resolvedToken = when {
-            !rawToken.isNullOrEmpty() -> rawToken
-            sameOrigin -> currentCfg.bearerToken
-            else -> ""
-        }
-        if (!sameOrigin) {
-            app.telemetryCoordinator.holdExistingQueueForManualOnly()
-        }
-        val effectiveEnable = pending.enableAfterApply && resolvedToken.isNotBlank()
-        preferences.updateTelemetryConfig(
-            enabled = effectiveEnable,
-            endpointUrl = normalizedUrl,
-            bearerToken = resolvedToken,
-        )
-        val hasQueuedHistory = telemetryQueueStatus.value.pendingCount > 0
-        when {
-            !sameOrigin && resolvedToken.isBlank() ->
-                _messages.tryEmit("已切换跨源诊断地址；未复用旧凭据，请在设置中填写新访问令牌")
-            !sameOrigin && hasQueuedHistory ->
-                _messages.tryEmit("已切换跨源诊断通道（历史待传包不会自动发送，请按需在设置中手动补传或清空）")
-            effectiveEnable -> {
-                _messages.tryEmit("已切换远程诊断通道并开启自动上传")
-                app.telemetryCoordinator.onAutoUploadPreferenceChanged()
+        val targetPair = manifest.versionCode to manifest.apkSha256
+        activeDownloadTarget = targetPair
+        updateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+            _updateDownloadProgress.value = UpdateDownloadProgress(0L, manifest.apkSizeBytes, 0)
+            try {
+                val result = app.appUpdateDownloader.downloadVerifiedApk(
+                    cacheDir = app.cacheDir,
+                    manifest = manifest,
+                    onProgress = { progress ->
+                        if (activeDownloadTarget == targetPair) {
+                            _updateDownloadProgress.value = progress
+                        }
+                    },
+                )
+                result.onSuccess { apkFile ->
+                    val accepted = synchronized(updateTargetLock) {
+                        val currentAvailable = _availableUpdate.value
+                        if (!UpdateTargetMatcher.isSameTarget(currentAvailable, manifest.versionCode, manifest.apkSha256)) {
+                            false
+                        } else {
+                            _downloadedUpdate.value = DownloadedUpdateArtifact(
+                                versionCode = manifest.versionCode,
+                                tagName = manifest.tagName,
+                                apkSha256 = manifest.apkSha256,
+                                apkFile = apkFile,
+                            )
+                            _installApkEvents.tryEmit(apkFile to manifest)
+                            true
+                        }
+                    }
+                    if (!accepted) {
+                        runCatching { apkFile.delete() }
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException) throw err
+                    _messages.tryEmit("更新包下载失败：${err.message ?: "请检查网络"}")
+                }
+            } catch (_: CancellationException) {
+                _messages.tryEmit("已取消下载更新包")
+            } finally {
+                if (activeDownloadTarget == targetPair) {
+                    activeDownloadTarget = null
+                    _updateDownloadProgress.value = null
+                }
             }
-            else ->
-                _messages.tryEmit("已更新远程诊断通道配置（当前保持关闭）")
         }
     }
 
-    fun dismissTelemetryDeepLink() {
-        _pendingTelemetryDeepLink.value = null
+    fun cancelAppUpdateDownload() {
+        activeDownloadTarget = null
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _updateDownloadProgress.value = null
     }
 
-    fun setTelemetryEnabled(enabled: Boolean) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
-        preferences.setTelemetryEnabled(enabled)
-        app.telemetryCoordinator.onAutoUploadPreferenceChanged()
-        if (enabled && !preferences.telemetryConfig.value.isConfigured) {
-            _messages.tryEmit("已开启开关，请先配置 HTTPS 地址与凭据")
+    fun isCurrentUpdateTarget(manifest: ReleaseManifest): Boolean = synchronized(updateTargetLock) {
+        val current = _availableUpdate.value ?: return@synchronized false
+        UpdateTargetMatcher.isSameTarget(current, manifest.versionCode, manifest.apkSha256)
+    }
+
+    fun markPendingInstallAfterPermission(apkFile: File, manifest: ReleaseManifest) {
+        synchronized(pendingInstallLock) {
+            pendingInstallAfterPermission = PendingApkInstallRequest(apkFile, manifest)
         }
     }
 
-    fun saveTelemetryConfig(endpointUrl: String, bearerToken: String, enabled: Boolean) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
+    fun hasPendingInstallAfterPermission(): Boolean = synchronized(pendingInstallLock) {
+        pendingInstallAfterPermission != null
+    }
+
+    /**
+     * Atomically consumes any pending install request waiting on the Unknown Sources permission
+     * screen (surviving Activity rotation/recreation) so installation triggers at most once.
+     */
+    fun consumePendingInstallAfterPermission(permissionGranted: Boolean): PendingApkInstallRequest? {
+        val pending = synchronized(pendingInstallLock) {
+            val current = pendingInstallAfterPermission
+            pendingInstallAfterPermission = null
+            current
+        } ?: return null
+        if (!permissionGranted) return null
+        val currentAvailable = _availableUpdate.value
+        if (currentAvailable != null &&
+            !UpdateTargetMatcher.isSameTarget(
+                currentAvailable,
+                pending.manifest.versionCode,
+                pending.manifest.apkSha256,
+            )
+        ) {
+            return null
+        }
+        return pending.takeIf { it.apkFile.isFile }
+    }
+
+    fun resetHotfixRulesToBuiltin() {
+        viewModelScope.launch(Dispatchers.IO) {
+            app.hotfixRulesSyncer.resetToBuiltin(clearBlockedVersions = false)
+            _runtimeStatus.value = runtimeManager.getStatus()
+            _messages.tryEmit("已恢复 APK 内置兼容规则")
+        }
+    }
+
+    fun proposePairingFromClipboard(rawText: String?) {
+        when (val parsed = TelemetryPairingParser.parse(rawText)) {
+            is PairingParseResult.Valid -> {
+                _pairingError.value = null
+                _pendingPairing.value = parsed.payload
+            }
+            is PairingParseResult.Invalid -> {
+                _messages.tryEmit(parsed.reasonZh)
+            }
+        }
+    }
+
+    fun proposeManualPairing(endpointUrl: String, bearerToken: String, enabled: Boolean = true) {
         val trimmedUrl = endpointUrl.trim()
         val urlErr = validateEndpointUrlError(trimmedUrl)
-        if (urlErr != null) {
-            _messages.tryEmit(urlErr)
+        if (trimmedUrl.isEmpty() || urlErr != null) {
+            _messages.tryEmit(urlErr ?: "请填写有效的 https:// 诊断接收地址")
             return
         }
         val trimmedToken = bearerToken.trim()
         val tokenErr = validateBearerTokenError(trimmedToken)
-        if (tokenErr != null) {
-            _messages.tryEmit(tokenErr)
+        if (trimmedToken.isEmpty() || tokenErr != null) {
+            _messages.tryEmit(tokenErr ?: "请填写有效的访问令牌")
             return
         }
-        val normalizedUrl = if (trimmedUrl.isEmpty()) "" else normalizeHttpsEndpointUrl(trimmedUrl)
-        val oldOrigin = endpointOrigin(telemetryConfig.value.endpointUrl)
-        val newOrigin = endpointOrigin(normalizedUrl)
-        if (oldOrigin != null && newOrigin != null && oldOrigin != newOrigin) {
-            app.telemetryCoordinator.holdExistingQueueForManualOnly()
-        }
-        preferences.updateTelemetryConfig(
-            enabled = enabled,
-            endpointUrl = normalizedUrl,
+        _pairingError.value = null
+        _pendingPairing.value = TelemetryPairingPayload(
+            endpointUrl = normalizeHttpsEndpointUrl(trimmedUrl),
             bearerToken = trimmedToken,
+            enableAfterApply = enabled,
         )
-        app.telemetryCoordinator.onAutoUploadPreferenceChanged()
-        _messages.tryEmit("远程诊断配置已保存")
     }
 
-    fun resetTelemetryToBuildDefault() {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
-        preferences.resetTelemetryToBuildDefault()
+    fun dismissPendingPairing() {
+        if (_isVerifyingPairing.value) return
+        _pairingError.value = null
+        _pendingPairing.value = null
+    }
+
+    fun verifyAndCommitPendingPairing() {
+        val pending = _pendingPairing.value ?: return
+        if (_isVerifyingPairing.value) return
+        _isVerifyingPairing.value = true
+        _pairingError.value = null
+        viewModelScope.launch {
+            try {
+                val health = withContext(Dispatchers.IO) {
+                    app.telemetryCoordinator.testConnection(pending.endpointUrl)
+                }
+                if (!health.reachable || health.httpCode != 200) {
+                    val codeLabel = health.httpCode?.let { "HTTP $it" } ?: "连接失败"
+                    _pairingError.value = "连通性验真未通过（$codeLabel）：${health.messageZh}"
+                    return@launch
+                }
+                app.telemetryCoordinator.applyVerifiedPairing(
+                    endpointUrl = pending.endpointUrl,
+                    bearerToken = pending.bearerToken,
+                    enableAfterApply = pending.enableAfterApply,
+                )
+                _pendingPairing.value = null
+                _pairingError.value = null
+                _messages.tryEmit(
+                    if (pending.enableAfterApply) {
+                        "配对成功（HTTP 200），已开启自动诊断回传与完整调试模式"
+                    } else {
+                        "配对成功（HTTP 200），当前保持暂停状态"
+                    },
+                )
+            } catch (t: Throwable) {
+                _pairingError.value = "验证连接失败：${t.message ?: "网络异常"}"
+            } finally {
+                _isVerifyingPairing.value = false
+            }
+        }
+    }
+
+    fun setTelemetryEnabled(enabled: Boolean) {
+        if (enabled && !preferences.telemetryConfig.value.isConfigured) {
+            _messages.tryEmit("请先完成远程诊断通道配对")
+            return
+        }
+        preferences.setTelemetryEnabled(enabled)
         app.telemetryCoordinator.onAutoUploadPreferenceChanged()
-        _messages.tryEmit(
-            if (preferences.hasBuildDefaultTelemetry()) "已恢复构建默认诊断通道" else "已重置远程诊断配置",
-        )
+    }
+
+    fun unpairTelemetryAndClear() {
+        viewModelScope.launch {
+            val removed = runCatching { app.telemetryCoordinator.unpairAndClearAll() }.getOrDefault(0)
+            _messages.tryEmit(
+                if (removed > 0) "已解除远程诊断配对并清空 $removed 份待传包" else "已解除远程诊断配对并清除本地凭据",
+            )
+        }
     }
 
     fun testTelemetryConnection(endpointUrl: String) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
         val trimmedUrl = endpointUrl.trim()
         if (trimmedUrl.isEmpty()) {
-            _messages.tryEmit("请先配置远程诊断 HTTPS 地址")
+            _messages.tryEmit("请先完成远程诊断配对")
             return
         }
         val urlErr = validateEndpointUrlError(trimmedUrl)
@@ -778,7 +1069,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun launchFlushTelemetryQueue(emitWhenEmpty: Boolean) {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
         if (!telemetryFlushBusy.compareAndSet(false, true)) return
         _isFlushingTelemetry.value = true
         val pendingBefore = telemetryQueueStatus.value.pendingCount
@@ -801,7 +1091,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearTelemetryQueue() {
-        if (!BuildConfig.TELEMETRY_CAPABLE) return
         viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {

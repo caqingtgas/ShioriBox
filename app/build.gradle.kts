@@ -9,30 +9,9 @@ plugins {
 }
 
 val signingPropsFile = rootProject.file("keystore.properties")
-val signingProps = if (signingPropsFile.exists()) {
+val signingProps = if (signingPropsFile.isFile) {
     Properties().apply { signingPropsFile.inputStream().use(::load) }
 } else null
-
-val telemetryPropsFile = rootProject.file("telemetry.properties")
-val telemetryProps = if (telemetryPropsFile.exists()) {
-    Properties().apply { telemetryPropsFile.inputStream().use(::load) }
-} else null
-
-fun readTelemetryProperty(vararg keys: String): String {
-    val props = telemetryProps ?: return ""
-    for (key in keys) {
-        val value = props.getProperty(key)?.trim()
-        if (!value.isNullOrEmpty()) return value
-    }
-    return ""
-}
-
-fun escapeBuildConfig(value: String): String =
-    value
-        .replace("\\", "\\\\")
-        .replace("\"", "\\\"")
-        .replace("\r", "\\r")
-        .replace("\n", "\\n")
 
 android {
     namespace = "io.github.caqingtgas.shioribox"
@@ -44,8 +23,8 @@ android {
         // Sideload container compatibility: targetSdk 28 allows execve() of Bionic Wine/Box64 binaries in app filesDir.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 20
-        versionName = "0.2.13"
+        versionCode = 21
+        versionName = "0.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -58,11 +37,23 @@ android {
 
     signingConfigs {
         if (signingProps != null) {
+            val storePath = signingProps.getProperty("storeFile")?.trim().orEmpty()
+            val storePwd = signingProps.getProperty("storePassword")?.trim().orEmpty()
+            val alias = signingProps.getProperty("keyAlias")?.trim().orEmpty()
+            val keyPwd = signingProps.getProperty("keyPassword")?.trim().orEmpty()
+            require(storePath.isNotEmpty() && storePwd.isNotEmpty() && alias.isNotEmpty() && keyPwd.isNotEmpty()) {
+                "keystore.properties 缺少必要的签名字段（storeFile / storePassword / keyAlias / keyPassword）"
+            }
+            val ksFile = rootProject.file(storePath)
+            require(ksFile.isFile) { "keystore.properties 指向的签名证书不存在：${ksFile.absolutePath}" }
             create("release") {
-                storeFile = rootProject.file(signingProps.getProperty("storeFile"))
-                storePassword = signingProps.getProperty("storePassword")
-                keyAlias = signingProps.getProperty("keyAlias")
-                keyPassword = signingProps.getProperty("keyPassword")
+                storeFile = ksFile
+                storePassword = storePwd
+                keyAlias = alias
+                keyPassword = keyPwd
+                enableV1Signing = false
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
@@ -72,27 +63,9 @@ android {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             isMinifyEnabled = false
-            val defaultTelemetryUrl = readTelemetryProperty(
-                "telemetry.url",
-                "TELEMETRY_URL",
-                "telemetryUrl",
-                "url",
-            )
-            val defaultTelemetryToken = readTelemetryProperty(
-                "telemetry.token",
-                "TELEMETRY_TOKEN",
-                "telemetryToken",
-                "token",
-            )
-            buildConfigField("boolean", "TELEMETRY_CAPABLE", "true")
-            buildConfigField("String", "DEFAULT_TELEMETRY_URL", "\"${escapeBuildConfig(defaultTelemetryUrl)}\"")
-            buildConfigField("String", "DEFAULT_TELEMETRY_TOKEN", "\"${escapeBuildConfig(defaultTelemetryToken)}\"")
         }
         release {
             isMinifyEnabled = false
-            buildConfigField("boolean", "TELEMETRY_CAPABLE", "false")
-            buildConfigField("String", "DEFAULT_TELEMETRY_URL", "\"\"")
-            buildConfigField("String", "DEFAULT_TELEMETRY_TOKEN", "\"\"")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

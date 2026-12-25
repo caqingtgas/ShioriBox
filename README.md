@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.13"><img src="https://img.shields.io/badge/Release-v0.2.13-5B8DEF.svg?style=flat-square" alt="Release: v0.2.13" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.3.0"><img src="https://img.shields.io/badge/Release-v0.3.0-5B8DEF.svg?style=flat-square" alt="Release: v0.3.0" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.13`（32 位 WoW64 DXVK 显存映射修复、`cnc-ddraw` 托管 GDI、Mesa Zink / WineD3D 补齐与 Adreno DXVK 默认路由版 · 待手机真机覆写验真）**  
-> 本版基于 `v0.2.12` 手机 14 局真机回传包精确定位的三项图形根因集中根治：1）**修复 32 位 WoW64 DXVK 显存高地址映射溢出**：解除 `WRAPPER_DISABLE_PLACED=1` 与 `BOX64_MMAP32=0` 互斥冲突，避免 32 位进程显存映射越界；2）**`cnc-ddraw` 托管 GDI 与 Mesa Zink / WineD3D 环境补齐**：`cnc-ddraw` 自动托管 `renderer=gdi` 稳态配置（绕开 Zink GLX 黑屏），同时补齐 Mesa Zink 描述符与着色器缓存参数及仅 `WINED3D` 注入的 `WINE_D3D_CONFIG`；3）**Adreno 默认 DXVK 路由与诊断规则细化**：Adreno 平台非 Chromium 32/64 位 D3D9/D3D11 与封包 `ai6win` 默认路由至 DXVK（含既有书架安全一次性回填并尊重用户手动切回），`CrashDoctorEngine` 将 32 位地址映射溢出（`vk-32bit-map-overflow`）与纯 OOM 显存映射失败（`dxvk-memory-map-oom`）拆分为独立规则；4）**质量门禁与 Release 安全边界**：服务端全量单元测试 **235/235 PASS**（`:core-vn` 71 + `:core-runtime` 119 + `:app` 45）、双包 9/9 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、全 DEX 零 API 34 `Path.of`；Release 运行入口硬关闭、无调试深链、无私域地址与令牌、原生 `.so` 路径脱敏（Release APK 571 条目核验通过）。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.3.0`（统一正式签名发布、双轨应用内更新与显式配对诊断版 · 待真机实测验真）**  
+> 本版一步到位统一至正式签名包名 **`io.github.caqingtgas.shioribox`**（`versionCode = 21`，可直接从 GitHub Releases 下载安装）：1）**轨道 A · 应用内一键更新（纯直连 GitHub、不做 Shizuku）**：通过公开静态 `release-manifest.json` 配合 `ETag 304` 与 `6h` 启动静默检查冷却（可在设置页关闭），下载后校验 64 位 SHA-256、ECDSA P-256 清单签名及 `PackageManager.getPackageArchiveInfo` 包名/版本/证书指纹一致，再经系统原生安装器由用户确认安装；2）**轨道 B · 纯声明式云端兼容规则热更**：仅下发纯文本引擎/路由/诊断与开源组件白名单指针，客户端内嵌 ECDSA P-256 公钥验签（适配 `minSdk = 26`），许可页动态合并热更组件归属，连续 2 次异常自动熔断回滚内置只读基线；3）**三零默认 + 设置页显式诊断配对**：彻底废除外部 `BROWSABLE` 深链与编译期私域硬编码，正式包默认完全关闭远程回传且零私域/零令牌，仅在设置页「高级/诊断」常驻入口由用户主动配对自有 HTTPS 收件端（实调 `/v1/healthz` 200 后本地保存）时启用增量回传，且随时可一键解绑；4）**质量与签名门禁**：三模块全量单元测试 **265/265 PASS**（`:core-vn` 78 + `:core-runtime` 127 + `:app` 60）、`apksigner verify` v2+v3 与 `openssl dgst -sha256 -verify` 独立验签通过、9/9 ARM64 `.so` 满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、全 DEX 零 API 34 `Path.of`、Release APK 571 条目零私域/令牌/密钥/宿主机路径泄露。详见 [路线图与里程碑](docs/路线图与里程碑.md) 与 [ADR-002](docs/ADR-002-统一签名发布与双轨更新架构.md)。
 
 ---
 
@@ -80,14 +80,27 @@ flowchart TB
 
 ## 快速使用（玩家指南）
 
-1. **安装本体 APK**：从 GitHub Releases 下载并安装精简本体 `ShioriBox` APK（`arm64-v8a`，约 15–30 MB）。
+1. **安装正式签名本体 APK**：从 [GitHub Releases](https://github.com/caqingtgas/ShioriBox/releases) 直接下载并安装正式签名包 **`ShioriBox-v0.3.0-arm64-release.apk`**（包名 `io.github.caqingtgas.shioribox`，`arm64-v8a`，约 14.8 MB）。后续正式版本均支持原地覆盖升级或应用内一键更新，底座与存档完整保留。
 2. **安装一次「AVG 黄金底座」**：首次打开进入「底座」页，选择：
    - **一键在线拉取**公开开源底座组件（自动执行 SHA-256 完整性校验），或
    - **导入离线包**（`.shioripack` 或单个 `.wcp`/`.tar.zst`/`.ttc`/`.zip`）。
    - 后续升级本体 APK 无需重复下载大底座，游戏书架与存档完整保留。
 3. **添加本地视觉小说目录**：将电脑上已解压的 PC 视觉小说文件夹放到手机或平板存储中，在「书架」点击「添加游戏目录」，自动识别引擎、区域与外挂补丁后即可一键开推。
+4. **双轨应用内更新（可选，纯直连 GitHub）**：
+   - 应用默认以 `6h` 冷却 + `ETag 304` 纯直连 GitHub 公开静态清单检查新版 APK 与轻量兼容规则热更（不依赖任何第三方反代，只读 `GET` 零设备追踪），可在设置页随时关闭自动检查以回归纯离线模式；
+   - 兼容规则热更仅含纯文本配置并经 ECDSA P-256 验签，若连续出现 2 次异常自动熔断回滚内置基线。
 
-> 侧载提示：为兼容 Android 10+ 的容器二进制执行权限，侧载版采用与主流 Winlator 一致的 `targetSdk = 28`；部分系统首次安装若提示“旧版应用”，点击继续安装即可。
+> **侧载与权限说明**：
+> - 为兼容 Android 10+ 容器二进制执行权限，本体采用与主流 Winlator 一致的 `targetSdk = 28`；部分系统首次安装若提示“旧版应用”，点击继续安装即可。
+> - `REQUEST_INSTALL_PACKAGES` 权限**仅用于在您确认更新并完成 SHA-256 与官方签名指纹校验后，唤起 Android 系统原生安装器更新 ShioriBox 本体**；绝不使用 Shizuku、绝不静默后台安装，也不安装任何第三方应用。
+> - **首次从历史 `.debug` 测试包切换正式包迁移说明**：旧版 `.debug` 测试包（`io.github.caqingtgas.shioribox.debug`）与正式包名不同，需并行安装过渡。您的 PC 游戏目录位于外部存储不受影响，可在旧版用「导出存档（`.vnsave.zip`）」备份后在正式版导回并复用 `.shioripack` 底座，确认无误再卸载旧 `.debug` 包。
+
+### 官方发布签名与规则验签公钥指纹（供社区验真）
+
+| 公开验真项 | SHA-256 指纹 |
+| --- | --- |
+| **正式版 APK 签名证书（`io.github.caqingtgas.shioribox`）** | `c58487e413d555e1bc4402b936f1cce894fb263f5c622df0a8694f9b359d1797` |
+| **ECDSA P-256 发布清单与规则热更公钥（SPKI）** | `ec8e80f890a1a3fd7351f77a35838bcec509c733234dd85a49308edcc6043bfe` |
 
 ---
 
@@ -119,6 +132,7 @@ flowchart TB
 - [意图与产品蓝图](docs/意图与产品蓝图.md)
 - [路线图与里程碑](docs/路线图与里程碑.md)
 - [ADR-001 架构决策记录](docs/ADR-001-架构决策记录.md)
+- [ADR-002 统一签名发布与双轨更新架构](docs/ADR-002-统一签名发布与双轨更新架构.md)
 - [模块接口契约](docs/MODULE-CONTRACTS.md)
 - [生态源码深研与架构选型报告](docs/生态源码深研与架构选型报告.md)
 - [第三方开源归属与许可声明](THIRD_PARTY_NOTICES.md)
@@ -128,5 +142,6 @@ flowchart TB
 
 ## 合规与开源协议
 
-- 本项目定位为**纯粹、通用、离线的本地 Windows 兼容运行器**（同 Wine / Proton / Winlator / ScummVM），**不包含也不提供任何受版权保护的游戏资源、下载源、DRM 绕过逻辑或微软专有二进制文件**。
+- 本项目定位为**纯粹、通用、以本地离线游玩为核心的 Windows 兼容运行器**（同 Wine / Proton / Winlator / ScummVM），**不包含也不提供任何受版权保护的游戏资源、下载源、DRM 绕过逻辑或微软专有二进制文件**。
+- 正式签名包默认**零遥测、零内置私域地址与令牌、零外部 `BROWSABLE` 调试深链**；仅当用户在设置页「高级/诊断」常驻入口主动配对自有 HTTPS 诊断接收端（经主机/脱敏口令二次确认并实调 `/v1/healthz` 200）后才启用单局增量回传，且随时可一键解绑清空；本地手动导出脱敏诊断 ZIP 全程离线可用。
 - 自有代码与精炼内核遵循 [MIT License](LICENSE)；运行时涉及的第三方开源组件详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

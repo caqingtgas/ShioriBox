@@ -50,11 +50,11 @@
 - **THEN** 体检汉化启动程序推荐区域为 `ZH_CN`，而体检原版 `Game.exe` 仍推荐 `JA_JP`
 
 ### Requirement: AVG 引擎指纹识别、目录语义补全与骁龙 Adreno 稳态预设路由
-系统 MUST 支持通过目录文件后缀、特征文件名与 PE 导入特征识别不少于 24 种主流视觉小说引擎（含 `AI6WIN / elf` 与 `EngineFingerprinter.isChromiumBasedEngine` 覆盖的 Tyrano/Electron/NW.js/RPG Maker MV/MZ），并结合设备 Adreno GPU 型号自动给出稳态优先的默认运行预设。`GameDirectoryScanner` MUST 自动将「本篇」「本体」「Disc1」等泛用子目录名补全为「父目录 · 子目录」，合理识别并降权注册表修复与配置辅助工具（`isRegistryHelper` / `findRegistryHelperName`）。
+系统 MUST 支持识别不少于 24 种主流 AVG 引擎（含 `AI6WIN / elf` 与 `isChromiumBasedEngine` 覆盖的 Tyrano/Electron/NW.js/RPG Maker MV/MZ），按 Adreno 分代自动匹配默认预设：`unity` 与 `ARM64EC_FEX` 默认启用 `virtualDesktop = true`；Adreno 平台非 Chromium 32/64 位 D3D9/D3D11（含 `d3dx9_*`）与封包 `ai6win` 默认路由至 DXVK（6xx 走 `DXVK_SAREK`、7xx/8xx 走 `DXVK_MODERN`，非 Adreno 保持 `WINED3D`），纯 DirectDraw 保持 `CNC_DDRAW`，注册表辅助工具固定 `WINED3D`；自动补全泛用子目录标题并提供既有书架安全一次性回填。
 
-#### Scenario: 识别 KiriKiri2 / Artemis / BGI / SiglusEngine / AI6WIN 等 32 位 2D 引擎
-- **WHEN** 游戏目录包含 `.xp3`、`.pfs`、`Scene.pck` 或 `ai6win.exe`/`ai6win_cn.exe` 且主程序为 32 位
-- **THEN** 引擎指纹准确命中对应引擎，默认路由至 `Proton/Wine x86_64 WoW64 + Box64(COMPATIBILITY)` 与稳态 `WineD3D`（老旧 DirectDraw 引擎路由至 `cnc-ddraw`）
+#### Scenario: 识别 32 位经典 2D 与封包 AI6WIN 并在 Adreno 平台按图形 API 路由
+- **WHEN** 目录包含纯 DirectDraw 2D 作品，或包含 32 位 D3D9/封包 `ai6win.exe`/`ai6win_cn.exe` 且设备为 Adreno 7xx/8xx
+- **THEN** 纯 DirectDraw 路由至 `CNC_DDRAW`，32 位 D3D9 与封包 `ai6win` 路由至 `DXVK_MODERN`（Adreno 6xx 路由至 `DXVK_SAREK`），注册表辅助工具始终固定 `WINED3D`
 
 #### Scenario: 识别 TyranoScript Electron 目录与泛用子目录标题
 - **WHEN** 目录包含 `resources/app/tyrano/tyrano.js` 或 `chrome_elf.dll`，或作品位于 `作品名/本篇` 子目录
@@ -62,4 +62,4 @@
 
 #### Scenario: 中端骁龙 Adreno 710/720/732 运行 64 位 Unity 视觉小说
 - **WHEN** 检测到 64 位 Unity 游戏（含 `UnityPlayer.dll`）且设备 GPU 字符串为 `Adreno (TM) 710` 或 `720` 或 `732`
-- **THEN** 路由至 `DXVK` 并自动选择设备原生 `System` Vulkan 驱动而非无设备表支持的 Turnip；Adreno 6xx 路由至 `DXVK 1.11.1-sarek` + 稳定 Turnip
+- **THEN** 默认启用 `virtualDesktop = true`，路由至 `DXVK` 并自动选择设备原生 `System` Vulkan 驱动而非无设备表支持的 Turnip；Adreno 6xx 路由至 `DXVK 1.11.1-sarek` + 稳定 Turnip

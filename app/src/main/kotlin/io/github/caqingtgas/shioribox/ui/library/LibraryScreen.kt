@@ -26,14 +26,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoStories
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -46,6 +49,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameWorkGroup
+import io.github.caqingtgas.shioribox.update.ReleaseManifest
+import io.github.caqingtgas.shioribox.update.UpdateDownloadProgress
 
 @Composable
 fun LibraryScreen(
@@ -54,6 +59,13 @@ fun LibraryScreen(
     runtimeReady: Boolean,
     isMaintenanceBusy: Boolean = false,
     isExpandedWidth: Boolean,
+    availableUpdate: ReleaseManifest? = null,
+    updateBannerDismissed: Boolean = false,
+    updateDownloadProgress: UpdateDownloadProgress? = null,
+    updateDownloadedReady: Boolean = false,
+    onStartAppUpdate: () -> Unit = {},
+    onCancelAppUpdate: () -> Unit = {},
+    onDismissUpdateBanner: () -> Unit = {},
     onSelectGroup: (GameWorkGroup) -> Unit,
     onLaunchGame: (GameEntryEntity) -> Unit,
     onImportDirectory: () -> Unit,
@@ -104,6 +116,97 @@ fun LibraryScreen(
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+        }
+
+        // 发现新版非侵入式轻提醒条
+        if (availableUpdate != null && (!updateBannerDismissed || updateDownloadProgress != null)) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.78f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SystemUpdate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column {
+                                Text(
+                                    text = "发现新版本 ${availableUpdate.tagName}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val notes = availableUpdate.releaseNotesZh.trim()
+                                if (notes.isNotEmpty()) {
+                                    Text(
+                                        text = notes,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        if (updateDownloadProgress != null) {
+                            TextButton(
+                                onClick = onCancelAppUpdate,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("取消 ${updateDownloadProgress.percent}%", maxLines = 1, softWrap = false)
+                            }
+                        } else {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(
+                                    onClick = onDismissUpdateBanner,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Text("稍后", maxLines = 1, softWrap = false)
+                                }
+                                Button(
+                                    onClick = onStartAppUpdate,
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        text = if (updateDownloadedReady) "立即安装" else "一键更新",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (updateDownloadProgress != null) {
+                        LinearProgressIndicator(
+                            progress = { (updateDownloadProgress.percent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(999.dp)),
+                        )
+                    }
+                }
             }
         }
 

@@ -49,9 +49,57 @@
 - **WHEN** 日志包含 `Forcing device creation with a NULL pNext chain` 且未正常出画，或命中已知缺光驱/渲染卡死模式
 - **THEN** `CrashDoctorEngine` 输出明确中文病因说明与切换到 `DXVK 1.11.1 Sarek` / `WineD3D` 或开启虚拟光驱的建议
 
-### Requirement: 活体线程卡死 X-Ray v2 诊断采集（D7 · `v0.2.8` 待真机验真）
-开启详细诊断且触发 `stopGracefully` 发送 `SIGTERM` 前，系统 MUST 经 `WineProcessScope.captureLiveThreadSnapshot` 采集最多 `12` 进程 × `64` 线程（优先 `game` 与 `server`，按 CPU 降序），解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式并映射 `/proc/<pid>/maps` 为 `module+0xoffset`，记录上下文切换与 100ms `HotDelta`；遇 SELinux 受限 MUST 降级输出 `stat`/`wchan`。（`v0.2.8` 已过 JVM 隔离实调，Android 16 `/proc` 权限待真机补证。）
+### Requirement: 活体线程卡死 X-Ray v2 诊断采集（D7 · 手机真机已验真）
+开启详细诊断且触发 `stopGracefully` 发送 `SIGTERM` 前，系统 MUST 经 `WineProcessScope.captureLiveThreadSnapshot` 采集最多 `12` 进程 × `64` 线程（优先 `game` 与 `server`，按 CPU 降序），解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式并映射 `/proc/<pid>/maps` 为 `module+0xoffset`，记录上下文切换、100ms `HotDelta` 与 `/proc/<pid>/io`（`HotIo`）、`/proc/<pid>/fd`（`HotFds`）只读探针；遇 SELinux/`EACCES`/`EPERM` 读错 MUST 显式标注受限字段与原因（`mapsErr`/`sys=err`/`cs=err`）并降级输出 `stat`/`wchan`。
 
 #### Scenario: 捕获忙等主线程的 Syscall、PC 模块与 100ms 增量
 - **WHEN** 某 64 位进程主线程处于 `state=R` 忙等且触发 `stopGracefully`
 - **THEN** 快照按优先级输出 `game` 与 `server` 进程、`tid` 的 `wchan`、`syscall` 号、映射后的 `module+0xoffset`、上下文切换计数与 100ms 增量复采数据
+
+#### Scenario: Android 16 SELinux 拒绝读取 `/proc` 子项时显式标注读错原因
+- **WHEN** 采集线程快照时读取 `/proc/<pid>/task/<tid>/syscall` 或 `/proc/<pid>/maps` 遭遇 `AccessDeniedException` / `EACCES`
+- **THEN** 快照仍完整输出 `stat` 与 `wchan` 字段，并在对应条目显式记录权限受限标识与可读错误摘要，不中止后续进程采样或停服流程
+
+### Requirement: 着色器编译失败、32 位映射溢出与静默黑屏诊断规则（`v0.2.10`–`v0.2.13`）
+系统 MUST 扩展 `CrashDoctorEngine` 精准覆盖 `d3dcompiler-shader-error`（`d3dcompiler:D3DCompile2` 编译失败，含用户黑屏主动退出 `lastCanvasBlackRatio >= 0.90f` 时静默留存单条摘要而不弹窗打断退出）、批处理注册表工具前置免误判 `locale-or-path`，以及独立拆分的 32 位地址空间映射溢出（`vk-32bit-map-overflow`）与纯 OOM 显存映射失败（`dxvk-memory-map-oom`）中文诊断规则。
+
+#### Scenario: 区分 32 位显存地址映射溢出与纯内存不足 OOM
+- **WHEN** 32 位 WoW64 进程日志同时出现 `vkMapMemory` 失败与高地址越界特征，对比纯显存/内存耗尽 OOM 日志
+- **THEN** 前者命中 `vk-32bit-map-overflow` 并给出 32 位映射修复建议，后者命中 `dxvk-memory-map-oom` 不混淆归因
+
+#### Scenario: 用户黑屏主动退出且命中着色器编译失败时不打断退出
+- **WHEN** 用户在黑屏占比 `>= 0.90` 时手动退出，且日志包含 `d3dcompiler:D3DCompile2 ... Failed to compile shader`
+- **THEN** 引擎静默记录单条 `d3dcompiler-shader-error` 摘要供详情/诊断包留证，不弹出异常中断提示框
+
+### Requirement: Debug 双模隔离注入、仅 Debug 深链确认与 Release 零遥测硬隔离
+系统 MUST 仅在 `debug` 构建变体中支持可选的本地构建期注入 HTTPS 诊断接收端（读取已被 `.gitignore` 忽略的 `telemetry.properties` 写入 `BuildConfig`；未提供该文件时默认空值禁用）；`release` 构建变体 MUST 在编译期硬禁用全部远程诊断上报逻辑且不注册调试深链。`debug` 变体若通过受控调试深链更新接收端，MUST 校验 `https://` 协议并弹出显式用户确认框（展示主机名与脱敏令牌摘要）后方可写入应用私有存储。
+
+#### Scenario: Release 与未注入配置的公开 Debug 构建保持零遥测
+- **WHEN** 在无 `telemetry.properties` 环境下构建 `release` 或公开 `debug` APK 并启动/退出游戏
+- **THEN** 应用内不含任何预设接收端 URL 或令牌，不发起任何诊断网络上传请求，本地手动导出诊断 ZIP 保持完全可用
+
+#### Scenario: Debug 深链配置必须经显式确认且拒绝非 HTTPS 地址
+- **WHEN** 在 `debug` 构建中分别传入 `http://` 非加密深链与合法 `https://` 调试深链
+- **THEN** 非加密链接被直接拒绝且不改写配置；合法 `https://` 链接弹出确认框展示目标主机名与脱敏令牌，仅在用户确认后保存至私有偏好并支持一键清除
+
+### Requirement: 单局增量诊断包、幂等去重与非阻塞异步上报队列
+当已启用并配置可选 HTTPS 诊断接收端时，系统 MUST 按 `sessionId` 构建单局增量诊断 ZIP（14 MiB 硬上限，含本局核心日志、元数据与 5 维抓取产物，附带 SHA-256 与幂等键），经后台异步队列以有界重试、指数退避、短超时与配额上限（20 份 / 64 MiB FIFO、近 200 条去重、跨源 `holdManualOnly` 隔离）投递；任何离线、超时或接收端未开启场景 MUST 静默降级，严禁阻塞 UI、游戏启动或退出流程。
+
+#### Scenario: 断网或接收端不可达时静默入队且不阻塞退服
+- **WHEN** 玩家在离线状态或接收端关闭时结束游戏会话
+- **THEN** 退出流程在常规时间内无感返回书架，增量包受队列配额约束等待后续重试或自动过期清理，且用户仍可正常手动导出诊断 ZIP
+
+#### Scenario: 同一会话不因重试或重复触发产生重复入库
+- **WHEN** 同一 `sessionId` 增量包已收到服务端成功回执后再次触发队列扫描
+- **THEN** 本地去重记录命中并跳过重复上传
+
+### Requirement: Debug 5 维深化诊断抓取与版权资产零打包红线
+在详细诊断模式下，系统 MUST 增量采集 5 类现场证据且严禁打包任何受版权保护的游戏资产或玩家存档：1）未捕获异常栈与 Android 11+ `ApplicationExitInfo` 头 44 KiB + 尾 20 KiB UTF-8 安全双保退因堆栈；2）非桌面 Z 序合绘与退前缓存的画布缩略截图、黑屏率及 X11 窗口树；3）只读 `NOFOLLOW_LINKS` 多引擎日志、多缓冲 `logcat` 与 depth-1 目录浅清单；4）`5s`/`15s`/`30s`/`60s` 与 `firstWin+2s` 轻量心跳；5）启动前后 `user.reg`/`system.reg` 节级 Diff 与第三方 `Software\*` 仅节名脱敏摘要。
+
+#### Scenario: 启动后采集分时心跳、目录浅清单与 `.reg` 前后 Diff
+- **WHEN** 详细诊断模式启动并结束一款视觉小说会话
+- **THEN** 单局增量包包含对应时间点的心跳摘要、不含游戏资源正文的浅层目录清单、X11 窗口树与画布黑屏率指标，以及 `user.reg`/`system.reg` 关键节前后变更对比
+
+#### Scenario: 捕获 Android 11+ 进程异常退因并在旧系统优雅降级
+- **WHEN** 应用在 API 30+ 经历原生崩溃或 ANR 后重新打开，或在 API 26–29 设备上运行
+- **THEN** API 30+ 自动归档最新 `ApplicationExitInfo` 退因与头尾双保堆栈摘要至诊断元数据；API 26–29 跳过该项且不抛异常

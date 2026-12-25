@@ -19,10 +19,10 @@
 - [x] 4.1 单路限内存（`./gradlew ... --no-daemon --max-workers=2`）跑通三模块全量单测 **181/181**（`:core-vn` 61 + `:core-runtime` 88 + `:app` 32）、`:app:assembleDebug`、`:app:assembleRelease` 与 `:app:lintVitalRelease`，用 `llvm-readelf -lW` 校验双包全部 9/9 `arm64-v8a` `.so` 满足 16 KiB 页对齐与 `GNU_RELRO` 隔离
 - [x] 4.2 完成跨模型独立只读复核与问题闭环，验证公仓/Release 571 条目运行入口硬关闭且零私域/零令牌/零深链/零宿主路径、D4/D5/D6/Unity 零改动、非阻塞队列与版权资产零打包红线，并完成可选自建 HTTPS 诊断接收端外网 **9/9** 实调验证
 
-## 5. 真机实测验收清单（主干已于 2026-12-23 实测通过，余项待补验 · 暂不归档）
-- [x] 5.1 [2026-12-23 手机真机 5 局实测通过] 在骁龙 8s Gen 3 / Android 16 实测手机覆盖安装 `v0.2.9-debug`，验证游玩结束单局增量包自动回传 5/5 成功送达接收端、5 维深化证据正常出数与同局去重生效，同时实证 `v0.2.8` 先 `-k15` 退服零崩落盘与 Android 16 SELinux 对 `/proc/<pid>/task/<tid>/syscall` 及 `/proc/<pid>/maps` 放行
-- [ ] 5.2 待真机补验：卡死现场悬浮胶囊一键手动上报、断网/关服场景零卡顿退服与恢复联网自动补传（含既有本地手动导出 ZIP 兜底），以及 `v0.2.10` 非桌面 Z 序退前截帧与 `.reg` 前后段 Diff 增强复验
-- [ ] 5.3 待实体平板补验：确认正常日用安卓平板实机验收状态（若仍缺实体平板，归档时如实保留平板待真机补证标记）
+## 5. 真机实测验收清单（主干已于 v0.2.9–v0.2.12 手机 20+ 局稳跑通过，余项移交 v0.3.0 承接 · 已归档）
+- [x] 5.1 [2026-12-23 手机真机 5 局实测通过，并经 v0.2.10/v0.2.12 累计 20+ 局稳定复验] 在骁龙 8s Gen 3 / Android 16 实测手机覆盖安装 `v0.2.9-debug`，验证游玩结束单局增量包自动回传 5/5 成功送达接收端、5 维深化证据正常出数与同局去重生效，同时实证 `v0.2.8` 先 `-k15` 退服零崩落盘与 Android 16 SELinux 对 `/proc/<pid>/task/<tid>/syscall` 及 `/proc/<pid>/maps` 放行
+- [ ] 5.2 [未在 v0.2.x 补验，移交 `shioribox-v0-3-in-app-update-and-hotfix` 在正式签名包配对架构下承接验收（绝不标成已完成）] 卡死现场悬浮胶囊一键手动上报、断网/关服场景零卡顿退服与恢复联网自动补传（含既有本地手动导出 ZIP 兜底）
+- [ ] 5.3 [未在 v0.2.x 补验，移交 `shioribox-v0-3-in-app-update-and-hotfix` 承接并继续保留待平板真机验真标记（绝不标成已完成）] 确认正常日用安卓平板实机验收状态
 
 ## Workflow follow-up
-- 真机实测闭环并与总主确认后，同步增量规格至 `openspec/specs/` 并归档本变更，同时更新 `README.md` 与 `docs/路线图与里程碑.md`。
+- 已于 2026-12-25 将稳定落地的 5 维抓取、单局增量包、幂等队列与 `HangXRay v2` SELinux 读错显式化同步至 `openspec/specs/` 并归档至 `openspec/changes/archive/2026-12-25-shioribox-v0-2-9-debug-telemetry/`；原「仅 Debug 编译期注入」机制与未验项 `5.2`/`5.3` 由 `shioribox-v0-3-in-app-update-and-hotfix` 正式演进并承接真机验收。

@@ -2,6 +2,7 @@ package io.github.caqingtgas.shioribox.core.pe
 
 import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -114,11 +115,18 @@ object PeInspector {
             val sectionTableSize = sectionCount * 40
             checkPe(headerSize >= sectionTableOffset + sectionTableSize && headerSize <= source.size, "invalid SizeOfHeaders")
             val table = source.read(sectionTableOffset, sectionTableSize)
+            val extraPackerSections = HotfixRulesHolder.current()?.packerSectionNames
+                .orEmpty()
+                .mapNotNull { it.trim().lowercase(Locale.ROOT).takeIf(String::isNotEmpty) }
+                .toSet()
             detectedPacked = (0 until sectionCount).any { index ->
                 val base = index * 40
                 var len = 0
                 while (len < 8 && table[base + len].toInt() != 0) len++
-                isPackerSectionName(String(table, base, len, Charsets.US_ASCII).lowercase(Locale.ROOT))
+                isPackerSectionName(
+                    String(table, base, len, Charsets.US_ASCII).lowercase(Locale.ROOT),
+                    extraPackerSections,
+                )
             }
             val sections = (0 until sectionCount).map { index ->
                 val base = index * 40
@@ -243,8 +251,9 @@ object PeInspector {
         }
     }
 
-    private fun isPackerSectionName(lowerName: String): Boolean =
-        lowerName.startsWith(".enigma") ||
+    private fun isPackerSectionName(lowerName: String, extraPackerSections: Set<String> = emptySet()): Boolean =
+        lowerName in extraPackerSections ||
+            lowerName.startsWith(".enigma") ||
             lowerName == "enigma1" ||
             lowerName == "enigma2" ||
             lowerName.startsWith(".upx") ||

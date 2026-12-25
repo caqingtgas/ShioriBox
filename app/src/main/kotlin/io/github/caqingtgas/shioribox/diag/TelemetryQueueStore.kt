@@ -26,6 +26,8 @@ data class QueuedTelemetryItem(
     val lastError: String? = null,
     val nextRetryAfterEpochMs: Long = 0L,
     val holdManualOnly: Boolean = false,
+    val pairingGeneration: Long = 0L,
+    val targetOrigin: String = "",
 )
 
 @Serializable
@@ -34,6 +36,7 @@ private data class TelemetryQueueState(
     val uploadedBundleIds: List<String> = emptyList(),
     val lastUploadStatus: String? = null,
     val lastUploadEpochMs: Long = 0L,
+    val minAcceptedGeneration: Long = 0L,
 )
 
 class TelemetryQueueStore(
@@ -54,6 +57,16 @@ class TelemetryQueueStore(
         queueDir.mkdirs()
         val safeId = IncrementalTelemetryPacker.sanitizeBundleId(bundleId)
         return File(queueDir, "$safeId.zip")
+    }
+
+    /**
+     * Allocates a hidden staging file inside [queueDir] that cannot be adopted as an orphan
+     * bundle until [enqueueStaged] validates pairing generation and commits it atomically.
+     */
+    fun allocateStagingZipFile(bundleId: String, pairingGeneration: Long): File {
+        queueDir.mkdirs()
+        val safeId = IncrementalTelemetryPacker.sanitizeBundleId(bundleId)
+        return File(queueDir, ".staging_${safeId}_g${pairingGeneration}_${System.nanoTime()}.tmp")
     }
 
     fun resolveZipFile(item: QueuedTelemetryItem): File {
@@ -86,6 +99,13 @@ class TelemetryQueueStore(
             state = readStateLocked(),
             excludeFileName = normalizedItem.zipFileName,
         )
+        if (normalizedItem.pairingGeneration < current.minAcceptedGeneration) {
+            val referencedByExisting = current.pending.any { it.zipFileName == normalizedItem.zipFileName }
+            if (!referencedByExisting) {
+                deleteZipSafelyLocked(normalizedItem.zipFileName)
+            }
+            return false
+        }
         val duplicateInUploaded = normalizedItem.bundleId in current.uploadedBundleIds
         val duplicateInPending = current.pending.any { it.bundleId == normalizedItem.bundleId }
         if (duplicateInUploaded || duplicateInPending) {
@@ -110,14 +130,97 @@ class TelemetryQueueStore(
         updatedPending.any { it.bundleId == normalizedItem.bundleId }
     }
 
+    /**
+     * Atomically validates [isAuthorizedLocked] and [item.pairingGeneration] under the queue lock
+     * before promoting [stagedFile] to its final queued ZIP filename. On rejection or failure,
+     * [stagedFile] is unconditionally deleted so stale/unpaired captures can never materialize.
+     */
+    fun enqueueStaged(
+        item: QueuedTelemetryItem,
+        stagedFile: File,
+        isAuthorizedLocked: () -> Boolean = { true },
+    ): Boolean = synchronized(lock) {
+        val stagedPath = stagedFile.toPath()
+        try {
+            queueDir.mkdirs()
+            if (!Files.isRegularFile(stagedPath, LinkOption.NOFOLLOW_LINKS)) {
+                return@synchronized false
+            }
+            if (!isAuthorizedLocked()) {
+                return@synchronized false
+            }
+            val targetZip = runCatching { resolveZipFile(item) }.getOrNull() ?: return@synchronized false
+            val current = reconcileQueueFilesLocked(
+                state = readStateLocked(),
+                excludeFileName = item.zipFileName,
+            )
+            if (item.pairingGeneration < current.minAcceptedGeneration) {
+                return@synchronized false
+            }
+            val duplicateInUploaded = item.bundleId in current.uploadedBundleIds
+            val duplicateInPending = current.pending.any { it.bundleId == item.bundleId }
+            if (duplicateInUploaded || duplicateInPending) {
+                return@synchronized false
+            }
+
+            val actualSize = runCatching { Files.size(stagedPath) }.getOrDefault(item.sizeBytes)
+            val normalizedItem = item.copy(sizeBytes = actualSize)
+            val targetPath = targetZip.toPath()
+            try {
+                Files.move(
+                    stagedPath,
+                    targetPath,
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(stagedPath, targetPath, StandardCopyOption.REPLACE_EXISTING)
+            }
+
+            val updatedPending = current.pending.toMutableList()
+            updatedPending.add(normalizedItem)
+            while (updatedPending.size > maxBundles || updatedPending.sumOf { it.sizeBytes } > maxTotalBytes) {
+                if (updatedPending.isEmpty()) break
+                val evicted = updatedPending.removeAt(0)
+                deleteZipSafelyLocked(evicted.zipFileName)
+            }
+            writeStateLocked(current.copy(pending = updatedPending))
+            updatedPending.any { it.bundleId == normalizedItem.bundleId }
+        } finally {
+            runCatching { Files.deleteIfExists(stagedPath) }
+        }
+    }
+
+    /**
+     * Re-validates right before automatic HTTP transmission that [bundleId] is still queued,
+     * not held for manual-only review, and belongs to [expectedGeneration] & [expectedOrigin].
+     */
+    fun findAutoSendEligibleById(
+        bundleId: String,
+        expectedGeneration: Long,
+        expectedOrigin: String,
+    ): QueuedTelemetryItem? = synchronized(lock) {
+        val current = reconcileQueueFilesLocked(readStateLocked())
+        val item = current.pending.firstOrNull { it.bundleId == bundleId } ?: return@synchronized null
+        if (item.holdManualOnly) return@synchronized null
+        if (item.pairingGeneration < current.minAcceptedGeneration) return@synchronized null
+        if (item.pairingGeneration > 0L && item.pairingGeneration != expectedGeneration) return@synchronized null
+        if (item.targetOrigin.isNotBlank() && item.targetOrigin != expectedOrigin) return@synchronized null
+        item
+    }
+
     fun peekEligible(
         nowEpochMs: Long = System.currentTimeMillis(),
         ignoreBackoff: Boolean = false,
         includeManualOnly: Boolean = false,
+        expectedGeneration: Long? = null,
     ): List<QueuedTelemetryItem> = synchronized(lock) {
         val current = reconcileQueueFilesLocked(readStateLocked())
         current.pending.filter { item ->
-            (includeManualOnly || !item.holdManualOnly) &&
+            val autoEligible = !item.holdManualOnly &&
+                item.pairingGeneration >= current.minAcceptedGeneration &&
+                (expectedGeneration == null || item.pairingGeneration == 0L || item.pairingGeneration == expectedGeneration)
+            (includeManualOnly || autoEligible) &&
                 (ignoreBackoff || item.nextRetryAfterEpochMs <= nowEpochMs)
         }
     }
@@ -127,10 +230,19 @@ class TelemetryQueueStore(
         current.pending.firstOrNull { it.bundleId == bundleId }
     }
 
-    fun earliestNextRetryEpochMs(includeManualOnly: Boolean = false): Long? = synchronized(lock) {
+    fun earliestNextRetryEpochMs(
+        includeManualOnly: Boolean = false,
+        expectedGeneration: Long? = null,
+    ): Long? = synchronized(lock) {
         val current = reconcileQueueFilesLocked(readStateLocked())
         current.pending
-            .filter { includeManualOnly || !it.holdManualOnly }
+            .filter { item ->
+                includeManualOnly || (
+                    !item.holdManualOnly &&
+                        item.pairingGeneration >= current.minAcceptedGeneration &&
+                        (expectedGeneration == null || item.pairingGeneration == 0L || item.pairingGeneration == expectedGeneration)
+                    )
+            }
             .minOfOrNull { it.nextRetryAfterEpochMs }
     }
 
@@ -153,6 +265,63 @@ class TelemetryQueueStore(
             writeStateLocked(current.copy(pending = updated))
         }
         marked
+    }
+
+    /**
+     * Atomically marks existing pending bundles as manual-only and raises [minAcceptedGeneration]
+     * so any in-flight capture packed for the previous endpoint/generation is rejected before enqueue.
+     */
+    fun invalidateOnEndpointSwitch(newGeneration: Long): Int = synchronized(lock) {
+        val current = reconcileQueueFilesLocked(readStateLocked())
+        var marked = 0
+        val updated = current.pending.map { item ->
+            if (!item.holdManualOnly) {
+                marked++
+                item.copy(holdManualOnly = true)
+            } else {
+                item
+            }
+        }
+        val nextFloor = maxOf(current.minAcceptedGeneration, newGeneration)
+        if (marked > 0 || nextFloor != current.minAcceptedGeneration) {
+            writeStateLocked(
+                current.copy(
+                    pending = updated,
+                    minAcceptedGeneration = nextFloor,
+                ),
+            )
+        }
+        marked
+    }
+
+    /**
+     * Atomically wipes all queued & staging files and raises [minAcceptedGeneration] so neither
+     * late in-flight tasks nor a subsequent process restart can resurrect pre-unpair bundles.
+     */
+    fun invalidateOnUnpair(newGeneration: Long): Int = synchronized(lock) {
+        val current = reconcileQueueFilesLocked(readStateLocked())
+        val count = current.pending.size
+        for (item in current.pending) {
+            deleteZipSafelyLocked(item.zipFileName)
+        }
+        queueDir.listFiles()?.forEach { f ->
+            val isQueuedZip = !f.name.startsWith(".") && f.name.endsWith(".zip", ignoreCase = true)
+            val isStagingTmp = f.name.startsWith(".staging_") && f.name.endsWith(".tmp", ignoreCase = true)
+            if ((isQueuedZip || isStagingTmp) &&
+                Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)
+            ) {
+                runCatching { Files.deleteIfExists(f.toPath()) }
+            }
+        }
+        val nextFloor = maxOf(current.minAcceptedGeneration, newGeneration)
+        writeStateLocked(
+            current.copy(
+                pending = emptyList(),
+                minAcceptedGeneration = nextFloor,
+                lastUploadStatus = if (count > 0) "已清空 $count 份待上传诊断包" else null,
+            ),
+        )
+        count
     }
 
     fun markUploaded(
@@ -210,6 +379,7 @@ class TelemetryQueueStore(
         nowEpochMs: Long = System.currentTimeMillis(),
     ) = synchronized(lock) {
         val current = readStateLocked()
+        if (current.pending.none { it.bundleId == bundleId }) return@synchronized
         val updated = current.pending.map { item ->
             if (item.bundleId == bundleId) {
                 item.copy(
@@ -308,6 +478,10 @@ class TelemetryQueueStore(
                 }
                 val adopted = buildAdoptedItem(orphan, candidateId)
                 if (adopted != null) {
+                    if (adopted.pairingGeneration < state.minAcceptedGeneration) {
+                        runCatching { Files.deleteIfExists(orphan.toPath()) }
+                        continue
+                    }
                     valid.add(adopted)
                     knownIds.add(adopted.bundleId)
                     changed = true
@@ -337,6 +511,8 @@ class TelemetryQueueStore(
         var trigger = "recovered"
         var appVersion = ""
         var deviceLabel = ""
+        var pairingGeneration = 0L
+        var targetOrigin = ""
         ZipFile(zipFile).use { zf ->
             val metaEntry = zf.getEntry("metadata.json") ?: return@runCatching null
             val metaText = zf.getInputStream(metaEntry).bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -348,6 +524,9 @@ class TelemetryQueueStore(
                 (obj["trigger"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { trigger = it }
                 (obj["appVersionName"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { appVersion = it }
                 (obj["device"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { deviceLabel = it }
+                (obj["pairingGeneration"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
+                    ?.let { pairingGeneration = it }
+                (obj["targetOrigin"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.let { targetOrigin = it }
             }
         }
         QueuedTelemetryItem(
@@ -360,6 +539,8 @@ class TelemetryQueueStore(
             appVersion = appVersion,
             deviceLabel = deviceLabel,
             createdAtEpochMs = zipFile.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+            pairingGeneration = pairingGeneration,
+            targetOrigin = targetOrigin,
         )
     }.getOrNull()
 
