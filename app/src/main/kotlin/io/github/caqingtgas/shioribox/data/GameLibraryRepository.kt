@@ -8,11 +8,14 @@ import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticBundleBuilder
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
+import io.github.caqingtgas.shioribox.core.engine.AdrenoPresetRouter
 import io.github.caqingtgas.shioribox.core.engine.EngineFingerprinter
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
 import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
+import io.github.caqingtgas.shioribox.core.model.EngineMatch
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.PeArchitecture
+import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
@@ -60,6 +63,7 @@ class GameLibraryRepository(
     private val autoFitMutexes = ConcurrentHashMap<String, Mutex>()
     private val pendingAutoFit = ConcurrentHashMap<String, Boolean>()
     private val virtualDesktopMutex = Mutex()
+    private val rendererMigrationMutex = Mutex()
     private val legacyMigrationLock = Any()
 
     fun observeGames(): Flow<List<GameEntryEntity>> = gameDao.observeAll()
@@ -233,6 +237,7 @@ class GameLibraryRepository(
      */
     suspend fun refreshLegacyEntriesOnStartup() = withContext(Dispatchers.IO) {
         val all = runCatching { gameDao.listAll() }.getOrDefault(emptyList())
+        val gpuRenderer = runtimeManager.getGpuRendererString()
         for (entry in all) {
             val canonDir = runCatching { File(entry.gameDirPath).canonicalFile }.getOrNull() ?: continue
             val canonExe = runCatching { File(canonDir, entry.executableName).canonicalFile }.getOrNull() ?: continue
@@ -250,8 +255,9 @@ class GameLibraryRepository(
             var newEngineId = entry.engineId
             var newEngineDisplayName = entry.engineDisplayName
             var newPeArch = entry.peArchitecture
+            var inspectedPe: PeInspectionResult? = null
             if (entry.engineId == "generic-win32" || entry.peArchitecture == PeArchitecture.UNKNOWN.name) {
-                val pe = PeInspector.inspect(canonExe)
+                val pe = PeInspector.inspect(canonExe).also { inspectedPe = it }
                 if (entry.peArchitecture == PeArchitecture.UNKNOWN.name && pe.architecture != PeArchitecture.UNKNOWN) {
                     newPeArch = pe.architecture.name
                 }
@@ -311,6 +317,39 @@ class GameLibraryRepository(
                     }
                 }
             }
+
+            rendererMigrationMutex.withLock {
+                val latestRenderer = runCatching { gameDao.getById(entry.id)?.rendererBackend }.getOrNull()
+                    ?: entry.rendererBackend
+                val alreadyMigrated = readD3d9DxvkBackfilledIds()
+                if (latestRenderer.equals(RendererBackend.WINED3D.name, ignoreCase = true) &&
+                    entry.id !in alreadyMigrated &&
+                    !GameDirectoryScanner.isRegistryHelper(canonExe)
+                ) {
+                    val peForRouting = inspectedPe ?: PeInspector.inspect(canonExe)
+                    val exeDir = canonExe.parentFile ?: canonDir
+                    val isChromium = EngineFingerprinter.isChromiumBasedEngine(newEngineId, canonDir, peForRouting) ||
+                        (exeDir != canonDir && EngineFingerprinter.isChromiumBasedEngine(newEngineId, exeDir, peForRouting))
+                    val targetRenderer = resolveD3d9DxvkBackfillTarget(
+                        engineId = newEngineId,
+                        currentRenderer = latestRenderer,
+                        pe = peForRouting,
+                        isRegistryHelper = false,
+                        isChromium = isChromium,
+                        gpuRenderer = gpuRenderer,
+                        alreadyMigratedIds = alreadyMigrated,
+                        entryId = entry.id,
+                    )
+                    if (targetRenderer != null) {
+                        val updated = runCatching {
+                            gameDao.updateRenderer(entry.id, targetRenderer.name)
+                        }.isSuccess
+                        if (updated) {
+                            markD3d9DxvkBackfilled(entry.id)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -324,6 +363,19 @@ class GameLibraryRepository(
         val next = HashSet(prefs.getStringSet(KEY_UNITY_VD_BACKFILLED_IDS, emptySet()).orEmpty())
         if (next.add(gameId)) {
             prefs.edit().putStringSet(KEY_UNITY_VD_BACKFILLED_IDS, next).apply()
+        }
+    }
+
+    private fun readD3d9DxvkBackfilledIds(): Set<String> = synchronized(legacyMigrationLock) {
+        val prefs = context.getSharedPreferences(PREFS_LEGACY_MIGRATIONS, Context.MODE_PRIVATE)
+        prefs.getStringSet(KEY_D3D9_DXVK_BACKFILLED_IDS, emptySet())?.toSet().orEmpty()
+    }
+
+    private fun markD3d9DxvkBackfilled(gameId: String) = synchronized(legacyMigrationLock) {
+        val prefs = context.getSharedPreferences(PREFS_LEGACY_MIGRATIONS, Context.MODE_PRIVATE)
+        val next = HashSet(prefs.getStringSet(KEY_D3D9_DXVK_BACKFILLED_IDS, emptySet()).orEmpty())
+        if (next.add(gameId)) {
+            prefs.edit().putStringSet(KEY_D3D9_DXVK_BACKFILLED_IDS, next).apply()
         }
     }
 
@@ -391,7 +443,10 @@ class GameLibraryRepository(
     }
 
     suspend fun updateRenderer(gameId: String, renderer: RendererBackend) = withContext(Dispatchers.IO) {
-        gameDao.updateRenderer(gameId, renderer.name)
+        rendererMigrationMutex.withLock {
+            markD3d9DxvkBackfilled(gameId)
+            gameDao.updateRenderer(gameId, renderer.name)
+        }
     }
 
     suspend fun updateVulkanDriver(gameId: String, driver: VulkanDriverMode) = withContext(Dispatchers.IO) {
@@ -469,7 +524,10 @@ class GameLibraryRepository(
                 RepairActionType.SWITCH_LOCALE_ZH_CN -> gameDao.updateLocale(gameId, GameLocale.ZH_CN.name)
                 RepairActionType.ENABLE_HOOK_DLLS -> gameDao.updateDisabledHookDlls(gameId, "[]")
                 RepairActionType.ENABLE_VIDEO_SAFE_MODE -> gameDao.updateVideoSafeMode(gameId, true)
-                RepairActionType.SWITCH_RENDERER_WINED3D -> gameDao.updateRenderer(gameId, RendererBackend.WINED3D.name)
+                RepairActionType.SWITCH_RENDERER_WINED3D -> rendererMigrationMutex.withLock {
+                    markD3d9DxvkBackfilled(gameId)
+                    gameDao.updateRenderer(gameId, RendererBackend.WINED3D.name)
+                }
                 RepairActionType.SWITCH_DRIVER_SYSTEM -> gameDao.updateVulkanDriver(gameId, VulkanDriverMode.SYSTEM.name)
                 RepairActionType.SWITCH_WINE_WOW64_BOX64 -> gameDao.updateWineRuntime(gameId, WineRuntimeMode.WOW64_BOX64.name)
                 RepairActionType.INSTALL_VC_REDIST,
@@ -1051,6 +1109,7 @@ class GameLibraryRepository(
     companion object {
         private const val PREFS_LEGACY_MIGRATIONS = "shioribox_legacy_migrations"
         private const val KEY_UNITY_VD_BACKFILLED_IDS = "unity_vd_backfilled_ids"
+        private const val KEY_D3D9_DXVK_BACKFILLED_IDS = "d3d9_dxvk_backfilled_ids"
 
         internal fun shouldBackfillUnityVirtualDesktop(
             engineId: String,
@@ -1060,6 +1119,34 @@ class GameLibraryRepository(
         ): Boolean = engineId.equals("unity", ignoreCase = true) &&
             !currentVirtualDesktop &&
             entryId !in alreadyMigratedIds
+
+        internal fun resolveD3d9DxvkBackfillTarget(
+            engineId: String,
+            currentRenderer: String,
+            pe: PeInspectionResult,
+            isRegistryHelper: Boolean,
+            isChromium: Boolean = false,
+            gpuRenderer: String?,
+            alreadyMigratedIds: Set<String>,
+            entryId: String,
+        ): RendererBackend? {
+            if (isRegistryHelper || isChromium) return null
+            if (!currentRenderer.equals(RendererBackend.WINED3D.name, ignoreCase = true)) return null
+            if (entryId in alreadyMigratedIds) return null
+            // 64-bit Unity/Unreal already defaulted to DXVK prior to v0.2.13, so a WINED3D
+            // value here reflects an explicit pre-upgrade user choice that must never be overwritten.
+            val wasLegacyModern64 = pe.architecture in setOf(PeArchitecture.X86_64, PeArchitecture.ARM64) &&
+                engineId.lowercase(Locale.ROOT) in setOf("unity", "unreal")
+            if (wasLegacyModern64) return null
+            val recommended = AdrenoPresetRouter.recommendPreset(
+                engine = EngineMatch(engineId = engineId, displayName = engineId, confidence = 100, matchedSignals = emptyList()),
+                pe = pe,
+                gpuRenderer = gpuRenderer,
+            ).renderer
+            return recommended.takeIf {
+                it == RendererBackend.DXVK_MODERN || it == RendererBackend.DXVK_SAREK
+            }
+        }
 
         private val BUILTIN_SOFTWARE_ROOTS = setOf(
             "microsoft",

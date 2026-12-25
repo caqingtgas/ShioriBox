@@ -10,9 +10,11 @@ import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import java.util.Locale
 
 object AdrenoPresetRouter {
     private val gpuModel = Regex("""\bAdreno\s*(?:(?:\(\s*TM\s*\)|™)\s*)?[- ]?([678]\d{2})(?=\D|$)""", RegexOption.IGNORE_CASE)
+    private val CHROMIUM_ENGINE_IDS = setOf("tyrano", "rpg-maker-mv", "rpg-maker-mz")
 
     fun detectAdrenoGeneration(gpuRenderer: String?): AdrenoGeneration {
         val model = gpuRenderer?.let { gpuModel.find(it)?.groupValues?.get(1)?.toIntOrNull() }
@@ -34,13 +36,17 @@ object AdrenoPresetRouter {
         localeOverride: GameLocale? = null
     ): LaunchPreset {
         val gpu = detectAdrenoGeneration(gpuRenderer)
+        val isChromiumEngine = engine.engineId.lowercase(Locale.ROOT) in CHROMIUM_ENGINE_IDS
         val modern64 = pe.architecture in setOf(PeArchitecture.X86_64, PeArchitecture.ARM64) &&
             engine.engineId in setOf("unity", "unreal")
-        val legacyDraw = (pe.usesDirectDraw && !pe.usesDirect3d9 && !pe.usesDirect3d11) ||
-            (engine.preferredRenderer == RendererBackend.CNC_DDRAW && !pe.usesDirect3d9 && !pe.usesDirect3d11)
+        val usesDirect3d = pe.usesDirect3d9 || pe.usesDirect3d11 || pe.requiresD3dx9 ||
+            ((!pe.isValidPe || pe.isPacked) && !pe.usesDirectDraw && engine.engineId.equals("ai6win", ignoreCase = true))
+        val legacyDraw = (pe.usesDirectDraw || engine.preferredRenderer == RendererBackend.CNC_DDRAW) &&
+            !usesDirect3d
+        val preferDxvk = !isChromiumEngine && (modern64 || usesDirect3d)
         val renderer = when {
-            modern64 && gpu == AdrenoGeneration.ADRENO_6XX -> RendererBackend.DXVK_SAREK
-            modern64 && gpu != AdrenoGeneration.OTHER_GPU -> RendererBackend.DXVK_MODERN
+            preferDxvk && gpu == AdrenoGeneration.ADRENO_6XX -> RendererBackend.DXVK_SAREK
+            preferDxvk && gpu != AdrenoGeneration.OTHER_GPU -> RendererBackend.DXVK_MODERN
             legacyDraw -> RendererBackend.CNC_DDRAW
             else -> RendererBackend.WINED3D
         }
@@ -65,7 +71,7 @@ object AdrenoPresetRouter {
                 wineRuntime == WineRuntimeMode.ARM64EC_FEX,
             notesZh = buildList {
                 if (gpu == AdrenoGeneration.ADRENO_710_720_732) add("此型号默认使用设备原生 Vulkan 驱动。")
-                if (modern64 && gpu == AdrenoGeneration.OTHER_GPU) add("未识别到支持的 Adreno 型号，默认使用 WineD3D。")
+                if (preferDxvk && gpu == AdrenoGeneration.OTHER_GPU) add("未识别到支持的 Adreno 型号，默认使用 WineD3D。")
             }
         )
     }

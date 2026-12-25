@@ -70,7 +70,8 @@ data class PeInspectionResult(
     val usesDirectDraw: Boolean = false,
     val usesDirect3d9: Boolean = false,
     val usesDirect3d11: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isPacked: Boolean = false
 )
 
 @Serializable

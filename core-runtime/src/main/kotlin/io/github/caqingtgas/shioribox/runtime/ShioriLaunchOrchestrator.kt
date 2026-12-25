@@ -31,6 +31,7 @@ import io.github.caqingtgas.shioribox.core.locale.FontConfigGenerator
 import io.github.caqingtgas.shioribox.core.locale.RegValueType
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryPatcher
+import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
@@ -141,6 +142,23 @@ class ShioriLaunchOrchestrator(
         private const val CDROM_MARKER = ".shiori_virtual_cdrom_e"
         internal const val MANAGED_DX9_OVERRIDES_MARKER = ".shiori_managed_dx9_overrides"
         private const val MAX_MANAGED_DX9_MARKER_BYTES = 16 * 1024L
+        private const val MAX_UPSTREAM_CNC_DDRAW_INI_BYTES = 512 * 1024L
+        internal const val WINED3D_GL_CONFIG =
+            "csmt=0x3,strict_shader_math=0x1,VideoMemorySize=2048,VideoPciVendorID=0x10de,VideoPciDeviceID=0x06c0,renderer=gl"
+        private val SHIORI_CNC_DDRAW_DEFAULTS = linkedMapOf(
+            "renderer" to "gdi",
+            "savesettings" to "0",
+            "devmode" to "true",
+            "fullscreen" to "false",
+            "windowed" to "true",
+            "border" to "false",
+            "width" to "0",
+            "height" to "0",
+            "maintas" to "true",
+            "adjmouse" to "true",
+            "center_window" to "1",
+            "noactivateapp" to "true",
+        )
         private var resetWarmOnExit = false
         private var warmServer: WarmWineServer? = null
         private var warmExpiry: ScheduledFuture<*>? = null
@@ -564,6 +582,9 @@ class ShioriLaunchOrchestrator(
             if ("WINE_NO_DUPLICATE_EXPLORER" !in planned) {
                 target.remove("WINE_NO_DUPLICATE_EXPLORER")
             }
+            if ("WINE_D3D_CONFIG" !in planned) {
+                target.remove("WINE_D3D_CONFIG")
+            }
         }
 
         internal fun applyFexCoreEnv(env: MutableMap<String, String>, request: VnLaunchRequest) {
@@ -580,6 +601,141 @@ class ShioriLaunchOrchestrator(
             env["FEX_HALFBARRIERTSOENABLED"] = tso
             env["FEX_X87REDUCEDPRECISION"] = if (performance) "1" else "0"
             env["FEX_MULTIBLOCK"] = if (request.translatorPreset == TranslatorPreset.CONSERVATIVE) "0" else "1"
+        }
+
+        internal fun resolveWrapperDisablePlaced(box64Mmap32: String?, useArm64Ec: Boolean): String =
+            // libvulkan_wrapper.so's VK_EXT_map_memory_placed is required for 32-bit WoW64 DXVK
+            // unless Box64's own MMAP32 placement mode is active (Winlator-CMOD mutual-exclusion rule).
+            if (!useArm64Ec && box64Mmap32 == "1") "1" else "0"
+
+        internal fun resolveCncDdrawIniTemplate(
+            componentIni: File?,
+            prefixRoot: File,
+            prefixIni: File,
+        ): String? {
+            val fromComponent = componentIni?.takeIf {
+                Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                    it.length() <= MAX_UPSTREAM_CNC_DDRAW_INI_BYTES
+            }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+            if (fromComponent != null) return fromComponent
+            val fromPrefix = prefixIni.takeIf {
+                runCatching { ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, it) }.isSuccess &&
+                    Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                    it.length() <= MAX_UPSTREAM_CNC_DDRAW_INI_BYTES
+            }?.let { runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+            return fromPrefix
+        }
+
+        internal fun buildShioriCncDdrawIni(upstreamIniText: String?): String {
+            fun appendDefaults(out: MutableList<String>, written: MutableSet<String>) {
+                for ((k, v) in SHIORI_CNC_DDRAW_DEFAULTS) {
+                    if (written.add(k)) {
+                        out.add("$k=$v")
+                    }
+                }
+            }
+            if (upstreamIniText.isNullOrBlank()) {
+                val out = mutableListOf(
+                    "; ShioriBox managed cnc-ddraw configuration",
+                    "[ddraw]",
+                )
+                appendDefaults(out, linkedSetOf())
+                return out.joinToString("\n") + "\n"
+            }
+            val normalized = upstreamIniText.removePrefix("\uFEFF")
+                .replace("\r\n", "\n")
+                .replace('\r', '\n')
+            val lines = normalized.split('\n').let {
+                if (it.isNotEmpty() && it.last().isEmpty()) it.dropLast(1) else it
+            }
+            val out = mutableListOf<String>()
+            var currentSection: String? = null
+            var seenDdrawSection = false
+            val writtenDdrawKeys = linkedSetOf<String>()
+            for (rawLine in lines) {
+                val trimmed = rawLine.trim()
+                val isComment = trimmed.isEmpty() || trimmed.startsWith(";") || trimmed.startsWith("#")
+                val sectionHeaderName = if (!isComment && trimmed.startsWith("[")) {
+                    val closeIdx = trimmed.indexOf(']')
+                    if (closeIdx > 1) {
+                        val trailing = trimmed.substring(closeIdx + 1).trim()
+                        if (trailing.isEmpty() || trailing.startsWith(";") || trailing.startsWith("#")) {
+                            trimmed.substring(1, closeIdx).trim().lowercase(Locale.ROOT)
+                        } else null
+                    } else null
+                } else null
+                if (sectionHeaderName != null) {
+                    if (currentSection == "ddraw") {
+                        appendDefaults(out, writtenDdrawKeys)
+                    }
+                    currentSection = sectionHeaderName
+                    if (sectionHeaderName == "ddraw") {
+                        seenDdrawSection = true
+                    }
+                    out.add(rawLine)
+                    continue
+                }
+                if (!isComment) {
+                    val eqIdx = rawLine.indexOf('=')
+                    if (eqIdx > 0) {
+                        val key = rawLine.substring(0, eqIdx).trim().lowercase(Locale.ROOT)
+                        if (currentSection == "ddraw" && key in SHIORI_CNC_DDRAW_DEFAULTS) {
+                            if (writtenDdrawKeys.add(key)) {
+                                out.add("$key=${SHIORI_CNC_DDRAW_DEFAULTS.getValue(key)}")
+                            }
+                            continue
+                        }
+                        if (currentSection != null && currentSection != "ddraw" && key == "renderer") {
+                            out.add("renderer=gdi")
+                            continue
+                        }
+                    }
+                }
+                out.add(rawLine)
+            }
+            if (currentSection == "ddraw") {
+                appendDefaults(out, writtenDdrawKeys)
+            }
+            if (!seenDdrawSection) {
+                val header = mutableListOf(
+                    "; ShioriBox managed cnc-ddraw configuration",
+                    "[ddraw]",
+                )
+                appendDefaults(header, linkedSetOf())
+                header.add("")
+                return (header + out).joinToString("\n") + "\n"
+            }
+            return out.joinToString("\n") + "\n"
+        }
+
+        internal fun applyZinkAndWineD3dEnv(
+            env: MutableMap<String, String>,
+            renderer: RendererBackend,
+            mesaShaderCacheDir: File?,
+        ) {
+            // Align with Winlator-CMOD Bionic defaults to prevent Qualcomm Adreno proprietary Vulkan
+            // driver descriptor-set corruption/black frames under Mesa Zink OpenGL.
+            env["ZINK_DESCRIPTORS"] = "lazy"
+            env["ZINK_DEBUG"] = "compact"
+            env["MESA_SHADER_CACHE_DISABLE"] = "false"
+            env["MESA_SHADER_CACHE_MAX_SIZE"] = "512MB"
+            mesaShaderCacheDir?.let { env["MESA_SHADER_CACHE_DIR"] = it.absolutePath }
+            if (renderer == RendererBackend.WINED3D) {
+                env["WINE_D3D_CONFIG"] = WINED3D_GL_CONFIG
+            } else {
+                env.remove("WINE_D3D_CONFIG")
+            }
+        }
+
+        internal fun prepareMesaShaderCacheDir(imageFsRoot: File, logsDir: File): File? {
+            val cacheDir = File(imageFsRoot, "usr/var/cache/mesa_shader_cache")
+            return runCatching {
+                ArchiveExtractor.createDirectoriesNoFollow(imageFsRoot, cacheDir)
+                check(Files.isWritable(cacheDir.toPath())) { "Mesa shader cache not writable: $cacheDir" }
+                cacheDir
+            }.onFailure {
+                LauncherLogger.info(logsDir, "Renderer", "Skipping MESA_SHADER_CACHE_DIR: " + it.message)
+            }.getOrNull()
         }
 
         internal fun applyGraphicsDiagnosticsEnv(
@@ -952,6 +1108,12 @@ class ShioriLaunchOrchestrator(
                 "Detected user native DirectX 9.0c DLLs: ${nativeDx9BaseNames.sorted().joinToString(", ")} (${detectedNativeDx9.size} file(s))",
             )
         }
+        val cncIniDest = File(syswow64Dir, "ddraw.ini")
+        val patchedCncIni = if (effectiveRenderer == RendererBackend.CNC_DDRAW && cncDll != null) {
+            val templateText = resolveCncDdrawIniTemplate(cncConfig, prefixRoot, cncIniDest)
+            buildShioriCncDdrawIni(templateText)
+        } else null
+        val patchedCncIniBytes = patchedCncIni?.toByteArray(Charsets.UTF_8)
         val rendererOverrides = buildRendererDllOverrides(
             effectiveRenderer, dxvkFiles.summary, request.hookDllCandidates,
             request.disabledHookDlls, request.videoSafeMode,
@@ -974,7 +1136,9 @@ class ShioriLaunchOrchestrator(
                     addAll(dxvkFiles.x32.toSortedMap().values.map(::warmRevision))
                 }
                 cncDll?.let { add(warmRevision(it)) }
-                cncConfig?.let { add(warmRevision(it)) }
+                patchedCncIniBytes?.let {
+                    add("cnc-ddraw-ini:${Sha256Verifier.sha256Hex(it)}")
+                }
                 addAll(detectedNativeDx9.map { warmRevision(it.file) })
             },
         )
@@ -986,7 +1150,13 @@ class ShioriLaunchOrchestrator(
         val registryReady = signature.canReuse(saved?.signature, live != null && live == saved?.identity) &&
             Files.isRegularFile(userReg.toPath(), LinkOption.NOFOLLOW_LINKS) &&
             Files.isRegularFile(systemReg.toPath(), LinkOption.NOFOLLOW_LINKS)
-        val warmHit = registryReady && cdRomMappingMatches(winePrefix, cdRomDir)
+        val cncIniReady = patchedCncIniBytes == null || runCatching {
+            ArchiveExtractor.assertNoSymlinkAncestors(prefixRoot, cncIniDest)
+            Files.isRegularFile(cncIniDest.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                cncIniDest.length() == patchedCncIniBytes.size.toLong() &&
+                cncIniDest.readBytes().contentEquals(patchedCncIniBytes)
+        }.getOrDefault(false)
+        val warmHit = registryReady && cncIniReady && cdRomMappingMatches(winePrefix, cdRomDir)
         if (!warmHit) {
             if (saved != null) {
                 val changedFields = signature.changedFields(saved.signature)
@@ -996,6 +1166,7 @@ class ShioriLaunchOrchestrator(
                     expired -> "expired"
                     live != saved.identity -> "process exited or changed"
                     !registryReady -> "prefix registry missing or invalid"
+                    !cncIniReady -> "cnc-ddraw config missing or modified"
                     else -> "cdrom mismatch"
                 }
                 LauncherLogger.info(logsDir, "WarmServer", "Warm miss: $reason")
@@ -1011,7 +1182,9 @@ class ShioriLaunchOrchestrator(
                     "$dxvkId staged system32=${dxvkFiles.summary.stagedX64Dlls} syswow64=${dxvkFiles.summary.stagedX32Dlls}")
             }
             cncDll?.let { ArchiveExtractor.safeCopyFileNoFollow(it, prefixRoot, File(syswow64Dir, "ddraw.dll")) }
-            cncConfig?.let { ArchiveExtractor.safeCopyFileNoFollow(it, prefixRoot, File(syswow64Dir, "ddraw.ini")) }
+            patchedCncIni?.let {
+                ArchiveExtractor.writeTextIfChangedNoFollow(prefixRoot, cncIniDest, it)
+            }
             fexDlls?.let { (arm64, wow64) ->
                 ArchiveExtractor.safeCopyFileNoFollow(arm64, prefixRoot, File(system32Dir, "libarm64ecfex.dll"))
                 ArchiveExtractor.safeCopyFileNoFollow(wow64, prefixRoot, File(system32Dir, "libwow64fex.dll"))
@@ -1099,9 +1272,11 @@ class ShioriLaunchOrchestrator(
         env["WRAPPER_RESOURCE_TYPE"] = "auto"
         env["WRAPPER_EMULATE_BCN"] = "3"
         env["WRAPPER_USE_BCN_CACHE"] = "0"
-        env["WRAPPER_DISABLE_PLACED"] = "1"
+        val box64Mmap32 = if (useArm64Ec) null else "0"
+        env["WRAPPER_DISABLE_PLACED"] = resolveWrapperDisablePlaced(box64Mmap32, useArm64Ec)
         env["WRAPPER_DISABLE_PRESENT_WAIT"] = "1"
         env["MESA_VK_WSI_PRESENT_MODE"] = "fifo"
+        applyZinkAndWineD3dEnv(env, effectiveRenderer, prepareMesaShaderCacheDir(imageFsRoot, logsDir))
         applyGraphicsDiagnosticsEnv(env, effectiveRenderer, request.verboseDiagnostics)
         if (effectiveRenderer == RendererBackend.DXVK_SAREK) {
             env["WRAPPER_NO_PATCH_OPCONSTCOMP"] = "1"
@@ -1119,7 +1294,7 @@ class ShioriLaunchOrchestrator(
             prepareDxvkStateCachePath(imageFsRoot, extStorage, logsDir)?.let { env["DXVK_STATE_CACHE_PATH"] = it }
             env["DXVK_LOG_LEVEL"] = if (request.verboseDiagnostics) "info" else "warn"
         }
-        if (cncConfig != null) {
+        if (patchedCncIni != null) {
             env["CNC_DDRAW_CONFIG_FILE"] = "C:\\windows\\syswow64\\ddraw.ini"
         }
 
@@ -1194,7 +1369,7 @@ class ShioriLaunchOrchestrator(
             env["BOX64_X11GLX"] = "1"
             env["BOX64_AVX"] = "0"
             env["BOX64_UNITYPLAYER"] = "1"
-            env["BOX64_MMAP32"] = "0"
+            env["BOX64_MMAP32"] = box64Mmap32!!
             env["BOX64_DYNAREC_FORWARD"] = "128"
             when (request.translatorPreset) {
                 TranslatorPreset.CONSERVATIVE -> {

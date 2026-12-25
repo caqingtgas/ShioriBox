@@ -35,6 +35,8 @@ object CrashDoctorEngine {
     private val regToolLogSource = Regex("""(?i)(?:^\s*(?:regedit|reg)(?:\.exe)?\s*:|:(?:err|warn):(?:regedit|reg):)""")
     private val regToolErrorDetail = Regex("""(?i)\b(?:unable to|invalid|denied|access is denied)\b""")
     private val d3dCompilerError = Regex("""(?i)\bd3dcompiler:D3DCompile2\b[^\r\n]{0,160}\bFailed to compile shader\b""")
+    private val vk32BitPointerOverflow = Regex("""(?i)\b(?:wine_vkMapMemory2KHR|vkMapMemory2(?:KHR)?)\b[^\r\n]{0,160}\bdoes not fit 32-bit pointer\b""")
+    private val dxvkMappingOom = Regex("""(?i)\bDxvkMemoryAllocator:\s*Mapping memory failed with VK_ERROR_OUT_OF_HOST_MEMORY\b""")
 
     fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding> {
         // Match against bounded text, but redact the original line before clipping displayed evidence.
@@ -180,6 +182,30 @@ object CrashDoctorEngine {
             firstEvidence { d3dCompilerError.containsMatchIn(it) }?.let { line ->
                 findings.add(d3dCompilerFinding(line))
             }
+            val vk32BitMapLine = firstEvidence { !it.trimStart().startsWith("#") && vk32BitPointerOverflow.containsMatchIn(it) }
+            if (vk32BitMapLine != null) {
+                find(
+                    "vk-32bit-map-overflow",
+                    DiagnosisSeverity.HIGH,
+                    "32 位程序显存映射超出 32 位地址空间",
+                    "DXVK 申请的显存映射地址超出了 32 位程序可寻址范围，导致渲染初始化失败。请尝试切换到 WineD3D 后重试，或导出诊断包排查 Vulkan 封装层配置。",
+                    "切换到 WineD3D",
+                    RepairActionType.SWITCH_RENDERER_WINED3D,
+                    vk32BitMapLine,
+                )
+            } else {
+                firstEvidence { !it.trimStart().startsWith("#") && dxvkMappingOom.containsMatchIn(it) }?.let { line ->
+                    find(
+                        "dxvk-memory-map-oom",
+                        DiagnosisSeverity.HIGH,
+                        "DXVK 显存映射失败（内存或地址空间不足）",
+                        "DXVK 调用 Vulkan 映射显存时返回 VK_ERROR_OUT_OF_HOST_MEMORY，可能因设备可用内存紧张、分辨率过高，或 32 位程序地址空间受限。建议先清理后台重试，或在游戏详情页调整渲染设置并导出诊断包排查。",
+                        "导出诊断包",
+                        RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE,
+                        line,
+                    )
+                }
+            }
         }
         val usingDxvk = context.renderer == RendererBackend.DXVK_MODERN ||
             context.renderer == RendererBackend.DXVK_SAREK
@@ -236,7 +262,11 @@ object CrashDoctorEngine {
                 "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
         }
         if (context.exitCode != 0 && findings.none {
-                it.ruleId == "vulkan-null-pnext" || it.ruleId == "unity-dxvk-blackscreen" || it.ruleId == "zink-device-lost"
+                it.ruleId == "vulkan-null-pnext" ||
+                    it.ruleId == "unity-dxvk-blackscreen" ||
+                    it.ruleId == "zink-device-lost" ||
+                    it.ruleId == "vk-32bit-map-overflow" ||
+                    it.ruleId == "dxvk-memory-map-oom"
             }
         ) firstEvidence {
             graphics.containsMatchIn(it) && failure.containsMatchIn(it) && !isRecoverableWglFallback(it)

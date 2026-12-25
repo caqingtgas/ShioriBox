@@ -1231,6 +1231,144 @@ class RuntimeConfigTest {
         assertFalse(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = true, isRegistryHelper = false, userStopped = false, exitCode = 0))
     }
 
+    @Test
+    fun wrapperDisablePlacedFollowsBox64Mmap32MutualExclusion() {
+        assertEquals("0", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = "0", useArm64Ec = false))
+        assertEquals("0", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = null, useArm64Ec = false))
+        assertEquals("1", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = "1", useArm64Ec = false))
+        assertEquals("0", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = "1", useArm64Ec = true))
+        assertEquals("0", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = null, useArm64Ec = true))
+    }
+
+    @Test
+    fun cncDdrawIniEnforcesGdiDefaultsAndRewritesPerGameRenderersWhilePreservingCompatKeys() {
+        val generated = ShioriLaunchOrchestrator.buildShioriCncDdrawIni(null)
+        assertTrue("[ddraw]" in generated)
+        for (expected in listOf(
+            "renderer=gdi",
+            "savesettings=0",
+            "devmode=true",
+            "fullscreen=false",
+            "windowed=true",
+            "border=false",
+            "width=0",
+            "height=0",
+            "maintas=true",
+            "adjmouse=true",
+            "center_window=1",
+            "noactivateapp=true",
+        )) {
+            assertTrue("Missing $expected in generated INI", expected in generated)
+        }
+
+        val upstream = "\uFEFF; upstream comment\r\n" +
+            "[ddraw]\r\n" +
+            "renderer=auto\r\n" +
+            "savesettings=1\r\n" +
+            "windowed=false\r\n" +
+            "fullscreen=true\r\n" +
+            "maxfps=60\r\n" +
+            "renderer=opengl\r\n" +
+            "\r\n" +
+            "[SampleStrategy]\r\n" +
+            "renderer = opengl\r\n" +
+            "fixchilds=2\r\n" +
+            "hook=4\r\n" +
+            "\r\n" +
+            "[SampleRpg]\r\n" +
+            "Renderer=direct3d9\r\n" +
+            "singlecpu=true\r\n"
+        val patched = ShioriLaunchOrchestrator.buildShioriCncDdrawIni(upstream)
+        assertFalse("BOM must be stripped", patched.startsWith("\uFEFF"))
+        assertFalse("renderer=auto" in patched)
+        assertFalse("renderer=opengl" in patched)
+        assertFalse("renderer = opengl" in patched)
+        assertFalse("Renderer=direct3d9" in patched)
+        assertTrue("maxfps=60" in patched)
+        assertTrue("fixchilds=2" in patched)
+        assertTrue("hook=4" in patched)
+        assertTrue("singlecpu=true" in patched)
+        assertEquals(3, patched.lines().count { it == "renderer=gdi" })
+        assertEquals(1, patched.lines().count { it == "savesettings=0" })
+        assertTrue("devmode=true" in patched)
+        assertTrue("noactivateapp=true" in patched)
+
+        // Upstream INI without [ddraw] still gets a prepended [ddraw] block and rewrites per-game renderer.
+        val noMainSection = "[LegacyTitle]\nrenderer=opengl\nfixchilds=1\n"
+        val withPrepended = ShioriLaunchOrchestrator.buildShioriCncDdrawIni(noMainSection)
+        assertTrue(withPrepended.indexOf("[ddraw]") < withPrepended.indexOf("[LegacyTitle]"))
+        assertFalse("renderer=opengl" in withPrepended)
+        assertTrue("fixchilds=1" in withPrepended)
+        assertEquals(2, withPrepended.lines().count { it == "renderer=gdi" })
+
+        // Without a component template (e.g. ddraw.dll-only custom import), preserve existing prefix INI compat keys.
+        val prefixRoot = tempFolder.newFolder("cnc-prefix")
+        val syswow64 = File(prefixRoot, ".wine/drive_c/windows/syswow64").apply { mkdirs() }
+        val existingPrefixIni = File(syswow64, "ddraw.ini").apply {
+            writeText(
+                "[ddraw]\nrenderer=opengl\nsavesettings=1\n\n[ClassicTitle]\nfixchilds=2\nmaxgameticks=60\nrenderer=opengl\n",
+                Charsets.UTF_8,
+            )
+        }
+        val fallbackTemplate = ShioriLaunchOrchestrator.resolveCncDdrawIniTemplate(null, prefixRoot, existingPrefixIni)
+        assertNotNull(fallbackTemplate)
+        val preserved = ShioriLaunchOrchestrator.buildShioriCncDdrawIni(fallbackTemplate)
+        assertTrue("fixchilds=2" in preserved)
+        assertTrue("maxgameticks=60" in preserved)
+        assertFalse("renderer=opengl" in preserved)
+        assertEquals(2, preserved.lines().count { it == "renderer=gdi" })
+
+        // Component template takes precedence when present.
+        val componentIni = tempFolder.newFile("component-ddraw.ini").apply {
+            writeText("[ddraw]\nrenderer=auto\n\n[ComponentGame]\nhook=4\n", Charsets.UTF_8)
+        }
+        val fromComponent = ShioriLaunchOrchestrator.resolveCncDdrawIniTemplate(componentIni, prefixRoot, existingPrefixIni)
+        assertTrue(fromComponent != null && "[ComponentGame]" in fromComponent)
+
+        // Symlinked prefix INI must be rejected without reading outside prefixRoot.
+        val outsideIni = tempFolder.newFile("outside-ddraw.ini").apply { writeText("[Outside]\nsecret=1\n") }
+        Files.delete(existingPrefixIni.toPath())
+        Files.createSymbolicLink(existingPrefixIni.toPath(), outsideIni.toPath())
+        assertNull(ShioriLaunchOrchestrator.resolveCncDdrawIniTemplate(null, prefixRoot, existingPrefixIni))
+    }
+
+    @Test
+    fun zinkAndWineD3dEnvSetsCompactDescriptorsAndOnlyInjectsWineD3dConfigForWineD3d() {
+        val imageFs = tempFolder.newFolder("zink-imagefs")
+        val logs = tempFolder.newFolder("zink-logs")
+        val cacheDir = ShioriLaunchOrchestrator.prepareMesaShaderCacheDir(imageFs, logs)
+        assertNotNull(cacheDir)
+        assertTrue(cacheDir!!.isDirectory)
+
+        val wineD3dEnv = mutableMapOf<String, String>()
+        ShioriLaunchOrchestrator.applyZinkAndWineD3dEnv(wineD3dEnv, RendererBackend.WINED3D, cacheDir)
+        assertEquals("lazy", wineD3dEnv["ZINK_DESCRIPTORS"])
+        assertEquals("compact", wineD3dEnv["ZINK_DEBUG"])
+        assertEquals("false", wineD3dEnv["MESA_SHADER_CACHE_DISABLE"])
+        assertEquals("512MB", wineD3dEnv["MESA_SHADER_CACHE_MAX_SIZE"])
+        assertEquals(cacheDir.absolutePath, wineD3dEnv["MESA_SHADER_CACHE_DIR"])
+        assertEquals(ShioriLaunchOrchestrator.WINED3D_GL_CONFIG, wineD3dEnv["WINE_D3D_CONFIG"])
+
+        for (other in listOf(RendererBackend.DXVK_MODERN, RendererBackend.DXVK_SAREK, RendererBackend.CNC_DDRAW)) {
+            val env = mutableMapOf("WINE_D3D_CONFIG" to "stale")
+            ShioriLaunchOrchestrator.applyZinkAndWineD3dEnv(env, other, cacheDir)
+            assertEquals("lazy", env["ZINK_DESCRIPTORS"])
+            assertEquals("compact", env["ZINK_DEBUG"])
+            assertFalse("WINE_D3D_CONFIG must not leak into $other", "WINE_D3D_CONFIG" in env)
+            val inherited = mutableMapOf("PATH" to "/bin", "WINE_D3D_CONFIG" to "stale-parent")
+            ShioriLaunchOrchestrator.applyProcessEnvironment(inherited, env)
+            assertFalse("WINE_D3D_CONFIG must be stripped from inherited parent env for $other", "WINE_D3D_CONFIG" in inherited)
+        }
+
+        // Symlinked cache parent must be rejected cleanly without writing outside imageFs.
+        val symlinkedImageFs = tempFolder.newFolder("zink-sym-imagefs")
+        val outside = tempFolder.newFolder("zink-outside")
+        val usr = File(symlinkedImageFs, "usr").apply { mkdir() }
+        Files.createSymbolicLink(File(usr, "var").toPath(), outside.toPath())
+        assertNull(ShioriLaunchOrchestrator.prepareMesaShaderCacheDir(symlinkedImageFs, logs))
+        assertFalse(File(outside, "cache").exists())
+    }
+
     private fun assertRegion(region: GLRenderer.ActiveRegion, rect: List<Int>, fitted: Boolean) {
         assertEquals(rect, listOf(region.x, region.y, region.width, region.height))
         assertEquals(fitted, region.fitted)

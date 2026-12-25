@@ -60,7 +60,12 @@ object PeInspector {
     private inline fun guarded(block: () -> PeInspectionResult): PeInspectionResult = try {
         block()
     } catch (e: MalformedPe) {
-        PeInspectionResult(isValidPe = false, architecture = e.architecture, errorMessage = e.message)
+        PeInspectionResult(
+            isValidPe = false,
+            architecture = e.architecture,
+            errorMessage = e.message,
+            isPacked = e.isPacked,
+        )
     } catch (_: IOException) {
         PeInspectionResult(isValidPe = false, errorMessage = "unable to read complete PE data")
     } catch (_: SecurityException) {
@@ -100,6 +105,7 @@ object PeInspector {
         // Header + machine/PE magic are mutually validated; preserve architecture if later
         // section/import-table checks reject a fan-patched or packed binary.
         val verifiedArch = arch
+        var detectedPacked = false
         try {
             val dirCount = optional.u32(dirOffset - 4)
             checkPe(dirCount <= (optionalSize - dirOffset) / 8, "truncated data directory table")
@@ -108,6 +114,12 @@ object PeInspector {
             val sectionTableSize = sectionCount * 40
             checkPe(headerSize >= sectionTableOffset + sectionTableSize && headerSize <= source.size, "invalid SizeOfHeaders")
             val table = source.read(sectionTableOffset, sectionTableSize)
+            detectedPacked = (0 until sectionCount).any { index ->
+                val base = index * 40
+                var len = 0
+                while (len < 8 && table[base + len].toInt() != 0) len++
+                isPackerSectionName(String(table, base, len, Charsets.US_ASCII).lowercase(Locale.ROOT))
+            }
             val sections = (0 until sectionCount).map { index ->
                 val base = index * 40
                 Section(
@@ -152,10 +164,11 @@ object PeInspector {
                 requiresD3dx9 = imports.any { it.startsWith("d3dx9_") },
                 usesDirectDraw = "ddraw.dll" in imports,
                 usesDirect3d9 = "d3d9.dll" in imports,
-                usesDirect3d11 = "d3d11.dll" in imports
+                usesDirect3d11 = "d3d11.dll" in imports,
+                isPacked = detectedPacked
             )
         } catch (e: MalformedPe) {
-            throw MalformedPe(e.message ?: "malformed PE structure", verifiedArch)
+            throw MalformedPe(e.message ?: "malformed PE structure", verifiedArch, detectedPacked)
         }
     }
 
@@ -230,12 +243,33 @@ object PeInspector {
         }
     }
 
+    private fun isPackerSectionName(lowerName: String): Boolean =
+        lowerName.startsWith(".enigma") ||
+            lowerName == "enigma1" ||
+            lowerName == "enigma2" ||
+            lowerName.startsWith(".upx") ||
+            lowerName == "upx0" ||
+            lowerName == "upx1" ||
+            lowerName == "upx2" ||
+            lowerName == ".aspack" ||
+            lowerName == ".adata" ||
+            lowerName.startsWith(".mpress") ||
+            lowerName.startsWith(".vmp") ||
+            lowerName == ".themida" ||
+            lowerName == "pec1" ||
+            lowerName == "pec2" ||
+            lowerName == ".petite"
+
     private fun ByteArray.u8(at: Int) = this[at].toInt() and 0xff
     private fun ByteArray.u16(at: Int) = u8(at) or (u8(at + 1) shl 8)
     private fun ByteArray.u32(at: Int) = u16(at).toLong() or (u16(at + 2).toLong() shl 16)
     private fun checkPe(condition: Boolean, reason: String) { if (!condition) malformed(reason) }
     private fun malformed(reason: String): Nothing = throw MalformedPe(reason)
-    private class MalformedPe(reason: String, val architecture: PeArchitecture = PeArchitecture.UNKNOWN) : RuntimeException(reason)
+    private class MalformedPe(
+        reason: String,
+        val architecture: PeArchitecture = PeArchitecture.UNKNOWN,
+        val isPacked: Boolean = false,
+    ) : RuntimeException(reason)
 
     private const val RVA_SPACE = 0x1_0000_0000L
     private const val CLR_HEADER_SIZE = 72L

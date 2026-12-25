@@ -344,6 +344,51 @@ class CrashDoctorTest {
     }
 
     @Test
+    fun diagnoses32BitVulkanMapOverflowAndSuppressesGenericGraphicsInit() {
+        val launch = context.copy(
+            exitCode = 137,
+            runDurationMs = 4_200,
+            wineRuntime = WineRuntimeMode.WOW64_BOX64,
+            renderer = RendererBackend.DXVK_MODERN,
+            detectedDisabledHookDlls = emptyList(),
+        )
+        val fullLog = """
+            0024:fixme:vulkan:wine_vkMapMemory2KHR returned mapping 0x7206e00000 does not fit 32-bit pointer
+            err:   DxvkMemoryAllocator: Mapping memory failed with VK_ERROR_OUT_OF_HOST_MEMORY
+            err:   DxvkMemoryAllocator: Memory allocation failed
+        """.trimIndent()
+        val fullFinding = CrashDoctorEngine.diagnose(fullLog, launch).single()
+        assertEquals("vk-32bit-map-overflow", fullFinding.ruleId)
+        assertEquals(DiagnosisSeverity.HIGH, fullFinding.severity)
+        assertEquals(RepairActionType.SWITCH_RENDERER_WINED3D, fullFinding.actionType)
+        assertEquals("切换到 WineD3D", fullFinding.actionLabelZh)
+        assertTrue("does not fit 32-bit pointer" in fullFinding.matchedEvidence)
+
+        // Pure DXVK allocator OOM on a 64-bit game must NOT diagnose 32-bit overflow or force WineD3D switch,
+        // while still presenting clear mapping-failure evidence and suppressing generic graphics-init.
+        val oomOnly = "err:   DxvkMemoryAllocator: Mapping memory failed with VK_ERROR_OUT_OF_HOST_MEMORY"
+        val launch64 = launch.copy(wineRuntime = WineRuntimeMode.ARM64EC_FEX)
+        val oomFinding = CrashDoctorEngine.diagnose(oomOnly, launch64).single()
+        assertEquals("dxvk-memory-map-oom", oomFinding.ruleId)
+        assertEquals(DiagnosisSeverity.HIGH, oomFinding.severity)
+        assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, oomFinding.actionType)
+        assertFalse("32 位" in oomFinding.titleZh, "Must not misdiagnose 64-bit OOM as 32-bit overflow")
+        assertTrue("VK_ERROR_OUT_OF_HOST_MEMORY" in oomFinding.matchedEvidence)
+
+        // Comment headers, exitCode=0, and user-initiated stop must not trigger either rule.
+        assertTrue(
+            CrashDoctorEngine.diagnose(
+                "# diagnostic note: wine_vkMapMemory2KHR returned mapping 0x7206e00000 does not fit 32-bit pointer",
+                launch.copy(runDurationMs = 20_000),
+            ).isEmpty(),
+        )
+        assertTrue(CrashDoctorEngine.diagnose(fullLog, launch.copy(exitCode = 0)).isEmpty())
+        assertTrue(CrashDoctorEngine.diagnose(fullLog, launch.copy(terminatedByUser = true)).isEmpty())
+        assertTrue(CrashDoctorEngine.diagnose(oomOnly, launch64.copy(exitCode = 0)).isEmpty())
+        assertTrue(CrashDoctorEngine.diagnose(oomOnly, launch64.copy(terminatedByUser = true)).isEmpty())
+    }
+
+    @Test
     fun diagnosticZipKeepsUsefulMetadataButScrubsPrivatePathsAndUnapprovedFields() {
         val game = "/storage/emulated/0/My Private Folder/SecretGame"
         val log = """

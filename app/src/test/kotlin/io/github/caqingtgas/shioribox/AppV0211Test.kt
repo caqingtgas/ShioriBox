@@ -1,9 +1,13 @@
 package io.github.caqingtgas.shioribox
 
+import io.github.caqingtgas.shioribox.core.model.PeArchitecture
+import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
+import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.data.GameLibraryRepository
 import io.github.caqingtgas.shioribox.diag.AppCrashTracker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -185,6 +189,186 @@ class AppV0211Test {
                 currentVirtualDesktop = true,
                 alreadyMigratedIds = emptySet(),
                 entryId = "game-unity-1",
+            ),
+        )
+    }
+
+    @Test
+    fun resolveD3d9DxvkBackfillTarget_upgradesD3d9OnceOnAdrenoAndRespectsExclusions() {
+        val d3d9Pe = PeInspectionResult(
+            isValidPe = true,
+            architecture = PeArchitecture.X86_32,
+            usesDirect3d9 = true,
+            requiresD3dx9 = true,
+        )
+        val pureGdiPe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32)
+        val packed32Pe = PeInspectionResult(isValidPe = false, architecture = PeArchitecture.X86_32)
+        val validPacked32Pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, isPacked = true)
+        val unity64Pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_64, usesDirect3d11 = true)
+        val unrealArm64Pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.ARM64)
+
+        // Pre-upgrade 64-bit Unity/Unreal entries manually set to WINED3D must NEVER be switched back to DXVK.
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "unity",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = unity64Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-unity64-manual-wined3d",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "unreal",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = unrealArm64Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-unreal64-manual-wined3d",
+            ),
+        )
+
+        assertEquals(
+            RendererBackend.DXVK_MODERN,
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 735",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-1",
+            ),
+        )
+        assertEquals(
+            RendererBackend.DXVK_SAREK,
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "generic-win32",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 650",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-2",
+            ),
+        )
+        assertEquals(
+            RendererBackend.DXVK_MODERN,
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = packed32Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 735",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-3",
+            ),
+        )
+        assertEquals(
+            RendererBackend.DXVK_MODERN,
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = validPacked32Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-4",
+            ),
+        )
+        assertEquals(
+            RendererBackend.DXVK_SAREK,
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = validPacked32Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 650",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-5",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = validPacked32Pe,
+                isRegistryHelper = true,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-6-reg",
+            ),
+        )
+
+        // Mali GPU, pure GDI, registry helpers, Chromium, already migrated, or non-WINED3D entries stay untouched.
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Mali-G715",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-mali",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "kirikiri",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = pureGdiPe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 735",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-gdi",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = packed32Pe,
+                isRegistryHelper = true,
+                gpuRenderer = "Adreno (TM) 735",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-reg",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "generic-win32",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                isChromium = true,
+                gpuRenderer = "Adreno (TM) 735",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-chromium",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 735",
+                alreadyMigratedIds = setOf("entry-1"),
+                entryId = "entry-1",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
+                engineId = "systemnnn",
+                currentRenderer = RendererBackend.CNC_DDRAW.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 735",
+                alreadyMigratedIds = emptySet(),
+                entryId = "entry-ddraw",
             ),
         )
     }

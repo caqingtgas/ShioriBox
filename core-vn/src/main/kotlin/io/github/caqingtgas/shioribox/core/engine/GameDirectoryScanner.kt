@@ -4,6 +4,7 @@ import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
 import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
 import io.github.caqingtgas.shioribox.core.model.GameInspectionReport
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.pe.PeInspector
 import java.io.File
 import java.nio.file.Files
@@ -106,13 +107,18 @@ object GameDirectoryScanner {
             val nested = EngineFingerprinter.identify(exeDir, pe)
             if (nested.confidence > rootEngine.confidence) nested else rootEngine
         } else rootEngine
+        val isChromium = EngineFingerprinter.isChromiumBasedEngine(engine.engineId, game, pe) ||
+            (exeDir != game && EngineFingerprinter.isChromiumBasedEngine(engine.engineId, exeDir, pe))
+        val recommendedPreset = AdrenoPresetRouter.recommendPreset(engine, pe, gpuRenderer, localeOverride = exeLocaleHint).let { preset ->
+            if (isRegistryHelper(exe) || isChromium) preset.copy(renderer = RendererBackend.WINED3D) else preset
+        }
         return GameInspectionReport(
             gameDirPath = gameDir.absolutePath,
             executableName = exe.name,
             pe = pe,
             engine = engine,
             hookDlls = HookDllScanner.scanDirectory(exeDir),
-            recommendedPreset = AdrenoPresetRouter.recommendPreset(engine, pe, gpuRenderer, localeOverride = exeLocaleHint),
+            recommendedPreset = recommendedPreset,
             detectedCoverRelativePath = (findCover(game) ?: (if (exeDir != game) findCover(exeDir) else null))
                 ?.relativeTo(game)?.invariantSeparatorsPath,
             detectedSaveSubdirs = listOf(game, exeDir).distinct().flatMap(::saveDirs)

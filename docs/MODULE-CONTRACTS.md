@@ -1,7 +1,7 @@
-# ShioriBox（栞匣）模块接口契约（v2.4 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v2.5 冻结基线）
 
-- **状态**：`v2.4` 已冻结生效（承接 `v2.3`，将 `directx9-jun2010` 并入统一底座清单支持直连微软官方固定 SHA-256 在线下载与被动解包、统一本地离线包路由识别、补全 `d3dx10` 内层 `d3dcompiler_33..41` 提取与合作式下载取消）
-- **基线锚点**：`v0.2.12` 候选（基于 `main/f5117de`，2026-12-24）
+- **状态**：`v2.5` 已冻结生效（承接 `v2.4`，修复 32 位 WoW64 DXVK `WRAPPER_DISABLE_PLACED` 配置冲突、`cnc-ddraw` 强制 GDI 托管 `ddraw.ini`、Mesa Zink `lazy`/`compact` + `WINE_D3D_CONFIG` 环境变量补齐、Adreno D3D9/D3D11 默认 DXVK 路由与一次性受控回填，以及 `CrashDoctorEngine` `vk-32bit-map-overflow` / `dxvk-memory-map-oom` 诊断规则；上述真机图形表现均待真机实测验真）
+- **基线锚点**：`v0.2.13` 候选（基于 `main/408baea`，2026-12-25）
 - **覆盖范围**：`:core-vn`（纯 JVM Kotlin）、`:core-runtime`（Android Library + NDK）、`:app`（Compose + Room v3 + Debug 诊断）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
@@ -48,7 +48,8 @@ data class PeInspectionResult(
     val usesDirectDraw: Boolean = false,
     val usesDirect3d9: Boolean = false,
     val usesDirect3d11: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val isPacked: Boolean = false
 )
 
 @Serializable
@@ -129,7 +130,7 @@ data class GameInspectionReport(
   - `fun isChromiumBasedEngine(engineId: String, gameDir: File, pe: PeInspectionResult? = null): Boolean`（覆盖 `tyrano`/`rpg-maker-mv`/`rpg-maker-mz` 及 7 项 Chromium/NW.js/Electron 文件标记，不穿越符号链接）
 - `object AdrenoPresetRouter`:
   - `fun detectAdrenoGeneration(gpuRenderer: String?): AdrenoGeneration`
-  - `@JvmOverloads fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?, localeOverride: GameLocale? = null): LaunchPreset`（`unity` 引擎或 `ARM64EC_FEX` 路线默认 `virtualDesktop = true`，其余 32 位 WoW64 保持 `false`）
+  - `@JvmOverloads fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?, localeOverride: GameLocale? = null): LaunchPreset`（`unity` 引擎或 `ARM64EC_FEX` 路线默认 `virtualDesktop = true`，其余 32 位 WoW64 保持 `false`；非 Chromium/NW.js 引擎的 64 位 Unity/Unreal 与 32 位 D3D9/D3D11/`d3dx9_*` 及封包 `ai6win` 在 Adreno 6xx 路由至 `DXVK_SAREK`、Adreno 7xx/8xx 路由至 `DXVK_MODERN`、非 Adreno 保持 `WINED3D`；纯 DirectDraw 保持 `CNC_DDRAW`；注册表辅助工具在 `GameDirectoryScanner.inspectGame` 中始终固定 `WINED3D`）
 - `object GameDirectoryScanner`:
   - `fun discoverExecutables(gameDir: File): List<File>`
   - `fun discoverPrimaryExecutables(gameDir: File): List<File>`（过滤卸载/配置/乱码配置工具；全为辅助程序时回退完整列表）
@@ -183,7 +184,7 @@ data class GameInspectionReport(
   )
   ```
 - `object CrashDoctorEngine`:
-  - `fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding>`（`terminatedByUser == true` 默认返回空；当同时满足 `lastCanvasBlackRatio >= 0.90f` 且日志命中 `d3dcompiler:D3DCompile2 ... Failed to compile shader` 时保留单条 `d3dcompiler-shader-error` 写入摘要/详情而不打断退出；覆盖 `wine-prefix-incomplete`、`enigma-virtual-box`、`missing-vc-redist`、`missing-d3dx9`、`disabled-hook-dlls`、`op-video-decode`、`locale-or-path`、`dxgi-dxvk-mismatch`、`zink-device-lost`、`d3dcompiler-shader-error`、`vulkan-null-pnext`、`unity-dxvk-blackscreen`、`cdrom-missing`、`graphics-init`、`x86-translation`、`missing-import-dll`、`registry-recovery-tool`、`early-exit`；`isRegistryHelper` 已正常执行 `regedit.exe`/`reg.exe` 时前置优先于 `locale-or-path` 免误报；`zink-device-lost` 与视频/`GLXPixmap` 特征突破 15s 早期退出窗口并抑制重复 `graphics-init`）
+  - `fun diagnose(logText: String, context: CrashContext): List<DiagnosticFinding>`（`terminatedByUser == true` 默认返回空；当同时满足 `lastCanvasBlackRatio >= 0.90f` 且日志命中 `d3dcompiler:D3DCompile2 ... Failed to compile shader` 时保留单条 `d3dcompiler-shader-error` 写入摘要/详情而不打断退出；覆盖 `wine-prefix-incomplete`、`enigma-virtual-box`、`missing-vc-redist`、`missing-d3dx9`、`disabled-hook-dlls`、`op-video-decode`、`locale-or-path`、`dxgi-dxvk-mismatch`、`zink-device-lost`、`d3dcompiler-shader-error`、`vk-32bit-map-overflow`、`dxvk-memory-map-oom`、`vulkan-null-pnext`、`unity-dxvk-blackscreen`、`cdrom-missing`、`graphics-init`、`x86-translation`、`missing-import-dll`、`registry-recovery-tool`、`early-exit`；`isRegistryHelper` 已正常执行 `regedit.exe`/`reg.exe` 时前置优先于 `locale-or-path` 免误报；`zink-device-lost` 与视频/`GLXPixmap` 特征突破 15s 早期退出窗口并抑制重复 `graphics-init`；`vk-32bit-map-overflow` 严格限定命中 `wine_vkMapMemory2KHR ... does not fit 32-bit pointer`，仅有 `DxvkMemoryAllocator: Mapping memory failed with VK_ERROR_OUT_OF_HOST_MEMORY` 时归入不强行改写后端的 `dxvk-memory-map-oom`，两者均抑制重复 `graphics-init`）
   - `fun scrubSensitivePaths(logText: String, gameDirPath: String? = null): String`
 - `object DiagnosticBundleBuilder`:
   - `const val MAX_TOTAL_LOG_BYTES: Long = 32L * 1024L * 1024L`
@@ -378,6 +379,9 @@ interface ActiveVnSession {
   - Box64 `wineserver` 预启与 `-k15` 独立启用保守 DynaRec（`SAFEFLAGS=2, STRONGMEM=2, BIGBLOCK=0, CALLRET=0, FASTNAN=0, FASTROUND=0, WAIT=0`），不影响游戏本体帧率预设。
 - **硬不变量 D5（图形后端与 `libvulkan_wrapper.so`）**：
   - `WRAPPER_LOG_LEVEL` 仅使用已反汇编证实有效的 `info,error`（绝不传 `debug`）；
+  - `WRAPPER_DISABLE_PLACED` 与 `BOX64_MMAP32` 严格互斥（仅在 `!useArm64Ec && BOX64_MMAP32 == "1"` 时置 `1`，默认 `BOX64_MMAP32=0` 下置 `0` 启用 `VK_EXT_map_memory_placed` 保障 32 位 WoW64 DXVK 显存落入 32 位地址空间；反汇编已证实不影响 64 位 Unity DXVK 与 Zink 路径，待真机验真）；
+  - Mesa Zink 默认注入 `ZINK_DESCRIPTORS=lazy`、`ZINK_DEBUG=compact`、`MESA_SHADER_CACHE_DISABLE=false`、`MESA_SHADER_CACHE_MAX_SIZE=512MB` 与无软链越界保护的 `MESA_SHADER_CACHE_DIR`；仅在 `WINED3D` 下注入 `WINE_D3D_CONFIG="csmt=0x3,strict_shader_math=0x1,VideoMemorySize=2048,VideoPciVendorID=0x10de,VideoPciDeviceID=0x06c0,renderer=gl"`；
+  - `CNC_DDRAW` 部署 `syswow64/ddraw.dll` 时强制生成/覆写托管 `syswow64/ddraw.ini`（组件缺省模板时优先回退读取既有容器 `syswow64/ddraw.ini` 保全已有非托管兼容项，否则生成托管 `[ddraw]` 配置；强制 `renderer=gdi`、`savesettings=0`、`devmode=true`、`fullscreen=false`、`windowed=true`、`border=false`、`width=0`、`height=0`、`maintas=true`、`adjmouse=true`、`center_window=1`、`noactivateapp=true`，并改写各游戏分节 `renderer=` 为 `gdi` 同时保留其余兼容项），恒定设置 `CNC_DDRAW_CONFIG_FILE=C:\windows\syswow64\ddraw.ini`、将托管 INI 内容 SHA-256 纳入 `WarmServerSignature.runtimeRevision` 并在热命中时核验目标文件字节一致性；
   - DXVK 路由注入单令牌分号黑名单 `WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id`，仅在双架构均具备完整 `d3d11.dll` + `dxgi.dll` 时启用，并以双架构交集同时同步 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]`；
   - 启动前自动扫描容器 `syswow64`/`system32` 与游戏目录内经 `DirectX9DllValidator` 验真的非软链原生 `d3dx9_*.dll`/`d3dcompiler_*.dll`，命中时自动追加 `=n,b` 至 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]` 并纳入 `WarmServerSignature.runtimeRevision`；通过 `.wine/.shiori_managed_dx9_overrides` 记录应用写入键，切换游戏、撤除或禁用库时仅撤销应用曾写入的旧键而保留用户自设值（未导入则保持 Wine 内置不变）；
   - 始终保持 `PROTON_AUDIO_CONVERT=0`、`PROTON_VIDEO_CONVERT=0`、`PROTON_DEMUX=0` 与 `winemenubuilder.exe=d`；Unity 注入 `-force-gfx-direct -force-d3d11-singlethread` 与 Mono 安全 Box64 参数；Chromium/Electron 注入软件合成参数。
@@ -433,7 +437,7 @@ interface ActiveVnSession {
 ### 3.2 `GameEntryDao` 与 `GameLibraryRepository`
 - `GameEntryDao`：提供 `observeAll()`、`listAll()`、`getById()`、`findByDirPath()`、`findByPath()`、单字段更新方法、事务操作（`setPrimaryVariant`、`upsertBatch`、`deleteAndPromotePrimary`）、不覆盖用户手改标题的条件刷新（`updateEnrichedMetadata`）及按时间保序的 `recordSessionResult`。
 - `GameLibraryRepository`：
-  - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，并对既有未迁移 `engineId == "unity"` 且 `virtualDesktop == false` 条目执行一次性 `virtualDesktop = true` 补齐，通过 `SharedPreferences` 迁移集尊重后续用户显式关闭且不触碰非 Unity 条目）；
+  - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，对既有未迁移 `engineId == "unity"` 且 `virtualDesktop == false` 条目执行一次性 `virtualDesktop = true` 补齐，并对 Adreno 设备上既有未迁移 `WINED3D`、非旧版已默认 DXVK（排除 64 位 Unity/Unreal）的 D3D9/D3D11/封包 `ai6win` 非注册表工具非 Chromium 条目执行一次性 `DXVK_MODERN`/`DXVK_SAREK` 回填，两者均通过 `SharedPreferences` 迁移集与独立互斥锁尊重用户升级前后手动切回与一键修复）；
   - 跨 Activity 生命周期保序写盘：`persistAutoFitWindowAsync`（按 `gameId` 互斥串行）与 `recordSessionAsync`（应用级 `persistScope`，避免退出 `VnGameActivity` 取消数据库写盘）；
   - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`、`applyRepairAction(gameId, action)`；
   - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus`、展示容器已导入原生 DirectX 9.0c DLL 清单并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。

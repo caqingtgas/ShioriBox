@@ -7,13 +7,13 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.12"><img src="https://img.shields.io/badge/Release-v0.2.12-5B8DEF.svg?style=flat-square" alt="Release: v0.2.12" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/tag/v0.2.13"><img src="https://img.shields.io/badge/Release-v0.2.13-5B8DEF.svg?style=flat-square" alt="Release: v0.2.13" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.2.12`（DirectX 9.0c 并入统一底座清单、直连微软官方固定 SHA-256 按需下载与实时取消版 · 待手机真机覆写验真）**  
-> 本版在严守 D1 开源合规红线（仓库、APK 与 `.shioripack` 开源离线包零内置、零再分发微软专有二进制）前提下，将可选组件 **DirectX 9.0c (Jun 2010)** 直接并入「底座」统一可选组件清单：1）**直连微软官方 CDN 按需拉取与被动提取**：客户端按需直连微软官方下载地址并校验固定 SHA-256（`053f76dc...`，`100,275,120 B`），经内置 `cabextract` 纯被动非执行提取 `d3dx9_24..43` 与 `d3dcompiler_33..43` 共 **31 种 / 62 个** 双架构原生 DLL（补全 `d3dx10` 内层 `d3dcompiler_33..41`），并在下载期支持合作式实时取消；2）**底座入口收口与离线兜底统一**：移除独立 DX9 卡片，将用户本地 `.exe`/`.cab`/`.zip`/`.dll` 兜底导入统一并入「导入离线包」，同时 `.shioripack` 离线包生成与导入原子拒绝打包任何非开源组件；3）**质量门禁与 Release 安全边界**：服务端全量单元测试 **230/230 通过**（`:core-vn` 70 + `:core-runtime` 116 + `:app` 44）、双包 9/9 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、DEX 零 API 34 `Path.of`；Release 运行入口硬关闭、无调试深链、无私域地址与令牌、原生 `.so` 路径脱敏（Release APK 571 条目核验通过）。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
+> **当前版本：`v0.2.13`（32 位 WoW64 DXVK 显存映射修复、`cnc-ddraw` 托管 GDI、Mesa Zink / WineD3D 补齐与 Adreno DXVK 默认路由版 · 待手机真机覆写验真）**  
+> 本版基于 `v0.2.12` 手机 14 局真机回传包精确定位的三项图形根因集中根治：1）**修复 32 位 WoW64 DXVK 显存高地址映射溢出**：解除 `WRAPPER_DISABLE_PLACED=1` 与 `BOX64_MMAP32=0` 互斥冲突，避免 32 位进程显存映射越界；2）**`cnc-ddraw` 托管 GDI 与 Mesa Zink / WineD3D 环境补齐**：`cnc-ddraw` 自动托管 `renderer=gdi` 稳态配置（绕开 Zink GLX 黑屏），同时补齐 Mesa Zink 描述符与着色器缓存参数及仅 `WINED3D` 注入的 `WINE_D3D_CONFIG`；3）**Adreno 默认 DXVK 路由与诊断规则细化**：Adreno 平台非 Chromium 32/64 位 D3D9/D3D11 与封包 `ai6win` 默认路由至 DXVK（含既有书架安全一次性回填并尊重用户手动切回），`CrashDoctorEngine` 将 32 位地址映射溢出（`vk-32bit-map-overflow`）与纯 OOM 显存映射失败（`dxvk-memory-map-oom`）拆分为独立规则；4）**质量门禁与 Release 安全边界**：服务端全量单元测试 **235/235 PASS**（`:core-vn` 71 + `:core-runtime` 119 + `:app` 45）、双包 9/9 ARM64 `.so` 均满足 16 KiB 页对齐与 `GNU_RELRO` 隔离、全 DEX 零 API 34 `Path.of`；Release 运行入口硬关闭、无调试深链、无私域地址与令牌、原生 `.so` 路径脱敏（Release APK 571 条目核验通过）。详见 [路线图与里程碑](docs/路线图与里程碑.md)。
 
 ---
 

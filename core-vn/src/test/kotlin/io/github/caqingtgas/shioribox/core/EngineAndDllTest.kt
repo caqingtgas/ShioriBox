@@ -121,14 +121,98 @@ class EngineAndDllTest {
         assertEquals(WineRuntimeMode.WOW64_BOX64, draw.wineRuntime)
         assertFalse(draw.virtualDesktop)
         val generic32 = AdrenoPresetRouter.recommendPreset(generic, x86, "Adreno 740")
+        assertEquals(RendererBackend.WINED3D, generic32.renderer)
         assertEquals(WineRuntimeMode.WOW64_BOX64, generic32.wineRuntime)
         assertFalse(generic32.virtualDesktop)
         val unity32 = AdrenoPresetRouter.recommendPreset(unity, x86.copy(usesDirect3d9 = true), "Adreno 740")
-        assertEquals(RendererBackend.WINED3D, unity32.renderer)
+        assertEquals(RendererBackend.DXVK_MODERN, unity32.renderer)
         assertEquals(WineRuntimeMode.WOW64_BOX64, unity32.wineRuntime)
         assertTrue(unity32.virtualDesktop)
+
+        // 32-bit D3D9 / D3DX9 / D3D11 and packed ai6win default to DXVK on Adreno and WineD3D on Mali.
+        val d3d9Game = x86.copy(usesDirect3d9 = true, requiresD3dx9 = true)
+        assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno (TM) 735").renderer)
+        assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno(TM) 650").renderer)
+        assertEquals(RendererBackend.WINED3D, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Mali-G715").renderer)
+        assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(generic, x86.copy(usesDirect3d11 = true), "Adreno 740").renderer)
+        assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(generic, x86.copy(requiresD3dx9 = true), "Adreno 740").renderer)
+        assertEquals(
+            RendererBackend.DXVK_MODERN,
+            AdrenoPresetRouter.recommendPreset(generic, x86.copy(usesDirectDraw = true, usesDirect3d9 = true), "Adreno 740").renderer,
+        )
+
+        val ai6win = EngineMatch("ai6win", "AI6WIN / elf", 96, listOf("ai6win.exe"))
+        val packed32 = PeInspectionResult(isValidPe = false, architecture = PeArchitecture.X86_32)
+        assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(ai6win, packed32, "Adreno (TM) 735").renderer)
+        assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(ai6win, packed32, "Adreno 650").renderer)
+        assertEquals(RendererBackend.WINED3D, AdrenoPresetRouter.recommendPreset(ai6win, packed32, "Mali-G78").renderer)
+
+        // Chromium / NW.js engines always stay on WineD3D (software compositor) even if importing D3D DLLs.
+        for (chromiumId in listOf("tyrano", "rpg-maker-mv", "rpg-maker-mz")) {
+            val chromium = EngineMatch(chromiumId, chromiumId, 95, emptyList())
+            assertEquals(
+                RendererBackend.WINED3D,
+                AdrenoPresetRouter.recommendPreset(chromium, x86.copy(usesDirect3d9 = true, usesDirect3d11 = true), "Adreno 740").renderer,
+                chromiumId,
+            )
+        }
+
+        // Registry helper inside an ai6win directory must remain on WINED3D even when packed/unparseable,
+        // while a valid parseable packed PE32 ai6win binary with no static D3D imports routes to DXVK.
+        val ai6Dir = temp.resolve("ai6-sample").toFile().apply { mkdir() }
+        val packedMain = File(ai6Dir, "AI6WIN.exe").apply { writeBytes(buildMinimalPe32WithSection("UPX0")) }
+        val regHelper = File(ai6Dir, "regfix.exe").apply { writeBytes(buildMinimalPe32WithSection(".enigma1")) }
+        val inspectedPacked = io.github.caqingtgas.shioribox.core.pe.PeInspector.inspect(packedMain)
+        assertTrue(inspectedPacked.isValidPe)
+        assertTrue(inspectedPacked.isPacked)
+        assertFalse(inspectedPacked.usesDirect3d9)
+        assertEquals(
+            RendererBackend.WINED3D,
+            GameDirectoryScanner.inspectGame(ai6Dir, regHelper, "Adreno (TM) 740").recommendedPreset.renderer,
+        )
+        assertEquals(
+            RendererBackend.DXVK_MODERN,
+            GameDirectoryScanner.inspectGame(ai6Dir, packedMain, "Adreno (TM) 740").recommendedPreset.renderer,
+        )
+        assertEquals(
+            RendererBackend.DXVK_SAREK,
+            GameDirectoryScanner.inspectGame(ai6Dir, packedMain, "Adreno (TM) 650").recommendedPreset.renderer,
+        )
+        assertEquals(
+            RendererBackend.WINED3D,
+            GameDirectoryScanner.inspectGame(ai6Dir, packedMain, "Mali-G715").recommendedPreset.renderer,
+        )
+        // Packed ai6win PE that explicitly imports ddraw.dll without D3D9 keeps CNC_DDRAW.
+        assertEquals(
+            RendererBackend.CNC_DDRAW,
+            AdrenoPresetRouter.recommendPreset(ai6win, x86.copy(isPacked = true, usesDirectDraw = true), "Adreno 740").renderer,
+        )
+
         val arm64Generic = AdrenoPresetRouter.recommendPreset(generic, arm64, "Adreno 740")
         assertEquals(WineRuntimeMode.ARM64EC_FEX, arm64Generic.wineRuntime)
         assertTrue(arm64Generic.virtualDesktop)
+    }
+
+    private fun buildMinimalPe32WithSection(sectionName: String): ByteArray {
+        val buf = java.nio.ByteBuffer.allocate(0x400).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(0, 0x5a4d) // MZ
+        buf.putInt(0x3c, 0x80) // e_lfanew
+        buf.putInt(0x80, 0x00004550) // PE\0\0
+        buf.putShort(0x84, 0x014c) // IMAGE_FILE_MACHINE_I386
+        buf.putShort(0x86, 1) // NumberOfSections
+        buf.putShort(0x94, 224) // SizeOfOptionalHeader (PE32)
+        buf.putShort(0x98, 0x010b) // PE32 magic
+        buf.putInt(0x98 + 60, 0x200) // SizeOfHeaders
+        buf.putInt(0x98 + 92, 16) // NumberOfRvaAndSizes
+        val secOff = 0x80 + 24 + 224
+        val nameBytes = sectionName.toByteArray(Charsets.US_ASCII)
+        for (i in 0 until minOf(8, nameBytes.size)) {
+            buf.put(secOff + i, nameBytes[i])
+        }
+        buf.putInt(secOff + 8, 0x100) // VirtualSize
+        buf.putInt(secOff + 12, 0x1000) // VirtualAddress
+        buf.putInt(secOff + 16, 0x200) // SizeOfRawData
+        buf.putInt(secOff + 20, 0x200) // PointerToRawData
+        return buf.array()
     }
 }
