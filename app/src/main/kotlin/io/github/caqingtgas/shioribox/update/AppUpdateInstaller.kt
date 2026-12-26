@@ -87,6 +87,23 @@ object AppUpdateInstaller {
         expectedVersionCode: Long? = null,
         expectedApkSha256: String = "",
     ): UpdateInstallPrecheckResult {
+        val result = inspectArchive(
+            context, apkFile, currentVersionCode, manifestExpectedCertSha256, expectedVersionCode, expectedApkSha256,
+        )
+        if (result is UpdateInstallPrecheckResult.Rejected) {
+            AppUpdateDownloader.purgeCachedFile(context.cacheDir, apkFile)
+        }
+        return result
+    }
+
+    private fun inspectArchive(
+        context: Context,
+        apkFile: File,
+        currentVersionCode: Long,
+        manifestExpectedCertSha256: String,
+        expectedVersionCode: Long?,
+        expectedApkSha256: String,
+    ): UpdateInstallPrecheckResult {
         val apkPath = apkFile.toPath()
         if (!Files.isRegularFile(apkPath, LinkOption.NOFOLLOW_LINKS)) {
             return UpdateInstallPrecheckResult.Rejected("待安装 APK 文件不存在或不是普通文件")

@@ -9,6 +9,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -27,11 +29,27 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AppUpdateDownloader(
     private val client: OkHttpClient = defaultHttpClient(),
 ) {
+    private val downloadMutex = Mutex()
+
+    fun purgeCachedApk(cacheDir: File, manifest: ReleaseManifest): Boolean {
+        if (!ReleaseManifestValidator.isValidApkFileName(manifest.apkFileName)) return false
+        return purgeCachedFile(cacheDir, File(File(cacheDir, UPDATES_SUBDIR), manifest.apkFileName))
+    }
+
     suspend fun downloadVerifiedApk(
         cacheDir: File,
         manifest: ReleaseManifest,
         allowedApkUrlPrefix: String = ReleaseManifestValidator.ALLOWED_APK_URL_PREFIX,
         onProgress: (UpdateDownloadProgress) -> Unit = {},
+    ): Result<File> = downloadMutex.withLock {
+        download(cacheDir, manifest, allowedApkUrlPrefix, onProgress)
+    }
+
+    private suspend fun download(
+        cacheDir: File,
+        manifest: ReleaseManifest,
+        allowedApkUrlPrefix: String,
+        onProgress: (UpdateDownloadProgress) -> Unit,
     ): Result<File> = withContext(Dispatchers.IO) {
         if (!ReleaseManifestValidator.isValidApkFileName(manifest.apkFileName)) {
             return@withContext Result.failure(IllegalArgumentException("安装包文件名无效：${manifest.apkFileName}"))
@@ -77,13 +95,6 @@ class AppUpdateDownloader(
             runCatching { Files.deleteIfExists(targetPath) }
         }
 
-        val partFile = File(updatesDir, "${manifest.apkFileName}.part")
-        val partPath = partFile.toPath().toAbsolutePath().normalize()
-        if (partPath.parent != updatesDirPath) {
-            return@withContext Result.failure(SecurityException("临时下载文件路径越出缓存目录"))
-        }
-        runCatching { Files.deleteIfExists(partPath) }
-
         val request = try {
             Request.Builder()
                 .url(manifest.apkUrl)
@@ -95,6 +106,12 @@ class AppUpdateDownloader(
         }
 
         val call = client.newCall(request)
+        val partPath = try {
+            Files.createTempFile(updatesDirPath, "${manifest.apkFileName}-", ".part")
+        } catch (e: IOException) {
+            return@withContext Result.failure(e)
+        }
+        val partFile = partPath.toFile()
         val completed = AtomicBoolean(false)
         coroutineScope {
             val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -180,6 +197,7 @@ class AppUpdateDownloader(
                         throw SecurityException("安装包 SHA-256 校验失败，已自动清理临时文件")
                     }
 
+                    currentCoroutineContext().ensureActive()
                     moveFileAtomically(partFile, targetFile)
                     if (lastPercent < 100) {
                         onProgress(UpdateDownloadProgress(downloaded, manifest.apkSizeBytes, 100))
@@ -206,6 +224,21 @@ class AppUpdateDownloader(
         nowEpochMs: Long = System.currentTimeMillis(),
         maxAgeMs: Long = STALE_APK_MAX_AGE_MS,
         archiveVersionReader: ((File) -> Int?)? = null,
+    ): Int {
+        if (!downloadMutex.tryLock()) return 0
+        return try {
+            cleanupIdleCache(cacheDir, currentVersionCode, nowEpochMs, maxAgeMs, archiveVersionReader)
+        } finally {
+            downloadMutex.unlock()
+        }
+    }
+
+    private fun cleanupIdleCache(
+        cacheDir: File,
+        currentVersionCode: Int,
+        nowEpochMs: Long,
+        maxAgeMs: Long,
+        archiveVersionReader: ((File) -> Int?)?,
     ): Int {
         val updatesDir = File(cacheDir, UPDATES_SUBDIR)
         val dirPath = updatesDir.toPath()
@@ -348,6 +381,18 @@ class AppUpdateDownloader(
         private const val PROGRESS_MIN_INTERVAL_MS = 100L
         private const val USER_AGENT = "ShioriBox-Updater/1.0"
         private const val HEX_ALPHABET = "0123456789abcdef"
+
+        internal fun purgeCachedFile(cacheDir: File, apk: File): Boolean {
+            val root = cacheDir.toPath().toAbsolutePath().normalize()
+            val updates = root.resolve(UPDATES_SUBDIR)
+            val target = apk.toPath().toAbsolutePath()
+            if (!ReleaseManifestValidator.isValidApkFileName(apk.name) || target.parent != updates) return false
+            if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS) ||
+                !Files.isDirectory(updates, LinkOption.NOFOLLOW_LINKS) ||
+                !Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+            ) return false
+            return runCatching { Files.deleteIfExists(target) }.getOrDefault(false)
+        }
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)

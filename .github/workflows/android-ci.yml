@@ -15,6 +15,57 @@ env:
   OFFICIAL_SIGNING_CERT_SHA256: "c58487e413d555e1bc4402b936f1cce894fb263f5c622df0a8694f9b359d1797"
   OFFICIAL_RULES_P256_PUBKEY_SPKI_B64: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMi27ly7a3Y69Hc3SCU5QBHBEe3b1XdfDUkh+2D4ZskKYvCIEag61S69xRD6EUKR9iflQ0fMJGIjrVoZO6LwRIg=="
 
+  # Use exactly the same ELF test on built variants and on the final signed artifact.
+  VERIFY_ELF_16K: |
+    import os, pathlib, subprocess, sys, tempfile, zipfile
+
+    page = 0x4000
+    ndk = pathlib.Path(os.environ["ANDROID_HOME"]) / "ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+    readelf = str(ndk) if ndk.is_file() else "readelf"
+
+    def check_segments(so, output):
+        loads, relros = [], []
+        for line in output.splitlines():
+            fields = line.split()
+            if not fields or fields[0] not in ("LOAD", "GNU_RELRO"):
+                continue
+            addr, size = int(fields[2], 16), int(fields[5], 16)
+            if fields[0] == "LOAD":
+                align = int(fields[-1], 16)
+                assert align >= page, f"{so}: LOAD alignment {align:#x} < 16 KiB"
+                loads.append((addr, addr + size, "".join(fields[6:-1])))
+            else:
+                assert size > 0, f"{so}: empty GNU_RELRO segment"
+                relros.append((addr, addr + size))
+        assert loads, f"{so}: missing LOAD"
+        assert relros, f"{so}: missing GNU_RELRO"
+        for start, end in relros:
+            page_start = start // page * page
+            page_end = (end + page - 1) // page * page
+            for lo, hi, flags in loads:
+                if "W" not in flags or hi <= lo:
+                    continue
+                # RELRO itself commonly lives in a writable LOAD. Check only the bytes
+                # outside it that would become read-only after rounding to whole pages.
+                if lo < start:
+                    assert min(hi, start) <= page_start, (
+                        f"{so}: writable LOAD shares first 16 KiB GNU_RELRO page at {start:#x}"
+                    )
+                if hi > end:
+                    assert max(lo, end) >= page_end, (
+                        f"{so}: writable LOAD shares last 16 KiB GNU_RELRO page at {end:#x}"
+                    )
+
+    for apk in sys.argv[1:]:
+        with zipfile.ZipFile(apk) as archive, tempfile.TemporaryDirectory() as tmp:
+            libs = [n for n in archive.namelist() if n.startswith("lib/arm64-v8a/") and n.endswith(".so")]
+            assert len(libs) == len(set(libs)) == 9, f"{apk}: expected nine distinct arm64 libraries"
+            path = pathlib.Path(tmp) / "library.so"
+            for name in sorted(libs):
+                path.write_bytes(archive.read(name))
+                check_segments(name, subprocess.check_output([readelf, "-lW", str(path)], text=True))
+            print(f"[OK] {apk}: {len(libs)} libraries verified for 16 KiB LOAD and GNU_RELRO")
+
 concurrency:
   group: shioribox-ci-${{ github.sha }}
   cancel-in-progress: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -85,14 +136,16 @@ jobs:
         if: steps.dedup.outputs.skip != 'true'
         run: |
           python3 - <<'PY'
-          import json, os, pathlib, re, subprocess, tempfile, zipfile
+          import json, os, pathlib, re, subprocess, sys, tempfile, zipfile
+          import xml.etree.ElementTree as ET
 
-          ndk_readelf = os.path.join(
-              os.environ["ANDROID_HOME"],
-              "ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf",
-          )
-          readelf = ndk_readelf if os.path.isfile(ndk_readelf) else "readelf"
-          dexdump = os.path.join(os.environ["ANDROID_HOME"], "build-tools/35.0.0/dexdump")
+          tools = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/35.0.0"
+          dexdump = tools / "dexdump"
+          notices = pathlib.Path("app/src/main/assets/THIRD_PARTY_NOTICES.txt").read_bytes()
+          manifest = ET.parse("app/src/main/AndroidManifest.xml")
+          android_name = "{http://schemas.android.com/apk/res/android}name"
+          browsable = "android.intent.category.BROWSABLE"
+          assert all(node.get(android_name) != browsable for node in manifest.iter("category")), "BROWSABLE in source manifest"
 
           release_signed = pathlib.Path("app/build/outputs/apk/release/app-release.apk")
           release_unsigned = pathlib.Path("app/build/outputs/apk/release/app-release-unsigned.apk")
@@ -104,6 +157,11 @@ jobs:
           ]
           for variant, apk in candidates:
               assert apk.is_file(), f"Missing APK: {apk}"
+              subprocess.check_call([sys.executable, "-c", os.environ["VERIFY_ELF_16K"], str(apk)])
+              tree = subprocess.check_output(
+                  [tools / "aapt2", "dump", "xmltree", "--file", "AndroidManifest.xml", apk], text=True,
+              )
+              assert browsable not in tree, f"BROWSABLE in packaged AndroidManifest.xml: {apk}"
               with zipfile.ZipFile(apk) as z:
                   names = set(z.namelist())
                   for forbidden in (".jks", ".keystore", ".pem", ".p12", ".pfx", "keystore.properties"):
@@ -111,7 +169,7 @@ jobs:
                   assert "lib/arm64-v8a/libvnlocale.so" in names, f"Missing libvnlocale.so in {apk}"
                   assert "lib/arm64-v8a/libwinlator.so" in names, f"Missing libwinlator.so in {apk}"
                   assert "lib/arm64-v8a/libvnzstd.so" in names, f"Missing libvnzstd.so in {apk}"
-                  assert "assets/THIRD_PARTY_NOTICES.txt" in names, f"Missing THIRD_PARTY_NOTICES.txt in {apk}"
+                  assert z.read("assets/THIRD_PARTY_NOTICES.txt") == notices, f"THIRD_PARTY_NOTICES.txt differs in {apk}"
 
                   if variant == "release":
                       for entry in names:
@@ -119,53 +177,13 @@ jobs:
                           assert b"shioribox-debug" not in blob, f"Legacy debug deep-link scheme leaked in {entry}"
 
                   with tempfile.TemporaryDirectory() as td:
-                      so_files = sorted(n for n in names if n.startswith("lib/arm64-v8a/") and n.endswith(".so"))
-                      assert len(so_files) == 9, f"Expected 9 arm64 .so files in {apk}, got {len(so_files)}"
-                      for so in so_files:
-                          extracted = pathlib.Path(td) / pathlib.Path(so).name
-                          extracted.write_bytes(z.read(so))
-                          out = subprocess.check_output([readelf, "-lW", str(extracted)], text=True)
-                          loads = []
-                          relros = []
-                          for ln in out.splitlines():
-                              parts = ln.split()
-                              if not parts:
-                                  continue
-                              if parts[0] == "LOAD":
-                                  va = int(parts[2], 16)
-                                  ms = int(parts[5], 16)
-                                  flg = parts[-2]
-                                  al = int(parts[-1], 16)
-                                  assert al >= 0x4000, f"{so} LOAD alignment {hex(al)} < 0x4000 (16 KiB)"
-                                  loads.append((va, ms, flg, al))
-                              elif parts[0] == "GNU_RELRO":
-                                  relros.append((int(parts[2], 16), int(parts[5], 16)))
-                          assert loads, f"No LOAD segments in {so}"
-                          for r_va, r_ms in relros:
-                              if r_ms <= 0:
-                                  continue
-                              r_end = r_va + r_ms
-                              r_start_page = r_va // 0x4000
-                              r_end_page = (r_end - 1) // 0x4000
-                              for va, ms, flg, _ in loads:
-                                  if "W" not in flg or ms <= 0:
-                                      continue
-                                  seg_end = va + ms
-                                  w_start = max(va, r_end) if va < r_end else va
-                                  if w_start < seg_end:
-                                      w_start_page = w_start // 0x4000
-                                      assert not (r_start_page <= w_start_page <= r_end_page), (
-                                          f"{so}: 16 KiB GNU_RELRO violation — RELRO [{hex(r_va)}, {hex(r_end)}) "
-                                          f"shares 16 KiB page with writable data at {hex(w_start)}"
-                                      )
-
                       dex_files = sorted(n for n in names if n.endswith(".dex"))
                       for dex in dex_files:
                           extracted_dex = pathlib.Path(td) / pathlib.Path(dex).name
                           extracted_dex.write_bytes(z.read(dex))
                           dex_out = subprocess.check_output([dexdump, "-d", str(extracted_dex)], text=True, errors="replace")
                           assert "Ljava/nio/file/Path;.of:" not in dex_out, f"API 34 Path.of call found in {apk}:{dex}"
-                  print(f"[OK] {variant}: {apk.stat().st_size / 1048576:.2f} MiB, {len(so_files)} arm64 .so + {len(dex_files)} dex verified")
+                  print(f"[OK] {variant}: {apk.stat().st_size / 1048576:.2f} MiB, {len(dex_files)} dex, notices and manifest verified")
 
           assert pathlib.Path("rules/v1/rules-bundle.json").is_file(), "Missing rules/v1/rules-bundle.json"
           assert pathlib.Path("rules/v1/rules-bundle.json.sig").is_file(), "Missing rules/v1/rules-bundle.json.sig"
@@ -262,6 +280,8 @@ jobs:
             --key-pass "env:RELEASE_KEY_PASSWORD" \
             --out "$OUT_APK" \
             aligned.apk
+          "$ZIPALIGN" -c -P 16 4 "$OUT_APK"
+          python3 -c "$VERIFY_ELF_16K" "$OUT_APK"
           VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
           echo "$VERIFY_OUT"
           APK_CERT_SHA="$(echo "$VERIFY_OUT" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"

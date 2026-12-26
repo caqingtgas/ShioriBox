@@ -18,7 +18,10 @@ import java.util.concurrent.TimeUnit
 sealed class UploadOutcome {
     data class Accepted(val httpCode: Int, val duplicate: Boolean, val messageZh: String) : UploadOutcome()
     data class PermanentFailure(val httpCode: Int, val messageZh: String) : UploadOutcome()
-    data class RetryableFailure(val httpCode: Int?, val messageZh: String) : UploadOutcome()
+    data class RetryableFailure(val httpCode: Int?, val messageZh: String) : UploadOutcome() {
+        /** Credentials can be fixed by the user, never by a timer. */
+        val authenticationRejected: Boolean get() = httpCode == 401 || httpCode == 403
+    }
 }
 
 class TelemetryUploader(
@@ -265,9 +268,9 @@ class TelemetryUploader(
                 httpCode = 413,
                 messageZh = "诊断包超出服务端大小限制（HTTP 413），已移出队列",
             )
-            401 -> UploadOutcome.RetryableFailure(
-                httpCode = 401,
-                messageZh = "令牌鉴权失败（HTTP 401），请核对访问令牌",
+            401, 403 -> UploadOutcome.RetryableFailure(
+                httpCode = httpCode,
+                messageZh = "认证被拒绝（HTTP $httpCode），自动补传已暂停，请核对配对信息",
             )
             429 -> UploadOutcome.RetryableFailure(
                 httpCode = 429,

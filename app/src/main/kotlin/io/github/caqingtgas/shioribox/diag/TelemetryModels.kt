@@ -1,5 +1,6 @@
 package io.github.caqingtgas.shioribox.diag
 
+import java.io.File
 import java.net.URI
 
 data class TelemetryConfig(
@@ -32,6 +33,7 @@ data class TelemetryQueueStatus(
     val isUploading: Boolean = false,
     val lastUploadStatus: String? = null,
     val lastUploadEpochMs: Long = 0L,
+    val authenticationErrorCode: Int? = null,
 )
 
 data class HealthCheckResult(
@@ -54,6 +56,10 @@ data class RegistryBaselineSnapshot(
     val capturedAtEpochMs: Long,
     val userRegSections: Map<String, String>,
     val systemRegSections: Map<String, String>,
+    // Legacy callers pass only this baseline, so preserve the launch-time authorization with it.
+    val pairingGeneration: Long? = null,
+    val targetOrigin: String? = null,
+    val prefixDir: File? = null,
 )
 
 sealed class PairingParseResult {

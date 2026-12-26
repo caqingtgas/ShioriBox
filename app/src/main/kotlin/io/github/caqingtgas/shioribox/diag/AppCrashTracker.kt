@@ -168,7 +168,9 @@ object AppCrashTracker {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = prefs.getLong(KEY_LAST_SEEN_EXIT_TS, 0L)
         if (candidateTs > existing) {
-            prefs.edit().putLong(KEY_LAST_SEEN_EXIT_TS, candidateTs).commit()
+            check(prefs.edit().putLong(KEY_LAST_SEEN_EXIT_TS, candidateTs).commit()) {
+                "无法保存系统退出记录的时间边界"
+            }
         }
     }
 

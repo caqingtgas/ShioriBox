@@ -30,7 +30,7 @@ object MultiEngineLogCollector {
 
     fun collectEngineLogs(
         gameDir: File?,
-        prefixDir: File,
+        prefixDir: File?,
         sessionStartEpochMs: Long,
     ): Map<String, String> {
         val candidates = mutableListOf<CandidateLog>()
@@ -57,7 +57,7 @@ object MultiEngineLogCollector {
             )
         }
 
-        collectUnityCandidates(prefixDir, sessionStartEpochMs, ::addCandidate)
+        if (prefixDir != null) collectUnityCandidates(prefixDir, sessionStartEpochMs, ::addCandidate)
         if (gameDir != null && Files.isDirectory(gameDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             collectGameDirCandidates(gameDir, ::addCandidate)
         }

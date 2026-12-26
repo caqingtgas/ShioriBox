@@ -37,6 +37,7 @@ private data class TelemetryQueueState(
     val lastUploadStatus: String? = null,
     val lastUploadEpochMs: Long = 0L,
     val minAcceptedGeneration: Long = 0L,
+    val authenticationErrorCode: Int? = null,
 )
 
 class TelemetryQueueStore(
@@ -52,6 +53,25 @@ class TelemetryQueueStore(
         prettyPrint = false
     }
     private val stateFile: File get() = File(queueDir, STATE_FILE_NAME)
+
+    init {
+        // One store per process. Do this before the first pack, never during ordinary reconciliation.
+        removeStagingFiles()
+    }
+
+    private fun removeStagingFiles() {
+        if (!Files.isDirectory(queueDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        queueDir.listFiles().orEmpty().forEach { file ->
+            val name = file.name
+            if ((name.startsWith(".tmp-") && name.endsWith(".zip")) ||
+                (name.startsWith(".staging_") && name.endsWith(".tmp"))
+            ) {
+                if (Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                    runCatching { Files.deleteIfExists(file.toPath()) }
+                }
+            }
+        }
+    }
 
     fun allocateZipFile(bundleId: String): File {
         queueDir.mkdirs()
@@ -202,7 +222,7 @@ class TelemetryQueueStore(
     ): QueuedTelemetryItem? = synchronized(lock) {
         val current = reconcileQueueFilesLocked(readStateLocked())
         val item = current.pending.firstOrNull { it.bundleId == bundleId } ?: return@synchronized null
-        if (item.holdManualOnly) return@synchronized null
+        if (current.authenticationErrorCode != null || item.holdManualOnly) return@synchronized null
         if (item.pairingGeneration < current.minAcceptedGeneration) return@synchronized null
         if (item.pairingGeneration > 0L && item.pairingGeneration != expectedGeneration) return@synchronized null
         if (item.targetOrigin.isNotBlank() && item.targetOrigin != expectedOrigin) return@synchronized null
@@ -216,6 +236,7 @@ class TelemetryQueueStore(
         expectedGeneration: Long? = null,
     ): List<QueuedTelemetryItem> = synchronized(lock) {
         val current = reconcileQueueFilesLocked(readStateLocked())
+        if (!includeManualOnly && current.authenticationErrorCode != null) return@synchronized emptyList()
         current.pending.filter { item ->
             val autoEligible = !item.holdManualOnly &&
                 item.pairingGeneration >= current.minAcceptedGeneration &&
@@ -235,6 +256,7 @@ class TelemetryQueueStore(
         expectedGeneration: Long? = null,
     ): Long? = synchronized(lock) {
         val current = reconcileQueueFilesLocked(readStateLocked())
+        if (!includeManualOnly && current.authenticationErrorCode != null) return@synchronized null
         current.pending
             .filter { item ->
                 includeManualOnly || (
@@ -283,11 +305,13 @@ class TelemetryQueueStore(
             }
         }
         val nextFloor = maxOf(current.minAcceptedGeneration, newGeneration)
-        if (marked > 0 || nextFloor != current.minAcceptedGeneration) {
+        if (marked > 0 || nextFloor != current.minAcceptedGeneration || current.authenticationErrorCode != null) {
             writeStateLocked(
                 current.copy(
                     pending = updated,
                     minAcceptedGeneration = nextFloor,
+                    authenticationErrorCode = null,
+                    lastUploadStatus = current.lastUploadStatus.takeIf { current.authenticationErrorCode == null },
                 ),
             )
         }
@@ -304,20 +328,13 @@ class TelemetryQueueStore(
         for (item in current.pending) {
             deleteZipSafelyLocked(item.zipFileName)
         }
-        queueDir.listFiles()?.forEach { f ->
-            val isQueuedZip = !f.name.startsWith(".") && f.name.endsWith(".zip", ignoreCase = true)
-            val isStagingTmp = f.name.startsWith(".staging_") && f.name.endsWith(".tmp", ignoreCase = true)
-            if ((isQueuedZip || isStagingTmp) &&
-                Files.isRegularFile(f.toPath(), LinkOption.NOFOLLOW_LINKS)
-            ) {
-                runCatching { Files.deleteIfExists(f.toPath()) }
-            }
-        }
+        deleteQueueFiles()
         val nextFloor = maxOf(current.minAcceptedGeneration, newGeneration)
         writeStateLocked(
             current.copy(
                 pending = emptyList(),
                 minAcceptedGeneration = nextFloor,
+                authenticationErrorCode = null,
                 lastUploadStatus = if (count > 0) "已清空 $count 份待上传诊断包" else null,
             ),
         )
@@ -346,6 +363,7 @@ class TelemetryQueueStore(
             current.copy(
                 pending = remaining,
                 uploadedBundleIds = history,
+                authenticationErrorCode = null,
                 lastUploadStatus = statusText,
                 lastUploadEpochMs = nowEpochMs,
             ),
@@ -370,6 +388,23 @@ class TelemetryQueueStore(
                 lastUploadEpochMs = nowEpochMs,
             ),
         )
+    }
+
+    /** Preserve every bundle, including new ones, until re-pairing or a successful manual retry. */
+    fun recordAuthenticationFailure(
+        expectedGeneration: Long,
+        httpCode: Int,
+        errorText: String,
+        nowEpochMs: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        require(httpCode == 401 || httpCode == 403)
+        val state = readStateLocked()
+        if (expectedGeneration < state.minAcceptedGeneration) return@synchronized
+        writeStateLocked(state.copy(
+            authenticationErrorCode = httpCode,
+            lastUploadStatus = errorText,
+            lastUploadEpochMs = nowEpochMs,
+        ))
     }
 
     fun recordRetryableFailure(
@@ -400,12 +435,9 @@ class TelemetryQueueStore(
         )
     }
 
-    fun clearAll(): Int = synchronized(lock) {
-        val current = reconcileQueueFilesLocked(readStateLocked())
-        val count = current.pending.size
-        for (item in current.pending) {
-            deleteZipSafelyLocked(item.zipFileName)
-        }
+    private fun deleteQueueFiles() {
+        if (!Files.isDirectory(queueDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return
+        removeStagingFiles()
         // Also remove any orphaned non-hidden .zip files in queueDir.
         queueDir.listFiles()?.forEach { f ->
             if (!f.name.startsWith(".") &&
@@ -415,6 +447,15 @@ class TelemetryQueueStore(
                 runCatching { Files.deleteIfExists(f.toPath()) }
             }
         }
+    }
+
+    fun clearAll(): Int = synchronized(lock) {
+        val current = reconcileQueueFilesLocked(readStateLocked())
+        val count = current.pending.size
+        for (item in current.pending) {
+            deleteZipSafelyLocked(item.zipFileName)
+        }
+        deleteQueueFiles()
         writeStateLocked(
             current.copy(
                 pending = emptyList(),
@@ -432,6 +473,7 @@ class TelemetryQueueStore(
             isUploading = isUploading,
             lastUploadStatus = current.lastUploadStatus,
             lastUploadEpochMs = current.lastUploadEpochMs,
+            authenticationErrorCode = current.authenticationErrorCode,
         )
     }
 
