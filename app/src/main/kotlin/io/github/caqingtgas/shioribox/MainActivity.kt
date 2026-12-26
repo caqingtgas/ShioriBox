@@ -28,13 +28,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
+import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.ui.MainViewModel
 import io.github.caqingtgas.shioribox.ui.ShioriAppRoot
 import io.github.caqingtgas.shioribox.ui.TopDestination
+import io.github.caqingtgas.shioribox.ui.game.LaunchRouteDecision
 import io.github.caqingtgas.shioribox.ui.game.VnGameActivity
 import io.github.caqingtgas.shioribox.ui.game.WebVnGameActivity
+import io.github.caqingtgas.shioribox.ui.game.findRunnableWindowsExecutable
+import io.github.caqingtgas.shioribox.ui.game.resolveLaunchTrackDecision
 import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
 import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
 import io.github.caqingtgas.shioribox.update.AppUpdateInstaller
@@ -105,6 +109,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val createLargeSaveExportLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        if (uri == null) {
+            viewModel.cancelPendingLargeSaveExport()
+        } else {
+            viewModel.completeLargeSaveExportAndRelease(uri)
+        }
+    }
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -145,6 +159,20 @@ class MainActivity : ComponentActivity() {
                     onPickGameDirectory = { ensureStorageAccessThenPickDirectory() },
                     onImportLocalRuntimePack = { importRuntimePackLauncher.launch(arrayOf("*/*")) },
                     onPickSaveImportFile = { importSaveZipLauncher.launch(arrayOf("application/zip", "*/*")) },
+                    onRequestLargeSaveExport = { group ->
+                        val suggestedName = viewModel.prepareLargeSaveExport(group)
+                        if (suggestedName != null) {
+                            runCatching { createLargeSaveExportLauncher.launch(suggestedName) }
+                                .onFailure { err ->
+                                    viewModel.cancelPendingLargeSaveExport(emitNotice = false)
+                                    Toast.makeText(
+                                        this,
+                                        "无法打开系统文件选择器：${err.message ?: "请检查系统文档应用"}",
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                }
+                        }
+                    },
                     onLaunchGame = { game -> routeAndLaunchGame(game) },
                     onOpenOfficialVcRedist = {
                         val intent = Intent(
@@ -191,30 +219,50 @@ class MainActivity : ComponentActivity() {
             return
         }
         lifecycleScope.launch {
-            val track = game.parsedLaunchTrack()
-            val probe = withContext(Dispatchers.IO) {
-                runCatching { viewModel.repository.probeWebGame(game) }.getOrNull()
+            val freshGame = withContext(Dispatchers.IO) {
+                runCatching { viewModel.repository.getGame(game.id) }.getOrNull()
+            } ?: game
+            val trackSource = freshGame.parsedLaunchTrackSource()
+            val track = freshGame.parsedLaunchTrack()
+            val needsProbe = trackSource == ConfigValueSource.AUTO ||
+                track == LaunchTrack.AUTO ||
+                track == LaunchTrack.NATIVE_WEBVIEW
+            val probe = if (needsProbe) {
+                withContext(Dispatchers.IO) {
+                    runCatching { viewModel.repository.probeWebGame(freshGame) }.getOrNull()
+                }
+            } else {
+                null
             }
-            val useWebView = when (track) {
-                LaunchTrack.NATIVE_WEBVIEW -> probe?.canRunInNativeWebView == true || game.isWebEntry()
-                LaunchTrack.WINDOWS_WINE -> false
-                LaunchTrack.AUTO -> probe?.canRunInNativeWebView == true
+            when (val decision = resolveLaunchTrackDecision(freshGame, probe)) {
+                LaunchRouteDecision.UseWebView -> {
+                    startActivity(WebVnGameActivity.createIntent(this@MainActivity, freshGame.id))
+                }
+
+                is LaunchRouteDecision.UseWindowsWine -> {
+                    decision.fallbackNoticeZh?.let { notice ->
+                        Toast.makeText(this@MainActivity, notice, Toast.LENGTH_LONG).show()
+                    }
+                    if (!viewModel.runtimeStatus.value.isReadyToLaunch) {
+                        Toast.makeText(this@MainActivity, "请先在底座页完成运行环境安装", Toast.LENGTH_SHORT).show()
+                        requestedTabState.value = TopDestination.RUNTIME
+                        return@launch
+                    }
+                    startActivity(VnGameActivity.createIntent(this@MainActivity, freshGame.id))
+                }
+
+                is LaunchRouteDecision.Blocked -> {
+                    val runnableExe = withContext(Dispatchers.IO) {
+                        findRunnableWindowsExecutable(File(freshGame.gameDirPath))
+                    }
+                    val message = if (runnableExe != null) {
+                        "${decision.reasonZh}；目录内存在「${runnableExe.name}」，请在详情页添加程序后改用 Windows 兼容层启动"
+                    } else {
+                        decision.reasonZh
+                    }
+                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                }
             }
-            if (useWebView) {
-                startActivity(WebVnGameActivity.createIntent(this@MainActivity, game.id))
-                return@launch
-            }
-            if (!game.executableName.endsWith(".exe", ignoreCase = true)) {
-                val reason = probe?.fallbackReasonZh ?: "未找到可用的网页入口，请重新扫描作品目录"
-                Toast.makeText(this@MainActivity, reason, Toast.LENGTH_LONG).show()
-                return@launch
-            }
-            if (!viewModel.runtimeStatus.value.isReadyToLaunch) {
-                Toast.makeText(this@MainActivity, "请先在底座页完成运行环境安装", Toast.LENGTH_SHORT).show()
-                requestedTabState.value = TopDestination.RUNTIME
-                return@launch
-            }
-            startActivity(VnGameActivity.createIntent(this@MainActivity, game.id))
         }
     }
 

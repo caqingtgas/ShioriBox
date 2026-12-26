@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -77,6 +79,7 @@ import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesState
+import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.data.UserSettings
 import io.github.caqingtgas.shioribox.diag.TelemetryConfig
 import io.github.caqingtgas.shioribox.diag.TelemetryQueueStatus
@@ -96,6 +99,10 @@ fun SettingsScreen(
     settings: UserSettings,
     logFileCount: Int,
     logTotalBytes: Long,
+    diagnosticWorkGroups: List<GameWorkGroup> = emptyList(),
+    selectedDiagnosticGameId: String? = null,
+    linkedSelectedWorkTitle: String? = null,
+    onSelectDiagnosticGameId: (String?) -> Unit = {},
     onThemeModeChange: (ThemeMode) -> Unit,
     onGestureConfigChange: (TouchGestureConfig) -> Unit,
     onShowCapsuleChange: (Boolean) -> Unit,
@@ -125,11 +132,14 @@ fun SettingsScreen(
     onTestTelemetryConnection: (String) -> Unit = {},
     onFlushTelemetryQueue: () -> Unit = {},
     onClearTelemetryQueue: () -> Unit = {},
+    initialDiagnosticsExpanded: Boolean = false,
+    listState: LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val semantic = ShioriTheme.semanticColors
-    var diagnosticsExpanded by remember { mutableStateOf(false) }
+    var diagnosticsExpanded by remember { mutableStateOf(initialDiagnosticsExpanded) }
+    var showDiagnosticWorkPicker by remember { mutableStateOf(false) }
     var showLicensesDialog by remember { mutableStateOf(false) }
     var showManualPairingDialog by remember { mutableStateOf(false) }
     var showUnpairConfirmDialog by remember { mutableStateOf(false) }
@@ -152,6 +162,7 @@ fun SettingsScreen(
         .fillMaxWidth()
 
     LazyColumn(
+        state = listState,
         contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -415,6 +426,13 @@ fun SettingsScreen(
                             // 本地排障工具与调试日志
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("本地诊断与容器维护", style = MaterialTheme.typography.titleSmall)
+                                DiagnosticTargetWorkCard(
+                                    workGroups = diagnosticWorkGroups,
+                                    selectedGameId = selectedDiagnosticGameId,
+                                    linkedSelectedWorkTitle = linkedSelectedWorkTitle,
+                                    onSelectGameId = onSelectDiagnosticGameId,
+                                    onOpenMorePicker = { showDiagnosticWorkPicker = true },
+                                )
                                 SettingSwitchRow(
                                     title = "完整调试日志",
                                     subtitle = "记录详细运行轨迹与本进程日志用于精准排错",
@@ -627,6 +645,185 @@ fun SettingsScreen(
                 }
             },
         )
+    }
+
+    if (showDiagnosticWorkPicker) {
+        AlertDialog(
+            onDismissRequest = { showDiagnosticWorkPicker = false },
+            title = { Text("选择目标诊断作品") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Surface(
+                        color = if (selectedDiagnosticGameId == null) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHigh
+                        },
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable {
+                                onSelectDiagnosticGameId(null)
+                                showDiagnosticWorkPicker = false
+                            },
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text("自动（联动当前选中 / 最近 Windows 会话）", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                text = "退游后未选中作品时自动采集最近一次实际运行的 Windows 会话环境与日志",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    diagnosticWorkGroups.forEach { group ->
+                        val entry = group.variants.firstOrNull { it.executableName.endsWith(".exe", ignoreCase = true) }
+                            ?: group.activeEntry
+                        val selected = selectedDiagnosticGameId == entry.id
+                        Surface(
+                            color = if (selected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHigh
+                            },
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable {
+                                    onSelectDiagnosticGameId(entry.id)
+                                    showDiagnosticWorkPicker = false
+                                },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = group.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                )
+                                InfoBadge(if (entry.isWebEntry()) "轻运行舱" else "Windows")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDiagnosticWorkPicker = false }) {
+                    Text("关闭", maxLines = 1, softWrap = false)
+                }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DiagnosticTargetWorkCard(
+    workGroups: List<GameWorkGroup>,
+    selectedGameId: String?,
+    linkedSelectedWorkTitle: String?,
+    onSelectGameId: (String?) -> Unit,
+    onOpenMorePicker: () -> Unit,
+) {
+    val selectedWorkTitle = remember(workGroups, selectedGameId) {
+        if (selectedGameId.isNullOrBlank()) null
+        else workGroups.firstOrNull { grp -> grp.variants.any { it.id == selectedGameId } }?.title
+    }
+    val statusBadge = when {
+        selectedWorkTitle != null -> "指定：$selectedWorkTitle"
+        !linkedSelectedWorkTitle.isNullOrBlank() -> "联动：$linkedSelectedWorkTitle"
+        else -> "自动（最近会话）"
+    }
+    val explanation = when {
+        selectedWorkTitle != null -> "导出完整调试包时将采集《$selectedWorkTitle》的隔离运行环境、引擎日志与配置证据。"
+        !linkedSelectedWorkTitle.isNullOrBlank() -> "默认联动书架当前选中作品《$linkedSelectedWorkTitle》；未选中时自动回退至最近运行的 Windows 会话作品。"
+        else -> "未手动指定作品，导出完整调试包时将自动回退至最近一次实际运行的 Windows 会话作品，保留完整隔离环境、Player.log 与配置证据。"
+    }
+    val quickGroups = remember(workGroups) { workGroups.take(4) }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "目标诊断作品",
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Spacer(Modifier.width(8.dp))
+                InfoBadge(text = statusBadge)
+            }
+            Text(
+                text = explanation,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (workGroups.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = selectedGameId == null,
+                        onClick = { onSelectGameId(null) },
+                        label = { Text("自动（最近会话）", maxLines = 1, softWrap = false) },
+                    )
+                    quickGroups.forEach { group ->
+                        val preferredEntry = group.variants.firstOrNull {
+                            it.executableName.endsWith(".exe", ignoreCase = true)
+                        } ?: group.activeEntry
+                        FilterChip(
+                            selected = selectedGameId == preferredEntry.id,
+                            onClick = { onSelectGameId(preferredEntry.id) },
+                            label = {
+                                Text(
+                                    text = group.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
+                    }
+                    if (workGroups.size > quickGroups.size) {
+                        FilterChip(
+                            selected = selectedGameId != null && quickGroups.none { grp ->
+                                grp.variants.any { it.id == selectedGameId }
+                            },
+                            onClick = onOpenMorePicker,
+                            label = { Text("全部 ${workGroups.size} 部…", maxLines = 1, softWrap = false) },
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -18,8 +18,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -39,6 +41,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameWorkGroup
@@ -128,18 +133,58 @@ internal fun paletteIndexForTitle(title: String): Int {
     return (hash and Int.MAX_VALUE) % AntiqueBookPalettes.size
 }
 
+internal fun computeArtworkCacheKey(
+    filesDir: File,
+    group: GameWorkGroup,
+    activeEntry: GameEntryEntity = group.activeEntry,
+): String {
+    val coverFile = group.coverFile(filesDir)
+    val coverSig = if (coverFile != null) {
+        "${coverFile.absolutePath}:${coverFile.lastModified()}:${coverFile.length()}"
+    } else {
+        "none"
+    }
+    val iconRel = activeEntry.extractedIconPath ?: group.extractedIconPath
+    val iconFile = iconRel?.takeIf { it.isNotBlank() }?.let { rel ->
+        runCatching {
+            val base = filesDir.canonicalFile
+            File(base, rel).canonicalFile.takeIf { it.toPath().startsWith(base.toPath()) && it.isFile }
+        }.getOrNull()
+    }
+    val iconSig = if (iconFile != null) {
+        "${iconFile.absolutePath}:${iconFile.lastModified()}:${iconFile.length()}"
+    } else {
+        "none"
+    }
+    return "${group.gameDirPath}|$coverSig|$iconSig"
+}
+
 @Composable
 fun rememberGameArtwork(
     group: GameWorkGroup,
     activeEntry: GameEntryEntity = group.activeEntry,
 ): GameArtwork? {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var resumeTick by remember { mutableIntStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val coverKey = group.customCoverPath ?: group.coverRelativePath
     val iconKey = activeEntry.extractedIconPath ?: group.extractedIconPath
-    var artwork by remember(group.gameDirPath, coverKey, iconKey) {
+    val artworkCacheKey = remember(group.gameDirPath, coverKey, iconKey, resumeTick) {
+        computeArtworkCacheKey(context.filesDir, group, activeEntry)
+    }
+    var artwork by remember(group.gameDirPath) {
         mutableStateOf<GameArtwork?>(null)
     }
-    LaunchedEffect(group.gameDirPath, coverKey, iconKey) {
+    LaunchedEffect(artworkCacheKey) {
         artwork = withContext(Dispatchers.IO) {
             val coverFile = group.coverFile(context.filesDir)
             val coverBmp = coverFile?.let { decodeBitmapFile(it) }

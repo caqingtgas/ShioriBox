@@ -32,6 +32,8 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
@@ -74,6 +76,7 @@ fun RuntimeScreen(
     gpuRenderer: String,
     onInstallPrimaryEngine: () -> Unit,
     onInstallBackupWow64: () -> Unit = {},
+    onUpgradeOutdated: () -> Unit = onInstallPrimaryEngine,
     onCancelDownload: () -> Unit = {},
     onInstallSingleOnline: (RuntimeComponentSpec) -> Unit,
     onReinitializePrefix: () -> Unit,
@@ -94,6 +97,10 @@ fun RuntimeScreen(
     val installedCount = remember(catalog, status.installedIds) {
         catalog.count { it.id in status.installedIds }
     }
+    val outdatedSpecs = remember(catalog, status.outdatedIds) {
+        catalog.filter { it.id in status.outdatedIds }
+    }
+    val hasOutdated = outdatedSpecs.isNotEmpty()
 
     var componentsExpanded by remember { mutableStateOf(false) }
     var showLicensesDialog by remember { mutableStateOf(false) }
@@ -153,19 +160,25 @@ fun RuntimeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            imageVector = if (status.isReadyToLaunch) {
-                                Icons.Rounded.CheckCircle
-                            } else {
-                                Icons.Rounded.CloudDownload
+                            imageVector = when {
+                                hasOutdated -> Icons.Rounded.SystemUpdateAlt
+                                status.isReadyToLaunch -> Icons.Rounded.CheckCircle
+                                else -> Icons.Rounded.CloudDownload
                             },
                             contentDescription = null,
-                            tint = if (status.isReadyToLaunch) semantic.success else MaterialTheme.colorScheme.primary,
+                            tint = when {
+                                hasOutdated -> semantic.warning
+                                status.isReadyToLaunch -> semantic.success
+                                else -> MaterialTheme.colorScheme.primary
+                            },
                             modifier = Modifier.size(24.dp),
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = when {
+                                    status.isReadyToLaunch && hasOutdated -> "运行底座已就绪 · 有 ${outdatedSpecs.size} 项可升级"
                                     status.isReadyToLaunch -> "运行底座已就绪"
+                                    hasOutdated -> "检测到 ${outdatedSpecs.size} 项旧版组件需升级"
                                     needsInitOnly -> "组件已就位，待初始化模板"
                                     else -> "尚未完成运行环境安装"
                                 },
@@ -178,6 +191,35 @@ fun RuntimeScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                        }
+                    }
+
+                    if (hasOutdated) {
+                        val preview = outdatedSpecs.take(2).joinToString("、") { friendlyOutdatedComponentName(it) }
+                        val moreSuffix = if (outdatedSpecs.size > 2) " 等 ${outdatedSpecs.size} 项" else ""
+                        Surface(
+                            color = semantic.warningContainer,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = semantic.onWarningContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "发现旧版运行组件（$preview$moreSuffix），点击下方按钮即可一键升级。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = semantic.onWarningContainer,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
 
@@ -294,24 +336,34 @@ fun RuntimeScreen(
                         }
                     }
 
-                    // 主操作按钮组（在线安装 + 离线 .shioripack 导入）
+                    // 主操作按钮组（在线安装/升级 + 离线 .shioripack 导入）
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Button(
-                            onClick = if (needsInitOnly) onReinitializePrefix else onInstallPrimaryEngine,
-                            enabled = !busy && !status.isReadyToLaunch,
+                            onClick = when {
+                                status.isReadyToLaunch && hasOutdated -> onUpgradeOutdated
+                                needsInitOnly && !hasOutdated -> onReinitializePrefix
+                                else -> onInstallPrimaryEngine
+                            },
+                            enabled = !busy && (!status.isReadyToLaunch || hasOutdated),
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = 48.dp),
                             shape = MaterialTheme.shapes.medium,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
-                            Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                imageVector = if (hasOutdated) Icons.Rounded.SystemUpdateAlt else Icons.Rounded.CloudDownload,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = when {
+                                    status.isReadyToLaunch && hasOutdated -> "一键升级"
+                                    hasOutdated -> "补齐升级"
                                     status.isReadyToLaunch -> "底座已就绪"
                                     needsInitOnly -> "初始化环境"
                                     else -> "一键在线安装"
@@ -348,6 +400,7 @@ fun RuntimeScreen(
         if (turnipSpec != null) {
             item {
                 val installed = status.turnipInstalled
+                val outdated = turnipSpec.id in status.outdatedIds
                 val sizeMb = "%.1f MB".format(turnipSpec.approxSizeBytes / 1048576.0)
                 ElevatedCard(shape = MaterialTheme.shapes.large, modifier = cardModifier) {
                     Column(
@@ -367,7 +420,11 @@ fun RuntimeScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Speed,
                                     contentDescription = null,
-                                    tint = if (installed) semantic.success else MaterialTheme.colorScheme.primary,
+                                    tint = when {
+                                        outdated -> semantic.warning
+                                        installed -> semantic.success
+                                        else -> MaterialTheme.colorScheme.primary
+                                    },
                                     modifier = Modifier.size(20.dp),
                                 )
                                 Text(
@@ -378,9 +435,21 @@ fun RuntimeScreen(
                                 )
                             }
                             InfoBadge(
-                                text = if (installed) "已安装" else "可选 · $sizeMb",
-                                containerColor = if (installed) semantic.successContainer else semantic.badgeSurface,
-                                contentColor = if (installed) semantic.onSuccessContainer else semantic.onBadgeSurface,
+                                text = when {
+                                    outdated -> "待升级 · $sizeMb"
+                                    installed -> "已安装"
+                                    else -> "可选 · $sizeMb"
+                                },
+                                containerColor = when {
+                                    outdated -> semantic.warningContainer
+                                    installed -> semantic.successContainer
+                                    else -> semantic.badgeSurface
+                                },
+                                contentColor = when {
+                                    outdated -> semantic.onWarningContainer
+                                    installed -> semantic.onSuccessContainer
+                                    else -> semantic.onBadgeSurface
+                                },
                             )
                         }
                         Text(
@@ -392,7 +461,7 @@ fun RuntimeScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.End,
                         ) {
-                            if (installed) {
+                            if (installed && !outdated) {
                                 OutlinedButton(
                                     onClick = { onInstallSingleOnline(turnipSpec) },
                                     enabled = !busy,
@@ -408,9 +477,13 @@ fun RuntimeScreen(
                                     shape = MaterialTheme.shapes.medium,
                                     modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
-                                    Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Icon(
+                                        imageVector = if (outdated) Icons.Rounded.SystemUpdateAlt else Icons.Rounded.Bolt,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
                                     Spacer(Modifier.width(5.dp))
-                                    Text("下载安装", maxLines = 1, softWrap = false)
+                                    Text(if (outdated) "立即升级" else "下载安装", maxLines = 1, softWrap = false)
                                 }
                             }
                         }
@@ -558,7 +631,11 @@ fun RuntimeScreen(
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = "已安装 $installedCount / ${catalog.size} 项 · 展开查看各组件版本、许可与单独重装",
+                                text = buildString {
+                                    append("已安装 $installedCount / ${catalog.size} 项")
+                                    if (hasOutdated) append(" · ${outdatedSpecs.size} 项待升级")
+                                    append(" · 展开查看各组件版本、许可与单独重装")
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -590,6 +667,7 @@ fun RuntimeScreen(
                             catalog.forEach { spec ->
                                 val isDirectX9 = spec.type == RuntimeComponentType.DIRECTX9
                                 val installed = spec.id in status.installedIds
+                                val isOutdated = spec.id in status.outdatedIds
                                 val isCustomLocal = spec.id in status.unverifiedCustomIds
                                 val sizeMb = "%.1f MB".format(spec.approxSizeBytes / 1048576.0)
                                 val triggerOnlineInstall = {
@@ -614,13 +692,17 @@ fun RuntimeScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Icon(
-                                                imageVector = if (installed) {
-                                                    Icons.Rounded.CheckCircle
-                                                } else {
-                                                    Icons.Rounded.RadioButtonUnchecked
+                                                imageVector = when {
+                                                    isOutdated -> Icons.Rounded.SystemUpdateAlt
+                                                    installed -> Icons.Rounded.CheckCircle
+                                                    else -> Icons.Rounded.RadioButtonUnchecked
                                                 },
                                                 contentDescription = null,
-                                                tint = if (installed) semantic.success else MaterialTheme.colorScheme.outline,
+                                                tint = when {
+                                                    isOutdated -> semantic.warning
+                                                    installed -> semantic.success
+                                                    else -> MaterialTheme.colorScheme.outline
+                                                },
                                                 modifier = Modifier.size(18.dp),
                                             )
                                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -634,10 +716,11 @@ fun RuntimeScreen(
                                                     text = buildString {
                                                         append("v${spec.version} · $sizeMb · ${spec.licenseSpdx}")
                                                         if (spec.requiredForMvp) append(" · 必装") else append(" · 可选")
+                                                        if (isOutdated) append(" · 旧版待升级")
                                                         if (isCustomLocal) append(" · 本地自定义")
                                                     },
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    color = if (isOutdated) semantic.warning else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )
                                             }
                                         }
@@ -648,7 +731,11 @@ fun RuntimeScreen(
                                             modifier = Modifier.heightIn(min = 44.dp),
                                         ) {
                                             Text(
-                                                text = if (installed) "重装" else "下载",
+                                                text = when {
+                                                    isOutdated -> "升级"
+                                                    installed -> "重装"
+                                                    else -> "下载"
+                                                },
                                                 maxLines = 1,
                                                 softWrap = false,
                                             )
@@ -793,4 +880,17 @@ private fun EngineStackStatusRow(
             }
         }
     }
+}
+
+private fun friendlyOutdatedComponentName(spec: RuntimeComponentSpec): String = when (spec.type) {
+    RuntimeComponentType.GRAPHICS_WRAPPER -> "Vulkan 图形桥接层"
+    RuntimeComponentType.TURNIP -> "开源 Turnip 图形驱动"
+    RuntimeComponentType.DXVK -> "3D 图形加速组件"
+    RuntimeComponentType.CNC_DDRAW -> "经典 2D 兼容组件"
+    RuntimeComponentType.WINE_PROTON -> "核心运行引擎"
+    RuntimeComponentType.FEXCORE, RuntimeComponentType.BOX64, RuntimeComponentType.WOWBOX64 -> "指令兼容转译库"
+    RuntimeComponentType.FONT_CJK -> "多语言字体包"
+    RuntimeComponentType.LAV_FILTERS -> "视频解码组件"
+    RuntimeComponentType.IMAGEFS -> "基础运行底座"
+    RuntimeComponentType.DIRECTX9 -> "DirectX 9.0c 兼容扩展"
 }

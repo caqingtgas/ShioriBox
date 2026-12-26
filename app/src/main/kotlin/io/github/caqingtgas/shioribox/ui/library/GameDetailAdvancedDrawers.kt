@@ -35,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
@@ -66,7 +67,11 @@ fun GameTroubleshootingDrawer(
     val hasWindowsExe = remember(game.executableName) {
         game.executableName.endsWith(".exe", ignoreCase = true)
     }
-    val selectedTrack = game.parsedLaunchTrack()
+    val selectedTrack = if (game.parsedLaunchTrackSource() == ConfigValueSource.AUTO) {
+        LaunchTrack.AUTO
+    } else {
+        game.parsedLaunchTrack()
+    }
 
     ElevatedCard(shape = MaterialTheme.shapes.large, modifier = modifier.fillMaxWidth()) {
         Column(modifier = Modifier.fillMaxWidth()) {

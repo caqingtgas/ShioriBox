@@ -14,9 +14,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -33,6 +36,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.core.saves.SaveRootType
 import io.github.caqingtgas.shioribox.ui.SaveDialogState
+import io.github.caqingtgas.shioribox.ui.SaveSourceKind
+import io.github.caqingtgas.shioribox.ui.theme.ShioriTheme
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,6 +74,10 @@ fun SaveManagerDialog(
     val totalFiles = state.locations.sumOf { it.fileCount }
     val totalBytes = state.locations.sumOf { it.totalBytes }
     val latestModified = state.locations.maxOfOrNull { it.lastModifiedMs } ?: 0L
+    val semantic = ShioriTheme.semanticColors
+    val isCorrupt = state.sourceKind == SaveSourceKind.CORRUPT_FAST_COPY
+    val isUnavailable = state.sourceKind == SaveSourceKind.UNAVAILABLE
+    val isBlocked = isCorrupt || isUnavailable
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -84,6 +93,37 @@ fun SaveManagerDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
+                if (!state.isBusy && !isBlocked) {
+                    val isFast = state.sourceKind == SaveSourceKind.FAST_INTERNAL
+                    Surface(
+                        color = if (isFast) semantic.infoContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = if (isFast) Icons.Rounded.Bolt else Icons.Rounded.Folder,
+                                contentDescription = null,
+                                tint = if (isFast) semantic.onInfoContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (isFast) {
+                                    "当前读取来源：高速空间最新进度"
+                                } else {
+                                    "当前读取来源：原外部目录"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (isFast) semantic.onInfoContainer else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+
                 if (state.isBusy) {
                     Row(
                         modifier = Modifier
@@ -95,6 +135,41 @@ fun SaveManagerDialog(
                         CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.5.dp)
                         Spacer(Modifier.width(12.dp))
                         Text("正在扫描与处理存档…")
+                    }
+                } else if (isBlocked) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = if (isCorrupt) "高速空间副本损坏，已暂停存档操作" else "暂无法读取存档来源",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                                Text(
+                                    text = state.sourceErrorZh
+                                        ?: "请返回作品详情页「高速空间」使用「导出救援存档」保留进度后再处理异常副本。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                            }
+                        }
                     }
                 } else if (state.locations.isEmpty()) {
                     Surface(
@@ -183,7 +258,7 @@ fun SaveManagerDialog(
                 ) {
                     Button(
                         onClick = onExport,
-                        enabled = !state.isBusy && state.locations.isNotEmpty(),
+                        enabled = !state.isBusy && !isBlocked && state.locations.isNotEmpty(),
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -194,7 +269,7 @@ fun SaveManagerDialog(
                     }
                     OutlinedButton(
                         onClick = onImportPick,
-                        enabled = !state.isBusy,
+                        enabled = !state.isBusy && !isBlocked,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),

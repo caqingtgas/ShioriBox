@@ -372,7 +372,7 @@ fun GameDetailFastStorageSection(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
-                                    text = "有 ${skippedLarge.size} 个超过 32 MB 的变动文件未自动回写：${skippedLarge.take(2).joinToString("、")}",
+                                    text = "有 ${skippedLarge.size} 个超过 32 MB 的变动文件未自动回写：${skippedLarge.take(2).joinToString("、")}。「导出并释放」将先让您选定保存位置并回读校验，确认完整后才释放高速副本。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = semantic.onInfoContainer,
                                 )

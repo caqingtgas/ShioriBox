@@ -30,10 +30,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
 import androidx.compose.material.icons.automirrored.rounded.MenuOpen
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.FolderZip
@@ -515,7 +515,7 @@ fun ChineseTextRelayCard(
                 onValueChange = { text = it },
                 placeholder = {
                     Text(
-                        text = "在此输入中文姓名或存档备注，复制后粘贴到作品输入框",
+                        text = "在此输入中文姓名或存档备注，点击直接发送到作品",
                         style = MaterialTheme.typography.bodySmall,
                         color = OverlayTextMuted,
                         maxLines = 1,
@@ -552,9 +552,9 @@ fun ChineseTextRelayCard(
                         contentColor = Color(0xFF241507),
                     ),
                 ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text("复制到剪贴板", maxLines = 1, softWrap = false)
+                    Text("发送到作品", maxLines = 1, softWrap = false)
                 }
             }
         }

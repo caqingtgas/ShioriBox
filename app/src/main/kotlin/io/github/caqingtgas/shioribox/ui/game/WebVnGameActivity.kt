@@ -1,5 +1,6 @@
 package io.github.caqingtgas.shioribox.ui.game
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -7,8 +8,14 @@ import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.InputType
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -65,18 +72,27 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import io.github.caqingtgas.shioribox.MainActivity
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.diag.ReportPhenomenonTag
 import io.github.caqingtgas.shioribox.diag.SessionTelemetryAnchor
+import io.github.caqingtgas.shioribox.runtime.ActiveVnSession
+import io.github.caqingtgas.shioribox.runtime.CanvasFrameSnapshot
+import io.github.caqingtgas.shioribox.runtime.LiveSessionSnapshot
+import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
+import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
 import io.github.caqingtgas.shioribox.runtime.web.WebVnAssetServer
 import io.github.caqingtgas.shioribox.runtime.web.WebVnRuntimeEvent
 import io.github.caqingtgas.shioribox.runtime.web.WebVnSaveBridge
+import io.github.caqingtgas.shioribox.ui.TopDestination
 import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -84,29 +100,50 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 内置原生 Android WebView 轻运行舱：
  * 面向 TyranoScript、RPG Maker MV/MZ、HTML5 与非加密 Electron (app.asar) 视觉小说，
- * 共享同一高速空间会话占用/回写生命周期、贴边「栞」悬浮条与跨设备存档体系。
+ * 共享同一高速空间会话占用/回写生命周期、贴边「栞」悬浮条、触控手势与跨设备存档/遥测体系。
  */
 class WebVnGameActivity : ComponentActivity() {
 
     private val app by lazy { application as ShioriBoxApplication }
+    private val sessionId: String = UUID.randomUUID().toString()
+    private val occupancyTracker = SessionOccupancyTracker()
     private var currentGame: GameEntryEntity? = null
-    private var webView: WebView? = null
+    private var webView: GestureAwareVnWebView? = null
     private var assetServer: WebVnAssetServer? = null
     private var saveBridge: WebVnSaveBridge? = null
-    private var activeSessionId: String? = null
-    private var occupancyHeld = AtomicBoolean(false)
+    @Volatile
     private var sessionAnchor: SessionTelemetryAnchor? = null
+    @Volatile
     private var sessionStartUptimeMs: Long = 0L
+    private val activityClosed = AtomicBoolean(false)
     private val cleanedUp = AtomicBoolean(false)
+    private val switchTrackInFlight = AtomicBoolean(false)
     private val manualReportInFlight = AtomicBoolean(false)
     private val bestCoverJpeg = AtomicReference<ByteArray?>(null)
+    private val lastUsableCanvas = AtomicReference<CanvasFrameSnapshot?>(null)
+    private val finalizeJobRef = AtomicReference<Job?>(null)
     private var ctrlPulseJob: Job? = null
+
+    @Volatile
+    private var pageLoadedOnce: Boolean = false
+    @Volatile
+    private var loadFailureCode: Int? = null
+    @Volatile
+    private var runtimeFailureMessage: String? = null
+    @Volatile
+    private var fatalScriptError: String? = null
+    @Volatile
+    private var userRequestedExit: Boolean = false
+    @Volatile
+    private var switchTrackExit: Boolean = false
+    private val webEventLog = ConcurrentLinkedQueue<String>()
 
     private val isLoadingState = mutableStateOf(true)
     private val statusTextState = mutableStateOf("正在启动内置轻运行舱…")
@@ -131,7 +168,8 @@ class WebVnGameActivity : ComponentActivity() {
 
         setContent {
             val telemetryCfg by app.preferences.telemetryConfig.collectAsState()
-            ShioriBoxTheme(themeMode = initialSettings.themeMode) {
+            val liveSettings by app.preferences.settings.collectAsState()
+            ShioriBoxTheme(themeMode = liveSettings.themeMode) {
                 WebVnGameScreen(
                     gameTitle = currentGame?.title ?: "轻运行舱",
                     isLoading = isLoadingState.value,
@@ -140,6 +178,7 @@ class WebVnGameActivity : ComponentActivity() {
                     canFallbackToWindows = canFallbackToWindowsState.value,
                     readyForWebView = readyForWebViewState.value,
                     ctrlLocked = ctrlLockedState.value,
+                    gestureConfig = liveSettings.gestureConfig,
                     initialCapsuleExpanded = initialSettings.showCapsuleOnLaunch,
                     telemetryActive = telemetryCfg.isActive,
                     onWebViewCreated = { view -> attachPreparedWebView(view) },
@@ -158,12 +197,22 @@ class WebVnGameActivity : ComponentActivity() {
         }
     }
 
+    private fun appendWebLog(line: String) {
+        if (line.isBlank()) return
+        webEventLog.add(line.take(400))
+        while (webEventLog.size > MAX_WEB_LOG_LINES) {
+            webEventLog.poll()
+        }
+    }
+
+    private fun buildWebLogSnippet(): String = webEventLog.joinToString("\n")
+
     private fun prepareWebSession(gameId: String) {
         lifecycleScope.launch {
-            var ownedDir: String? = null
-            var ownedId: String? = null
+            val appRef = app
+            var createdBridge: WebVnSaveBridge? = null
             try {
-                val game = app.repository.getGame(gameId)
+                val game = appRef.repository.getGame(gameId)
                 if (game == null) {
                     Toast.makeText(this@WebVnGameActivity, "未找到作品记录", Toast.LENGTH_SHORT).show()
                     finish()
@@ -171,96 +220,168 @@ class WebVnGameActivity : ComponentActivity() {
                 }
                 currentGame = game
                 statusTextState.value = "正在载入《${game.title}》…"
+                appendWebLog("# WebVnSession $sessionId | title=${game.title} | entry=${game.executableName}")
 
                 val setup = withContext(Dispatchers.IO) {
-                    val hasWinExe = game.executableName.endsWith(".exe", ignoreCase = true) ||
-                        app.repository.discoverExecutables(File(game.gameDirPath))
-                            .any { it.extension.equals("exe", ignoreCase = true) }
+                    val gameDir = File(game.gameDirPath).canonicalFile
+                    val hasWinExe = (game.executableName.endsWith(".exe", ignoreCase = true) &&
+                        File(gameDir, game.executableName).isFile) ||
+                        findRunnableWindowsExecutable(gameDir) != null
                     runOnUiThread { canFallbackToWindowsState.value = hasWinExe }
 
-                    val sessionId = UUID.randomUUID().toString()
-                    val acquired = app.repository.acquireSessionOccupancy(game.gameDirPath, sessionId)
+                    val frozenAnchor = appRef.telemetryCoordinator.captureSessionAnchor(game)
+                    sessionAnchor = frozenAnchor
+
+                    if (activityClosed.get()) return@withContext null
+
+                    val acquired = appRef.repository.acquireSessionOccupancy(game.gameDirPath, sessionId)
                     if (!acquired) {
-                        val errMsg = app.fastGameStorageManager.getStateForDir(game.gameDirPath)?.lastSyncErrorZh
+                        val errMsg = appRef.fastGameStorageManager.getStateForDir(game.gameDirPath)?.lastSyncErrorZh
                         error(errMsg ?: "该作品正在同步或存在待处理的存档冲突，请先返回详情页处理")
                     }
-                    ownedDir = game.gameDirPath
-                    ownedId = sessionId
-                    activeSessionId = sessionId
-                    occupancyHeld.set(true)
+                    check(occupancyTracker.markAcquired(game.gameDirPath, sessionId)) { "轻运行舱会话状态异常" }
 
-                    sessionAnchor = app.telemetryCoordinator.captureSessionAnchor(game)
-                    val config = app.repository.buildWebLaunchConfig(game, activeSessionId = sessionId)
+                    if (activityClosed.get()) {
+                        occupancyTracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                            appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+                        }
+                        return@withContext null
+                    }
+
+                    val config = appRef.repository.buildWebLaunchConfig(game, activeSessionId = sessionId)
                     val server = WebVnAssetServer(config)
                     val bridge = WebVnSaveBridge(config) { event ->
                         if (event is WebVnRuntimeEvent.SaveFailed) {
+                            appendWebLog("ERROR SaveFailed: ${event.message}")
                             runOnUiThread {
                                 Toast.makeText(this@WebVnGameActivity, event.message, Toast.LENGTH_LONG).show()
                             }
                         }
                     }
+                    createdBridge = bridge
                     server to bridge
+                }
+
+                if (setup == null || activityClosed.get()) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching { createdBridge?.close() }
+                        occupancyTracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                            appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+                        }
+                    }
+                    return@launch
                 }
 
                 assetServer = setup.first
                 saveBridge = setup.second
-                sessionStartUptimeMs = SystemClock.elapsedRealtime()
                 readyForWebViewState.value = true
                 webView?.let { attachPreparedWebView(it) }
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { createdBridge?.close() }
+                    occupancyTracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                        appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+                    }
+                }
+                throw ce
             } catch (err: Throwable) {
-                if (ownedDir != null && ownedId != null && occupancyHeld.compareAndSet(true, false)) {
-                    withContext(Dispatchers.IO) {
-                        app.repository.releaseSessionOccupancy(ownedDir!!, ownedId!!)
+                val message = err.message ?: "内置轻运行舱无法载入此作品"
+                runtimeFailureMessage = message
+                appendWebLog("ERROR PrepareFailed: $message")
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { createdBridge?.close() }
+                    occupancyTracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                        appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
                     }
                 }
                 isLoadingState.value = false
-                errorMessageState.value = err.message ?: "内置轻运行舱无法载入此作品"
+                errorMessageState.value = message
             }
         }
     }
 
-    private fun attachPreparedWebView(view: WebView) {
+    private fun attachPreparedWebView(view: GestureAwareVnWebView) {
         if (webView === view && view.url != null) return
         webView = view
         val server = assetServer ?: return
         val bridge = saveBridge ?: return
+        if (activityClosed.get() || occupancyTracker.stage == SessionOccupancyStage.CLEANING_OR_CLEANED) return
+
+        view.updateGestureConfig(app.preferences.settings.value.gestureConfig)
         view.setBackgroundColor(AndroidColor.parseColor("#0A0B0F"))
         view.isFocusable = true
         view.isFocusableInTouchMode = true
         var imeWasVisible = false
         ViewCompat.setOnApplyWindowInsetsListener(view) { _, insets ->
             val visible = insets.isVisible(WindowInsetsCompat.Type.ime())
-            if (imeWasVisible && !visible) enterImmersiveMode()
+            if (imeWasVisible && !visible) {
+                view.onImeDismissed()
+                enterImmersiveMode()
+            }
             imeWasVisible = visible
             insets
+        }
+        view.webChromeClient = object : WebChromeClient() {
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                if (consoleMessage != null) {
+                    val level = consoleMessage.messageLevel()
+                    if (level == ConsoleMessage.MessageLevel.ERROR || level == ConsoleMessage.MessageLevel.WARNING) {
+                        val line = "[${level.name}] ${consoleMessage.sourceId()}:${consoleMessage.lineNumber()} ${consoleMessage.message()}"
+                        appendWebLog(line)
+                        if (level == ConsoleMessage.MessageLevel.ERROR && fatalScriptError == null) {
+                            fatalScriptError = consoleMessage.message()
+                        }
+                    }
+                }
+                return super.onConsoleMessage(consoleMessage)
+            }
         }
         server.attachTo(view, bridge) { event ->
             runOnUiThread {
                 when (event) {
                     is WebVnRuntimeEvent.PageLoaded -> {
+                        pageLoadedOnce = true
+                        appendWebLog("INFO PageLoaded: ${event.url}")
                         isLoadingState.value = false
                         scheduleSettledCoverCapture()
                     }
                     is WebVnRuntimeEvent.LoadFailed -> {
+                        loadFailureCode = event.statusCode
+                        val msg = "网页资源载入失败（状态码 ${event.statusCode}），可尝试改用 Windows 兼容层启动"
+                        runtimeFailureMessage = msg
+                        appendWebLog("ERROR LoadFailed: statusCode=${event.statusCode}")
+                        captureWebViewCanvasSnapshot(view)?.let { lastUsableCanvas.set(it) }
                         isLoadingState.value = false
-                        errorMessageState.value = "网页资源载入失败（状态码 ${event.statusCode}），可尝试改用 Windows 兼容层启动"
+                        errorMessageState.value = msg
                     }
                     is WebVnRuntimeEvent.SaveFailed -> {
+                        appendWebLog("ERROR SaveFailed: ${event.message}")
                         Toast.makeText(this@WebVnGameActivity, event.message, Toast.LENGTH_LONG).show()
                     }
                 }
             }
         }
-        view.loadUrl(server.entryUrl)
+        view.settings.setSupportZoom(false)
+        view.settings.builtInZoomControls = false
+        view.settings.displayZoomControls = false
+
+        if (occupancyTracker.markStarted()) {
+            sessionStartUptimeMs = SystemClock.elapsedRealtime()
+            appendWebLog("INFO LoadEntry: ${server.entryUrl}")
+            view.loadUrl(server.entryUrl)
+        }
     }
 
     private fun scheduleSettledCoverCapture() {
         lifecycleScope.launch {
             delay(2_200L)
             if (cleanedUp.get() || isFinishing || isDestroyed) return@launch
-            val jpeg = captureWebViewCoverJpeg(webView)
-            if (jpeg != null) {
-                bestCoverJpeg.set(jpeg)
+            val snap = captureWebViewCanvasSnapshot(webView)
+            if (snap != null) {
+                lastUsableCanvas.set(snap)
+                if (isUsableCoverSnapshot(snap)) {
+                    bestCoverJpeg.set(snap.jpegBytes)
+                }
             }
         }
     }
@@ -289,8 +410,7 @@ class WebVnGameActivity : ComponentActivity() {
               var ev = new KeyboardEvent('$type', {
                 key: 'Control', code: 'ControlLeft', keyCode: 17, which: 17, ctrlKey: $down, bubbles: true, cancelable: true
               });
-              window.dispatchEvent(ev);
-              document.dispatchEvent(ev);
+              (document.body || window).dispatchEvent(ev);
             })();
         """.trimIndent()
         webView?.evaluateJavascript(js, null)
@@ -300,7 +420,7 @@ class WebVnGameActivity : ComponentActivity() {
         val js = """
             (function() {
               var target = document.querySelector('canvas') || document.body || window;
-              target.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true, cancelable: true }));
+              target.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, deltaMode: 0, bubbles: true, cancelable: true }));
               window.dispatchEvent(new KeyboardEvent('keydown', { key: 'PageUp', code: 'PageUp', keyCode: 33, bubbles: true }));
               window.dispatchEvent(new KeyboardEvent('keyup', { key: 'PageUp', code: 'PageUp', keyCode: 33, bubbles: true }));
             })();
@@ -316,7 +436,8 @@ class WebVnGameActivity : ComponentActivity() {
 
     private fun captureManualCover() {
         val game = currentGame ?: return
-        val jpeg = captureWebViewCoverJpeg(webView)
+        val snap = captureWebViewCanvasSnapshot(webView)
+        val jpeg = snap?.takeIf(::isUsableCoverSnapshot)?.jpegBytes
         if (jpeg == null) {
             Toast.makeText(this, "当前画面为空，暂无法截取封面", Toast.LENGTH_SHORT).show()
             return
@@ -336,8 +457,20 @@ class WebVnGameActivity : ComponentActivity() {
     private fun exportCurrentSaves() {
         val game = currentGame ?: return
         lifecycleScope.launch {
+            val flushError = withContext(Dispatchers.IO) {
+                runCatching { saveBridge?.flush() }.exceptionOrNull()
+            }
+            if (flushError != null) {
+                val reason = flushError.message?.takeIf { it.isNotBlank() } ?: "写入失败"
+                appendWebLog("ERROR SaveFlushFailed: $reason")
+                Toast.makeText(
+                    this@WebVnGameActivity,
+                    "网页存档尚未成功落盘，已中止导出，请释放空间后重试：$reason",
+                    Toast.LENGTH_LONG,
+                ).show()
+                return@launch
+            }
             val result = withContext(Dispatchers.IO) {
-                runCatching { saveBridge?.flush() }
                 app.repository.exportSaves(game)
             }
             result.onSuccess { (zipFile, manifest) ->
@@ -368,6 +501,30 @@ class WebVnGameActivity : ComponentActivity() {
         val anchorSnap = sessionAnchor
         val tagsSnap = tags.toSet()
         val cleanNote = note.trim()
+        val liveCanvas = captureWebViewCanvasSnapshot(webView) ?: lastUsableCanvas.get()
+        val elapsedMs = if (sessionStartUptimeMs > 0L) {
+            (SystemClock.elapsedRealtime() - sessionStartUptimeMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val currentUrl = webView?.url.orEmpty()
+        val webSummary = buildString {
+            appendLine("# WebView Live Session")
+            appendLine("sessionId=$sessionId")
+            appendLine("url=$currentUrl")
+            appendLine("pageLoaded=$pageLoadedOnce loadFailureCode=${loadFailureCode ?: "none"}")
+            val logTail = buildWebLogSnippet()
+            if (logTail.isNotBlank()) {
+                appendLine("# Recent Web Events")
+                appendLine(logTail)
+            }
+        }
+        val webReportSession = WebManualReportSession(
+            sessionId = sessionId,
+            durationMs = elapsedMs,
+            webSummary = webSummary,
+            canvasSnapshot = liveCanvas,
+        )
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
@@ -375,7 +532,7 @@ class WebVnGameActivity : ComponentActivity() {
                 val res = runCatching {
                     appRef.telemetryCoordinator.submitManualCapsuleReport(
                         game = gameSnap,
-                        session = null,
+                        session = webReportSession,
                         tags = tagsSnap,
                         note = cleanNote,
                         anchor = anchorSnap,
@@ -397,8 +554,12 @@ class WebVnGameActivity : ComponentActivity() {
     private fun exportDiagnostic() {
         lifecycleScope.launch {
             val rawDebug = app.preferences.settings.value.verboseDiagnostics
-            val extra = errorMessageState.value?.let { mapOf("webview-error.txt" to it) } ?: emptyMap()
-            app.repository.exportDiagnosticBundle("webview-${System.currentTimeMillis()}", currentGame, extra, rawDebug)
+            val extra = buildMap {
+                errorMessageState.value?.let { put("webview-error.txt", it) }
+                val logText = buildWebLogSnippet()
+                if (logText.isNotBlank()) put("webview-session.log", logText)
+            }
+            app.repository.exportDiagnosticBundle(sessionId, currentGame, extra, rawDebug)
                 .onSuccess { zip ->
                     val uri = FileProvider.getUriForFile(this@WebVnGameActivity, "${packageName}.fileprovider", zip)
                     val intent = Intent(Intent.ACTION_SEND).apply {
@@ -415,23 +576,87 @@ class WebVnGameActivity : ComponentActivity() {
     }
 
     private fun switchToWindowsTrack(gameId: String) {
+        if (!switchTrackInFlight.compareAndSet(false, true)) return
         lifecycleScope.launch {
-            app.repository.updateLaunchTrack(gameId, LaunchTrack.WINDOWS_WINE)
-            closeAndFinish(launchAfter = VnGameActivity.createIntent(this@WebVnGameActivity, gameId))
+            try {
+                val game = currentGame ?: withContext(Dispatchers.IO) { app.repository.getGame(gameId) }
+                if (game == null) {
+                    Toast.makeText(this@WebVnGameActivity, "未找到作品记录", Toast.LENGTH_SHORT).show()
+                    switchTrackInFlight.set(false)
+                    return@launch
+                }
+                val resolvedWinEntry = withContext(Dispatchers.IO) {
+                    val gameDir = File(game.gameDirPath).canonicalFile
+                    if (game.executableName.endsWith(".exe", ignoreCase = true) &&
+                        File(gameDir, game.executableName).isFile
+                    ) {
+                        app.repository.updateLaunchTrack(game.id, LaunchTrack.WINDOWS_WINE)
+                        game
+                    } else {
+                        val mainExe = findRunnableWindowsExecutable(gameDir) ?: return@withContext null
+                        val defaultAutoFit = app.preferences.settings.value.gestureConfig.autoFitActiveWindow
+                        val imported = app.repository.importGame(
+                            gameDir = gameDir,
+                            executableFile = mainExe,
+                            makePrimary = true,
+                            defaultAutoFit = defaultAutoFit,
+                        )
+                        app.repository.updateLaunchTrack(imported.id, LaunchTrack.WINDOWS_WINE)
+                        imported
+                    }
+                }
+                if (resolvedWinEntry == null) {
+                    Toast.makeText(
+                        this@WebVnGameActivity,
+                        "该作品目录内未找到可运行的 Windows 主程序（.exe），无法改用兼容层启动",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    switchTrackInFlight.set(false)
+                    return@launch
+                }
+                val runtimeReady = withContext(Dispatchers.IO) {
+                    app.runtimeManager.getStatus().isReadyToLaunch
+                }
+                val nextIntent = if (runtimeReady) {
+                    VnGameActivity.createIntent(this@WebVnGameActivity, resolvedWinEntry.id)
+                } else {
+                    Toast.makeText(
+                        this@WebVnGameActivity,
+                        "已切换至 Windows 主程序「${resolvedWinEntry.executableName}」，请先在底座页安装运行环境",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    MainActivity.createIntent(this@WebVnGameActivity, TopDestination.RUNTIME)
+                }
+                switchTrackExit = true
+                closeAndFinish(launchAfter = nextIntent)
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                switchTrackInFlight.set(false)
+                Toast.makeText(
+                    this@WebVnGameActivity,
+                    "切换至 Windows 兼容层失败：${err.message ?: "请检查作品目录"}",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
         }
     }
 
     private fun closeAndFinish(launchAfter: Intent? = null) {
-        val coverNow = captureWebViewCoverJpeg(webView)
-        if (coverNow != null) {
-            bestCoverJpeg.set(coverNow)
-        }
+        userRequestedExit = true
+        activityClosed.set(true)
         val cleanupJob = finalizeWebSessionAsync()
         if (launchAfter != null) {
-            lifecycleScope.launch {
-                cleanupJob?.join()
-                runCatching { startActivity(launchAfter) }
-                finish()
+            app.appIoScope.launch {
+                withContext(NonCancellable) {
+                    cleanupJob?.join()
+                    occupancyTracker.joinStartedCleanupIfPresent()
+                }
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed) {
+                        runCatching { startActivity(launchAfter) }
+                        finish()
+                    }
+                }
             }
         } else {
             finish()
@@ -439,12 +664,19 @@ class WebVnGameActivity : ComponentActivity() {
     }
 
     private fun finalizeWebSessionAsync(): Job? {
-        if (!cleanedUp.compareAndSet(false, true)) return null
+        if (!cleanedUp.compareAndSet(false, true)) {
+            return finalizeJobRef.get()
+        }
+        activityClosed.set(true)
         ctrlPulseJob?.cancel()
         ctrlLockedState.value = false
 
         val viewToDestroy = webView
         webView = null
+        val exitCanvas = captureWebViewCanvasSnapshot(viewToDestroy) ?: lastUsableCanvas.get()
+        if (isUsableCoverSnapshot(exitCanvas)) {
+            bestCoverJpeg.set(exitCanvas?.jpegBytes)
+        }
         if (viewToDestroy != null) {
             runCatching {
                 viewToDestroy.stopLoading()
@@ -456,8 +688,7 @@ class WebVnGameActivity : ComponentActivity() {
         val game = currentGame
         val bridge = saveBridge
         saveBridge = null
-        val sessionId = activeSessionId
-        val shouldRelease = occupancyHeld.compareAndSet(true, false)
+        val anchorSnap = sessionAnchor
         val durationMs = if (sessionStartUptimeMs > 0L) {
             (SystemClock.elapsedRealtime() - sessionStartUptimeMs).coerceAtLeast(0L)
         } else {
@@ -466,67 +697,155 @@ class WebVnGameActivity : ComponentActivity() {
         val coverBytes = bestCoverJpeg.get()
         val appRef = app
         val appCtx = applicationContext
+        val stageAtExit = occupancyTracker.stage
 
-        if (shouldRelease && game != null && sessionId != null) {
-            appRef.fastGameStorageManager.markSessionPendingSync(game.gameDirPath, sessionId)
-        }
-
-        return appRef.appIoScope.launch {
-            try {
-                runCatching { bridge?.close() }
-                if (game != null && durationMs > 0L) {
-                    runCatching {
-                        appRef.repository.recordSession(
-                            gameId = game.id,
-                            durationMs = durationMs,
-                            exitCode = 0,
-                            diagnosisTitle = null,
-                        )
-                    }
-                }
-                if (game != null && coverBytes != null) {
-                    runCatching { appRef.repository.saveAutoExitCover(game.gameDirPath, coverBytes) }
-                }
-                if (shouldRelease && game != null && sessionId != null) {
-                    val syncRes = runCatching {
-                        appRef.fastGameStorageManager.syncModifiedFilesBackToExternal(
-                            externalDirPath = game.gameDirPath,
-                            sessionId = sessionId,
-                        )
-                    }.getOrElse { Result.failure(it) }
-                    syncRes.onSuccess { sync ->
-                        val notice = when {
-                            sync.conflicts.isNotEmpty() ->
-                                "《${game.title}》检测到 ${sync.conflicts.size} 处双端存档冲突，已保留双份，请前往详情页选择保留版本"
-                            sync.skippedLargeFiles.isNotEmpty() ->
-                                "《${game.title}》有 ${sync.skippedLargeFiles.size} 个大存档未自动回写，请前往详情页处理"
-                            else -> null
-                        }
-                        if (notice != null) {
-                            appRef.emitFastStorageNotice(notice)
-                            withContext(Dispatchers.Main) {
-                                Toast.makeText(appCtx, notice, Toast.LENGTH_LONG).show()
+        val job: Job? = when (stageAtExit) {
+            SessionOccupancyStage.STARTED -> {
+                occupancyTracker.beginStartedExitCleanup(
+                    scope = appRef.appIoScope,
+                    markPendingSync = { token ->
+                        appRef.fastGameStorageManager.markSessionPendingSync(token.dirPath, token.sessionId)
+                    },
+                    syncAndReleaseAction = { token ->
+                        try {
+                            val bridgeCloseErr = runCatching { bridge?.close() }.exceptionOrNull()
+                            if (bridgeCloseErr != null) {
+                                val errMsg = "网页存档落盘失败：${bridgeCloseErr.message ?: "请检查可用空间"}"
+                                if (runtimeFailureMessage == null) runtimeFailureMessage = errMsg
+                                appendWebLog("ERROR BridgeCloseFailed: ${bridgeCloseErr.message}")
+                                appRef.emitFastStorageNotice("《${game?.title ?: "网页作品"}》$errMsg")
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(appCtx, errMsg, Toast.LENGTH_LONG).show()
+                                }
                             }
+                            recordAndEnqueueExitTelemetry(
+                                appRef = appRef,
+                                game = game,
+                                anchor = anchorSnap,
+                                durationMs = durationMs,
+                                exitCanvas = exitCanvas,
+                            )
+                            if (game != null && coverBytes != null) {
+                                runCatching { appRef.repository.saveAutoExitCover(game.gameDirPath, coverBytes) }
+                            }
+                            val syncRes = runCatching {
+                                appRef.fastGameStorageManager.syncModifiedFilesBackToExternal(
+                                    externalDirPath = token.dirPath,
+                                    sessionId = token.sessionId,
+                                )
+                            }.getOrElse { Result.failure(it) }
+                            syncRes.onSuccess { sync ->
+                                val notice = when {
+                                    sync.conflicts.isNotEmpty() ->
+                                        "《${game?.title ?: "作品"}》检测到 ${sync.conflicts.size} 处双端存档冲突，已保留双份，请前往详情页选择保留版本"
+                                    sync.skippedLargeFiles.isNotEmpty() ->
+                                        "《${game?.title ?: "作品"}》有 ${sync.skippedLargeFiles.size} 个大存档未自动回写，请前往详情页处理"
+                                    else -> null
+                                }
+                                if (notice != null) {
+                                    appRef.emitFastStorageNotice(notice)
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(appCtx, notice, Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }.onFailure { err ->
+                                val notice = "《${game?.title ?: "作品"}》存档回写失败，已保留高速副本：${err.message ?: "请前往详情页重试"}"
+                                appRef.emitFastStorageNotice(notice)
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(appCtx, notice, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        } finally {
+                            appRef.repository.releaseSessionOccupancy(token.dirPath, token.sessionId)
                         }
-                    }.onFailure { err ->
-                        val notice = "《${game.title}》存档回写失败，已保留高速副本：${err.message ?: "请前往详情页重试"}"
-                        appRef.emitFastStorageNotice(notice)
-                        withContext(Dispatchers.Main) {
-                            Toast.makeText(appCtx, notice, Toast.LENGTH_LONG).show()
+                    },
+                )
+            }
+
+            SessionOccupancyStage.ACQUIRED_PRELAUNCH -> {
+                occupancyTracker.abortIfPrelaunchAsync(appRef.appIoScope) { token ->
+                    runCatching { bridge?.close() }
+                    recordAndEnqueueExitTelemetry(
+                        appRef = appRef,
+                        game = game,
+                        anchor = anchorSnap,
+                        durationMs = durationMs,
+                        exitCanvas = exitCanvas,
+                    )
+                    appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+                }
+            }
+
+            SessionOccupancyStage.UNOCCUPIED,
+            SessionOccupancyStage.CLEANING_OR_CLEANED,
+            -> {
+                appRef.appIoScope.launch {
+                    withContext(NonCancellable) {
+                        runCatching { bridge?.close() }
+                        if (game != null && (loadFailureCode != null || runtimeFailureMessage != null || durationMs > 0L)) {
+                            recordAndEnqueueExitTelemetry(
+                                appRef = appRef,
+                                game = game,
+                                anchor = anchorSnap,
+                                durationMs = durationMs,
+                                exitCanvas = exitCanvas,
+                            )
                         }
                     }
-                }
-            } finally {
-                if (shouldRelease && game != null && sessionId != null) {
-                    appRef.repository.releaseSessionOccupancy(game.gameDirPath, sessionId)
                 }
             }
         }
+        finalizeJobRef.set(job)
+        return job
+    }
+
+    private suspend fun recordAndEnqueueExitTelemetry(
+        appRef: ShioriBoxApplication,
+        game: GameEntryEntity?,
+        anchor: SessionTelemetryAnchor?,
+        durationMs: Long,
+        exitCanvas: CanvasFrameSnapshot?,
+    ) {
+        val exitInfo = classifyWebSessionExit(
+            loadFailureCode = loadFailureCode,
+            runtimeFailureMessage = runtimeFailureMessage,
+            fatalScriptError = fatalScriptError,
+            pageLoadedOnce = pageLoadedOnce,
+            userRequestedExit = userRequestedExit,
+            switchTrackExit = switchTrackExit,
+        )
+        if (game != null && (durationMs > 0L || exitInfo.exitCode != 0)) {
+            runCatching {
+                appRef.repository.recordSession(
+                    gameId = game.id,
+                    durationMs = durationMs,
+                    exitCode = exitInfo.exitCode,
+                    diagnosisTitle = exitInfo.diagnosisTitle,
+                )
+            }
+        }
+        val outcome = VnSessionOutcome(
+            sessionId = sessionId,
+            exitCode = exitInfo.exitCode,
+            durationMs = durationMs,
+            logFile = null,
+            rawLogSnippet = buildWebLogSnippet(),
+            findings = emptyList(),
+            stopReason = exitInfo.stopReason,
+            lastCanvasSnapshot = exitCanvas,
+            userStopped = exitInfo.userStopped,
+        )
+        appRef.telemetryCoordinator.enqueueSessionExitAsync(
+            game = game,
+            outcome = outcome,
+            anchor = anchor,
+        )
     }
 
     override fun onResume() {
         super.onResume()
         enterImmersiveMode()
+        webView?.updateGestureConfig(app.preferences.settings.value.gestureConfig)
         webView?.onResume()
     }
 
@@ -553,17 +872,48 @@ class WebVnGameActivity : ComponentActivity() {
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     }
 
+    private class WebManualReportSession(
+        override val sessionId: String,
+        private val durationMs: Long,
+        private val webSummary: String,
+        private val canvasSnapshot: CanvasFrameSnapshot?,
+    ) : ActiveVnSession {
+        override fun sendMouseClick(x: Int, y: Int, rightButton: Boolean) = Unit
+        override fun sendMouseScroll(up: Boolean) = Unit
+        override fun setCtrlHeld(held: Boolean) = Unit
+        override fun sendKeyTap(xKeySym: Int) = Unit
+        override fun stopGracefully(reason: String) = Unit
+        override fun captureLiveSnapshotReadOnly(includeCanvas: Boolean): LiveSessionSnapshot =
+            LiveSessionSnapshot(
+                sessionId = sessionId,
+                capturedAtEpochMs = System.currentTimeMillis(),
+                durationMs = durationMs,
+                x11WindowTree = webSummary,
+                threadSnapshot = "",
+                canvasSnapshot = if (includeCanvas) canvasSnapshot else null,
+            )
+    }
+
     companion object {
         private const val EXTRA_GAME_ID = "extra_game_id"
+        private const val MAX_WEB_LOG_LINES = 60
 
         fun createIntent(context: Context, gameId: String): Intent =
             Intent(context, WebVnGameActivity::class.java).putExtra(EXTRA_GAME_ID, gameId)
 
-        private fun captureWebViewCoverJpeg(view: WebView?): ByteArray? {
+        internal fun isUsableCoverSnapshot(snap: CanvasFrameSnapshot?): Boolean {
+            if (snap == null || snap.jpegBytes?.isNotEmpty() != true) return false
+            if (snap.blackRatio >= 0f && snap.blackRatio >= 0.85f) return false
+            if (snap.meanLuma >= 0f && snap.meanLuma <= 10f) return false
+            return true
+        }
+
+        private fun captureWebViewCanvasSnapshot(view: WebView?): CanvasFrameSnapshot? {
             if (view == null || view.width <= 0 || view.height <= 0) return null
+            val startNs = System.nanoTime()
             return runCatching {
                 val targetW = 640
-                val targetH = 400 // 16:10 装帧封面比例
+                val targetH = 400
                 val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
                 try {
                     val canvas = Canvas(bmp)
@@ -576,31 +926,160 @@ class WebVnGameActivity : ComponentActivity() {
                     canvas.scale(scale, scale)
                     view.draw(canvas)
 
-                    // 采样检测非纯黑帧，避免把黑屏载入图存成封面
-                    var brightSamples = 0
+                    var darkSamples = 0
                     var totalSamples = 0
+                    var lumaSum = 0L
                     val stepX = targetW / 16
                     val stepY = targetH / 10
                     for (y in stepY / 2 until targetH step stepY) {
                         for (x in stepX / 2 until targetW step stepX) {
                             val px = bmp.getPixel(x, y)
                             val luma = (AndroidColor.red(px) * 299 + AndroidColor.green(px) * 587 + AndroidColor.blue(px) * 114) / 1000
-                            if (luma > 14) brightSamples++
+                            if (luma <= 14) darkSamples++
+                            lumaSum += luma
                             totalSamples++
                         }
                     }
-                    if (totalSamples == 0 || brightSamples.toFloat() / totalSamples < 0.15f) {
-                        return@runCatching null
-                    }
-
-                    ByteArrayOutputStream().use { out ->
+                    val blackRatio = if (totalSamples > 0) darkSamples.toFloat() / totalSamples else -1f
+                    val meanLuma = if (totalSamples > 0) lumaSum.toFloat() / totalSamples else -1f
+                    val jpegBytes = ByteArrayOutputStream().use { out ->
                         bmp.compress(Bitmap.CompressFormat.JPEG, 86, out)
                         out.toByteArray()
                     }
+                    val captureMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+                    CanvasFrameSnapshot(
+                        jpegBytes = jpegBytes,
+                        width = targetW,
+                        height = targetH,
+                        source = "webview",
+                        blackRatio = blackRatio,
+                        meanLuma = meanLuma,
+                        captureMs = captureMs,
+                    )
                 } finally {
                     bmp.recycle()
                 }
             }.getOrNull()
+        }
+    }
+}
+
+/**
+ * WebView wrapper applying [TouchGestureConfig] (two-finger right-click/Escape menu,
+ * two-finger vertical wheel backlog scroll, single-finger tap debounce) while leaving
+ * single-finger slider drags and native HTML `<input>` / `<textarea>` typing completely intact.
+ */
+@SuppressLint("ViewConstructor")
+internal class GestureAwareVnWebView(context: Context) : WebView(context) {
+    private val density = resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+    private val gestureFilter = WebVnTouchGestureFilter(density)
+    @Volatile
+    private var editableInputActive: Boolean = false
+
+    fun updateGestureConfig(config: TouchGestureConfig) {
+        gestureFilter.updateConfig(config)
+    }
+
+    fun onImeDismissed() {
+        editableInputActive = false
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val conn = super.onCreateInputConnection(outAttrs)
+        editableInputActive = conn != null && outAttrs.inputType != InputType.TYPE_NULL
+        return conn
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                when (gestureFilter.onDown(event.x, event.y, event.eventTime, editableInputActive)) {
+                    WebVnTouchGestureFilter.Action.ForwardToWebView -> super.onTouchEvent(event)
+                    else -> true
+                }
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val midX = if (event.pointerCount >= 2) WebVnTouchGestureFilter.midX(event) else event.x
+                val midY = if (event.pointerCount >= 2) WebVnTouchGestureFilter.midY(event) else event.y
+                when (gestureFilter.onPointerDown(event.pointerCount, midX, midY)) {
+                    WebVnTouchGestureFilter.Action.CancelWebViewAndConsume -> {
+                        val cancel = MotionEvent.obtain(event).apply { action = MotionEvent.ACTION_CANCEL }
+                        try {
+                            super.onTouchEvent(cancel)
+                        } finally {
+                            cancel.recycle()
+                        }
+                        true
+                    }
+                    else -> true
+                }
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount == 2) {
+                    val actions = gestureFilter.onMoveTwoFinger(
+                        WebVnTouchGestureFilter.midX(event),
+                        WebVnTouchGestureFilter.midY(event),
+                    )
+                    actions.forEach { action ->
+                        if (action is WebVnTouchGestureFilter.Action.TriggerWheelScroll) {
+                            evaluateJavascript(
+                                WebVnTouchGestureFilter.buildWheelScrollJs(
+                                    scrollUp = action.scrollUp,
+                                    viewX = action.viewX,
+                                    viewY = action.viewY,
+                                    density = density,
+                                ),
+                                null,
+                            )
+                        }
+                    }
+                    true
+                } else if (event.pointerCount == 1) {
+                    when (gestureFilter.onMoveSingle(event.x, event.y)) {
+                        WebVnTouchGestureFilter.Action.ForwardToWebView -> super.onTouchEvent(event)
+                        else -> true
+                    }
+                } else {
+                    true
+                }
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                when (gestureFilter.onPointerUp(event.pointerCount)) {
+                    WebVnTouchGestureFilter.Action.ForwardToWebView -> super.onTouchEvent(event)
+                    else -> true
+                }
+            }
+
+            MotionEvent.ACTION_UP -> {
+                when (val action = gestureFilter.onUp(event.x, event.y, event.eventTime)) {
+                    WebVnTouchGestureFilter.Action.ForwardToWebView -> super.onTouchEvent(event)
+                    is WebVnTouchGestureFilter.Action.TriggerContextMenuOrEscape -> {
+                        evaluateJavascript(
+                            WebVnTouchGestureFilter.buildContextMenuOrEscapeJs(
+                                viewX = action.viewX,
+                                viewY = action.viewY,
+                                density = density,
+                            ),
+                            null,
+                        )
+                        true
+                    }
+                    else -> true
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                when (gestureFilter.onCancel()) {
+                    WebVnTouchGestureFilter.Action.ForwardToWebView -> super.onTouchEvent(event)
+                    else -> true
+                }
+            }
+
+            else -> super.onTouchEvent(event)
         }
     }
 }
@@ -614,9 +1093,10 @@ private fun WebVnGameScreen(
     canFallbackToWindows: Boolean,
     readyForWebView: Boolean,
     ctrlLocked: Boolean,
+    gestureConfig: TouchGestureConfig,
     initialCapsuleExpanded: Boolean,
     telemetryActive: Boolean,
-    onWebViewCreated: (WebView) -> Unit,
+    onWebViewCreated: (GestureAwareVnWebView) -> Unit,
     onToggleCtrlLock: () -> Unit,
     onBacklog: () -> Unit,
     onToggleSoftKeyboard: () -> Unit,
@@ -652,12 +1132,16 @@ private fun WebVnGameScreen(
         if (readyForWebView && errorMessage == null) {
             AndroidView(
                 factory = { ctx ->
-                    WebView(ctx).apply {
+                    GestureAwareVnWebView(ctx).apply {
                         layoutParams = ViewGroup.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT,
                         )
+                        updateGestureConfig(gestureConfig)
                     }.also(onWebViewCreated)
+                },
+                update = { view ->
+                    view.updateGestureConfig(gestureConfig)
                 },
                 modifier = Modifier.fillMaxSize(),
             )

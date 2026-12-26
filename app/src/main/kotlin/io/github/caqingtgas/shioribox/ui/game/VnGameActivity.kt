@@ -64,8 +64,10 @@ import io.github.caqingtgas.shioribox.runtime.VnDirectTouchView
 import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
 import io.github.caqingtgas.shioribox.ui.TopDestination
 import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -79,16 +81,15 @@ class VnGameActivity : ComponentActivity() {
     private val app by lazy { application as ShioriBoxApplication }
     private val activeSessionRef = AtomicReference<ActiveVnSession?>(null)
     private val activityClosed = AtomicBoolean(false)
+    private val exitingForSwitch = AtomicBoolean(false)
     private var touchView: VnDirectTouchView? = null
     private var currentGame: GameEntryEntity? = null
     @Volatile
     private var sessionAnchor: SessionTelemetryAnchor? = null
-    @Volatile
-    private var activeOccupancyDir: String? = null
-    @Volatile
-    private var activeOccupancySessionId: String? = null
+    private val occupancyTrackerRef = AtomicReference(SessionOccupancyTracker())
     private val bestCoverFrameJpeg = AtomicReference<ByteArray?>(null)
     private val launchInProgress = AtomicBoolean(false)
+    private val repairInProgress = AtomicBoolean(false)
     private val manualReportInFlight = AtomicBoolean(false)
 
     private val isLaunchingState = mutableStateOf(true)
@@ -190,10 +191,7 @@ class VnGameActivity : ComponentActivity() {
                     onToggleSoftKeyboard = { showSoftKeyboard() },
                     onOpenChineseRelay = { chineseRelayTextState.value = "" },
                     onCopyChineseRelay = { text ->
-                        copyTextToClipboard(text)
-                        chineseRelayTextState.value = null
-                        enterImmersiveMode()
-                        Toast.makeText(this@VnGameActivity, "已复制到剪贴板，可在作品输入框中粘贴", Toast.LENGTH_SHORT).show()
+                        sendChineseRelayText(text)
                     },
                     onDismissChineseRelay = {
                         chineseRelayTextState.value = null
@@ -217,9 +215,10 @@ class VnGameActivity : ComponentActivity() {
     private fun launchGameById(gameId: String, view: VnDirectTouchView) {
         if (!launchInProgress.compareAndSet(false, true)) return
         lifecycleScope.launch {
-            var ownedDir: String? = null
-            var ownedSessionId: String? = null
-            var handoffToMonitor = false
+            val tracker = SessionOccupancyTracker()
+            occupancyTrackerRef.set(tracker)
+            val appRef = app
+            val appCtx = applicationContext
             try {
                 isLaunchingState.value = true
                 launchErrorState.value = null
@@ -227,7 +226,7 @@ class VnGameActivity : ComponentActivity() {
                 bestCoverFrameJpeg.set(null)
                 launchBannerState.value = "正在校验运行环境…"
 
-                val game = app.repository.getGame(gameId)
+                val game = appRef.repository.getGame(gameId)
                 if (game == null) {
                     Toast.makeText(this@VnGameActivity, "未找到作品记录", Toast.LENGTH_SHORT).show()
                     finish()
@@ -243,35 +242,36 @@ class VnGameActivity : ComponentActivity() {
                     runCatching {
                         if (activityClosed.get()) return@runCatching null
                         val sessionId = UUID.randomUUID().toString()
-                        val acquired = app.repository.acquireSessionOccupancy(game.gameDirPath, sessionId)
+                        val acquired = appRef.repository.acquireSessionOccupancy(game.gameDirPath, sessionId)
                         if (!acquired) {
-                            val stateErr = app.fastGameStorageManager.getStateForDir(game.gameDirPath)?.lastSyncErrorZh
+                            val stateErr = appRef.fastGameStorageManager.getStateForDir(game.gameDirPath)?.lastSyncErrorZh
                             error(stateErr ?: "该作品正在同步或存在待处理的存档冲突，请先返回详情页处理")
                         }
-                        ownedDir = game.gameDirPath
-                        ownedSessionId = sessionId
-                        activeOccupancyDir = game.gameDirPath
-                        activeOccupancySessionId = sessionId
+                        check(tracker.markAcquired(game.gameDirPath, sessionId)) { "会话状态异常" }
+
+                        if (activityClosed.get()) {
+                            tracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                                appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+                            }
+                            return@runCatching null
+                        }
 
                         val webCapable = runCatching {
-                            app.repository.probeWebGame(game).canRunInNativeWebView
+                            appRef.repository.probeWebGame(game).canRunInNativeWebView
                         }.getOrDefault(false)
                         runOnUiThread { canSwitchToWebState.value = webCapable }
 
-                        val frozenAnchor = app.telemetryCoordinator.captureSessionAnchor(game)
+                        val frozenAnchor = appRef.telemetryCoordinator.captureSessionAnchor(game)
                         sessionAnchor = frozenAnchor
 
-                        val verbose = app.preferences.settings.value.verboseDiagnostics
-                        val request = app.repository.buildLaunchRequest(
+                        val verbose = appRef.preferences.settings.value.verboseDiagnostics
+                        val request = appRef.repository.buildLaunchRequest(
                             entity = game,
                             verboseDiagnostics = verbose,
                             activeSessionId = sessionId,
                         )
-                        val appRef = app
-                        val appCtx = applicationContext
-                        val exitSyncStarted = AtomicBoolean(false)
 
-                        val started = app.launchOrchestrator.startSession(
+                        val started = appRef.launchOrchestrator.startSession(
                             request = request,
                             surfaceHost = view,
                             onLogLine = { line ->
@@ -303,14 +303,17 @@ class VnGameActivity : ComponentActivity() {
                                 runOnUiThread { launchBannerState.value = stage }
                             },
                             onFinished = { outcome ->
-                                if (exitSyncStarted.compareAndSet(false, true)) {
-                                    appRef.fastGameStorageManager.markSessionPendingSync(game.gameDirPath, sessionId)
-                                    val coverAtExit = outcome.lastCanvasSnapshot
-                                        ?.takeIf(::isUsableCoverFrame)
-                                        ?.jpegBytes
-                                        ?: bestCoverFrameJpeg.get()
+                                val coverAtExit = outcome.lastCanvasSnapshot
+                                    ?.takeIf(::isUsableCoverFrame)
+                                    ?.jpegBytes
+                                    ?: bestCoverFrameJpeg.get()
 
-                                    appRef.appIoScope.launch {
+                                tracker.beginStartedExitCleanup(
+                                    scope = appRef.appIoScope,
+                                    markPendingSync = { token ->
+                                        appRef.fastGameStorageManager.markSessionPendingSync(token.dirPath, token.sessionId)
+                                    },
+                                    syncAndReleaseAction = { token ->
                                         try {
                                             if (coverAtExit != null) {
                                                 runCatching {
@@ -319,8 +322,8 @@ class VnGameActivity : ComponentActivity() {
                                             }
                                             val syncResult = runCatching {
                                                 appRef.fastGameStorageManager.syncModifiedFilesBackToExternal(
-                                                    externalDirPath = game.gameDirPath,
-                                                    sessionId = sessionId,
+                                                    externalDirPath = token.dirPath,
+                                                    sessionId = token.sessionId,
                                                 )
                                             }.getOrElse { Result.failure(it) }
                                             syncResult.onSuccess { sync ->
@@ -345,14 +348,10 @@ class VnGameActivity : ComponentActivity() {
                                                 }
                                             }
                                         } finally {
-                                            if (activeOccupancySessionId == sessionId) {
-                                                activeOccupancySessionId = null
-                                                activeOccupancyDir = null
-                                            }
-                                            appRef.repository.releaseSessionOccupancy(game.gameDirPath, sessionId)
+                                            appRef.repository.releaseSessionOccupancy(token.dirPath, token.sessionId)
                                         }
-                                    }
-                                }
+                                    },
+                                )
 
                                 runOnUiThread {
                                     activeSessionRef.set(null)
@@ -360,29 +359,28 @@ class VnGameActivity : ComponentActivity() {
                                     ctrlLockedState.value = false
                                     isLaunchingState.value = false
 
-                                    app.repository.recordSessionAsync(
+                                    val (recordedExitCode, recordedDiagnosisTitle) = resolveRecordedSessionExit(outcome)
+                                    appRef.repository.recordSessionAsync(
                                         gameId = game.id,
                                         durationMs = outcome.durationMs,
-                                        exitCode = outcome.exitCode,
-                                        diagnosisTitle = outcome.findings.firstOrNull()?.titleZh,
+                                        exitCode = recordedExitCode,
+                                        diagnosisTitle = recordedDiagnosisTitle,
                                     )
-                                    app.telemetryCoordinator.enqueueSessionExitAsync(
+                                    appRef.telemetryCoordinator.enqueueSessionExitAsync(
                                         game = game,
                                         outcome = outcome,
                                         anchor = frozenAnchor,
                                     )
 
-                                    val userStopped = outcome.stopReason != "PROCESS_EXITED"
-                                    val abnormal = outcome.exitCode != 0 || outcome.findings.isNotEmpty()
-                                    if (!userStopped && abnormal && outcome.findings.isNotEmpty()) {
+                                    if (shouldShowCrashDoctor(outcome)) {
                                         crashOutcomeState.value = outcome
-                                    } else if (!isFinishing && !isDestroyed) {
+                                    } else if (!exitingForSwitch.get() && !isFinishing && !isDestroyed) {
                                         finish()
                                     }
                                 }
                             },
                         )
-                        handoffToMonitor = true
+                        tracker.markStarted()
                         if (activityClosed.get()) {
                             started.stopGracefully("ACTIVITY_CLOSED_EARLY")
                             return@runCatching null
@@ -393,21 +391,19 @@ class VnGameActivity : ComponentActivity() {
                             activeSessionRef.getAndSet(null)?.stopGracefully("ACTIVITY_CLOSED_EARLY")
                             return@runCatching null
                         }
-                        runCatching { app.hotfixRulesSyncer.markGamePrepareHealthy(launchRulesVersion) }
+                        runCatching { appRef.hotfixRulesSyncer.markGamePrepareHealthy(launchRulesVersion) }
                         started
                     }
                 }.getOrElse { err ->
-                    runCatching { app.hotfixRulesSyncer.recordGamePrepareCrash(launchRulesVersion) }
-                    if (!handoffToMonitor && ownedDir != null && ownedSessionId != null) {
-                        val releaseDir = ownedDir!!
-                        val releaseId = ownedSessionId!!
-                        withContext(Dispatchers.IO) {
-                            app.repository.releaseSessionOccupancy(releaseDir, releaseId)
+                    if (err is CancellationException) {
+                        tracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                            appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
                         }
-                        if (activeOccupancySessionId == releaseId) {
-                            activeOccupancySessionId = null
-                            activeOccupancyDir = null
-                        }
+                        throw err
+                    }
+                    runCatching { appRef.hotfixRulesSyncer.recordGamePrepareCrash(launchRulesVersion) }
+                    tracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                        appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
                     }
                     if (!activityClosed.get()) {
                         isLaunchingState.value = false
@@ -417,12 +413,8 @@ class VnGameActivity : ComponentActivity() {
                 }
 
                 if (session == null || activityClosed.get()) {
-                    if (!handoffToMonitor && ownedDir != null && ownedSessionId != null) {
-                        val releaseDir = ownedDir!!
-                        val releaseId = ownedSessionId!!
-                        withContext(Dispatchers.IO) {
-                            app.repository.releaseSessionOccupancy(releaseDir, releaseId)
-                        }
+                    tracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                        appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
                     }
                     return@launch
                 }
@@ -431,6 +423,13 @@ class VnGameActivity : ComponentActivity() {
                 view.setAutoFitActiveWindow(autoFitWindowState.value)
                 view.postDelayed({ isLaunchingState.value = false }, 45_000L)
             } finally {
+                if (tracker.stage == SessionOccupancyStage.ACQUIRED_PRELAUNCH) {
+                    withContext(NonCancellable) {
+                        tracker.abortIfPrelaunchAndJoin(appRef.appIoScope) { token ->
+                            appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+                        }
+                    }
+                }
                 launchInProgress.set(false)
             }
         }
@@ -512,10 +511,16 @@ class VnGameActivity : ComponentActivity() {
                 return
             }
             RepairActionType.SWITCH_TRACK_WEBVIEW -> {
+                if (!repairInProgress.compareAndSet(false, true)) return
                 lifecycleScope.launch {
-                    app.repository.applyRepairAction(gameId, action)
-                    startActivity(WebVnGameActivity.createIntent(this@VnGameActivity, gameId))
-                    finish()
+                    try {
+                        app.repository.applyRepairAction(gameId, action)
+                        occupancyTrackerRef.get().awaitCleanup()
+                        startActivity(WebVnGameActivity.createIntent(this@VnGameActivity, gameId))
+                        finish()
+                    } finally {
+                        repairInProgress.set(false)
+                    }
                 }
                 return
             }
@@ -529,11 +534,17 @@ class VnGameActivity : ComponentActivity() {
             RepairActionType.SWITCH_RENDERER_WINED3D,
             RepairActionType.SWITCH_DRIVER_SYSTEM,
             RepairActionType.SWITCH_WINE_WOW64_BOX64 -> {
+                if (!repairInProgress.compareAndSet(false, true)) return
                 lifecycleScope.launch {
-                    app.repository.applyRepairAction(gameId, action)
-                    val view = touchView ?: return@launch
-                    crashOutcomeState.value = null
-                    launchGameById(gameId, view)
+                    try {
+                        app.repository.applyRepairAction(gameId, action)
+                        occupancyTrackerRef.get().awaitCleanup()
+                        val view = touchView ?: return@launch
+                        crashOutcomeState.value = null
+                        launchGameById(gameId, view)
+                    } finally {
+                        repairInProgress.set(false)
+                    }
                 }
             }
         }
@@ -613,9 +624,24 @@ class VnGameActivity : ComponentActivity() {
 
     private fun handleNonAsciiImeText(text: String) {
         if (text.isBlank()) return
+        val delivered = runCatching { activeSessionRef.get()?.sendUnicodeText(text) == true }.getOrDefault(false)
+        if (delivered) return
         copyTextToClipboard(text)
         chineseRelayTextState.value = text
-        Toast.makeText(this, "中文已同步至剪贴板，可在作品输入框中粘贴", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "直输暂未接受，已复制到剪贴板，可在作品输入框内粘贴", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun sendChineseRelayText(text: String) {
+        if (text.isBlank()) return
+        val delivered = runCatching { activeSessionRef.get()?.sendUnicodeText(text) == true }.getOrDefault(false)
+        chineseRelayTextState.value = null
+        enterImmersiveMode()
+        if (delivered) {
+            Toast.makeText(this, "已发送中文文本到作品", Toast.LENGTH_SHORT).show()
+        } else {
+            copyTextToClipboard(text)
+            Toast.makeText(this, "当前窗口暂未接受直输，已复制到剪贴板，可在输入框内粘贴", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun copyTextToClipboard(text: String) {
@@ -637,8 +663,10 @@ class VnGameActivity : ComponentActivity() {
     }
 
     private fun stopAndFinish(launchAfter: Intent? = null) {
+        if (launchAfter != null && !exitingForSwitch.compareAndSet(false, true)) return
         activityClosed.set(true)
         val s = activeSessionRef.getAndSet(null)
+        val tracker = occupancyTrackerRef.get()
         val v = touchView
         if (v != null && bestCoverFrameJpeg.get() == null) {
             val snap = runCatching { v.captureCanvasSnapshot(640, 120L) }.getOrNull()
@@ -652,24 +680,32 @@ class VnGameActivity : ComponentActivity() {
         touchView?.attachSession(null)
         if (launchAfter != null) {
             val appRef = app
-            val dir = activeOccupancyDir
-            val occId = activeOccupancySessionId
-            Thread({
-                runCatching { s?.stopGracefully("SWITCH_TRACK_EXIT") }
-                // Wait briefly for monitor exit job to release directory occupancy before opening WebView pod
-                if (dir != null && occId != null) {
-                    val deadline = System.currentTimeMillis() + 5_000L
-                    while (System.currentTimeMillis() < deadline && appRef.fastGameStorageManager.isBusyForDir(dir)) {
-                        Thread.sleep(60L)
+            appRef.appIoScope.launch {
+                withContext(NonCancellable) {
+                    if (s != null) {
+                        runCatching { s.stopGracefully("SWITCH_TRACK_EXIT") }
+                    } else {
+                        tracker.abortIfPrelaunchAsync(appRef.appIoScope) { token ->
+                            appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+                        }
+                    }
+                    tracker.awaitCleanup()
+                }
+                withContext(Dispatchers.Main) {
+                    if (!isDestroyed) {
+                        runCatching { startActivity(launchAfter) }
+                        finish()
                     }
                 }
-                runOnUiThread {
-                    runCatching { startActivity(launchAfter) }
-                    finish()
-                }
-            }, "shioribox-switch-track").apply { isDaemon = true }.start()
+            }
         } else {
-            stopSessionAsync(s, "USER_SAFE_EXIT")
+            if (s != null) {
+                stopSessionAsync(s, "USER_SAFE_EXIT")
+            } else {
+                tracker.abortIfPrelaunchAsync(app.appIoScope) { token ->
+                    app.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+                }
+            }
             finish()
         }
     }
@@ -688,11 +724,18 @@ class VnGameActivity : ComponentActivity() {
     override fun onDestroy() {
         activityClosed.set(true)
         val s = activeSessionRef.getAndSet(null)
+        val tracker = occupancyTrackerRef.get()
         touchView?.setOnCtrlStateChangedListener(null)
         touchView?.setOnFirstWindowMappedListener(null)
         touchView?.setOnImeDismissedListener(null)
         touchView?.setOnNonAsciiTextListener(null)
-        stopSessionAsync(s, "ACTIVITY_DESTROY")
+        if (s != null) {
+            stopSessionAsync(s, "ACTIVITY_DESTROY")
+        } else {
+            tracker.abortIfPrelaunchAsync(app.appIoScope) { token ->
+                app.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
+            }
+        }
         super.onDestroy()
     }
 
