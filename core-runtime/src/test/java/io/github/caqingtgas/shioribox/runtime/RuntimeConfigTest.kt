@@ -56,10 +56,10 @@ class RuntimeConfigTest {
         assertTrue(config.directTouchEnabled)
         assertTrue(config.twoFingerTapRightClick)
         assertTrue(config.twoFingerVerticalScroll)
-        assertTrue(config.longPressCtrlSkip)
+        assertFalse(config.longPressCtrlSkip)
         assertFalse(config.precisionTrackpadMode)
         assertTrue(config.autoFitActiveWindow)
-        assertEquals(450L, config.longPressThresholdMs)
+        assertEquals(600L, config.longPressThresholdMs)
     }
 
     @Test
@@ -425,10 +425,10 @@ class RuntimeConfigTest {
         val logs = tempFolder.newFolder("logs")
         val cacheDir = File(imageFs, "usr/var/cache/dxvk")
         assertEquals("D:\\imagefs\\usr\\var\\cache\\dxvk",
-            ShioriLaunchOrchestrator.prepareDxvkStateCachePath(imageFs, external, logs))
+            LaunchEnvironmentBuilder.prepareDxvkStateCachePath(imageFs, external, logs))
         assertTrue(cacheDir.isDirectory)
         assertEquals("Z:" + cacheDir.absolutePath.replace('/', '\\'),
-            ShioriLaunchOrchestrator.prepareDxvkStateCachePath(imageFs, null, logs))
+            LaunchEnvironmentBuilder.prepareDxvkStateCachePath(imageFs, null, logs))
     }
 
     @Test
@@ -440,14 +440,14 @@ class RuntimeConfigTest {
         val varDir = File(usr, "var")
         Files.createSymbolicLink(varDir.toPath(), outside.toPath())
 
-        assertNull(ShioriLaunchOrchestrator.prepareDxvkStateCachePath(imageFs, null, logs))
+        assertNull(LaunchEnvironmentBuilder.prepareDxvkStateCachePath(imageFs, null, logs))
         assertFalse(File(outside, "cache").exists())
         Files.delete(varDir.toPath())
 
         val parent = File(varDir, "cache").apply { mkdirs() }
         val cacheDir = File(parent, "dxvk")
         Files.createSymbolicLink(cacheDir.toPath(), outside.toPath())
-        assertNull(ShioriLaunchOrchestrator.prepareDxvkStateCachePath(imageFs, null, logs))
+        assertNull(LaunchEnvironmentBuilder.prepareDxvkStateCachePath(imageFs, null, logs))
         assertTrue(Files.isSymbolicLink(cacheDir.toPath()))
         assertTrue("Skipping DXVK_STATE_CACHE_PATH" in File(logs, LauncherLogger.LOG_FILENAME).readText())
     }
@@ -460,10 +460,10 @@ class RuntimeConfigTest {
         Files.createSymbolicLink(File(component, "linked-directory").toPath(), outside.toPath())
         Files.createSymbolicLink(File(component, "ddraw.dll").toPath(), externalDll.toPath())
 
-        assertNull(ShioriLaunchOrchestrator.findRegularFile(component, "ddraw.dll"))
+        assertNull(findFileInDir(component, "ddraw.dll"))
         val realDir = File(component, "real-directory").apply { mkdir() }
         val localDll = File(realDir, "DDRAW.DLL").apply { writeText("local") }
-        assertEquals(localDll, ShioriLaunchOrchestrator.findRegularFile(component, "ddraw.dll"))
+        assertEquals(localDll, findFileInDir(component, "ddraw.dll"))
     }
 
     @Test
@@ -673,7 +673,7 @@ class RuntimeConfigTest {
             File(dir, "d3d11.dll").writeText("32-bit d3d11")
         }
         val prefix = tempFolder.newFolder("prefix")
-        val staged = ShioriLaunchOrchestrator.stageDxvkFromDirectory(
+        val staged = RendererDeployment.stageDxvkFromDirectory(
             packageDir, prefix, File(prefix, ".wine/drive_c/windows/syswow64"), File(prefix, ".wine/drive_c/windows/system32"),
         )
         assertEquals(setOf("d3d11.dll", "dxgi.dll"), staged.stagedX64Dlls)
@@ -777,7 +777,7 @@ class RuntimeConfigTest {
         )
         val expected = listOf("--no-sandbox", "--disable-gpu", "--disable-gpu-compositing", "--disable-gpu-sandbox")
         fun args(r: VnLaunchRequest) =
-            ShioriLaunchOrchestrator.chromiumSoftwareLaunchArgs(r, r.executableFile.parentFile!!)
+            LaunchEnvironmentBuilder.chromiumSoftwareLaunchArgs(r, r.executableFile.parentFile!!)
 
         assertTrue(request.chromiumSoftwareMode)
         assertTrue(args(request).isEmpty())
@@ -937,18 +937,19 @@ class RuntimeConfigTest {
             )
             return ShioriLaunchOrchestrator.buildWarmServerSignature(
                 request, false, request.locale, request.renderer,
-                ShioriLaunchOrchestrator.safeLaunchResolution(request.resolution), null, overrides.registryPatches, emptyList(),
+                LaunchEnvironmentBuilder.safeLaunchResolution(request.resolution), null, overrides.registryPatches, emptyList(),
             )
         }
         val originalSignature = signature(original)
         val smaller = original.copy(resolution = "800x600")
         assertNull(originalSignature.virtualDesktopResolution)
         for (request in listOf(
-            smaller, original.copy(videoSafeMode = !original.videoSafeMode),
+            smaller,
             original.copy(translatorPreset = TranslatorPreset.PERFORMANCE),
         )) assertTrue(signature(request).canReuse(originalSignature, true))
 
-        val safeResolution = ShioriLaunchOrchestrator.safeLaunchResolution(smaller.resolution)
+        assertFalse(signature(original.copy(videoSafeMode = true)).canReuse(originalSignature, true))
+        val safeResolution = LaunchEnvironmentBuilder.safeLaunchResolution(smaller.resolution)
         assertEquals("800x600", safeResolution)
         val screen = ScreenInfo(safeResolution)
         assertEquals(800, screen.width.toInt())
@@ -976,13 +977,13 @@ class RuntimeConfigTest {
         for ((preset, flags) in presets) {
             val (tso, reducedX87, multiblock) = flags
             val env = mutableMapOf("WINEPREFIX" to "/prefix")
-            ShioriLaunchOrchestrator.applyFexCoreEnv(env, request.copy(translatorPreset = preset))
+            LaunchEnvironmentBuilder.applyFexCoreEnv(env, request.copy(translatorPreset = preset))
             assertEquals(
                 mapOf(
                     "WINEPREFIX" to "/prefix",
                     "HODLL" to "libwow64fex.dll",
                     "FEX_MONOHACKS" to "1",
-                    "FEX_SMC_CHECKS" to "mtrack",
+                    "FEX_SMCCHECKS" to "mtrack",
                     "FEX_VOLATILEMETADATA" to "1",
                     "FEX_SMALLTSCSCALE" to "1",
                     "FEX_TSOENABLED" to tso,
@@ -1001,9 +1002,9 @@ class RuntimeConfigTest {
     @Test
     fun explorerDuplicateGuardOnlyEnabledInVirtualDesktopMode() {
         val env = mutableMapOf("DISPLAY" to ":0")
-        ShioriLaunchOrchestrator.applyExplorerDesktopEnv(env, virtualDesktop = true)
+        LaunchEnvironmentBuilder.applyExplorerDesktopEnv(env, virtualDesktop = true)
         assertEquals("1", env["WINE_NO_DUPLICATE_EXPLORER"])
-        ShioriLaunchOrchestrator.applyExplorerDesktopEnv(env, virtualDesktop = false)
+        LaunchEnvironmentBuilder.applyExplorerDesktopEnv(env, virtualDesktop = false)
         assertFalse("WINE_NO_DUPLICATE_EXPLORER" in env)
 
         val inherited = mutableMapOf("PATH" to "/bin", "WINE_NO_DUPLICATE_EXPLORER" to "1")
@@ -1113,7 +1114,7 @@ class RuntimeConfigTest {
         val drive = File(prefix, "dosdevices/e:").toPath()
         val patches = mutableListOf<Boolean?>()
         var external = 0
-        fun map(game: File?) = ShioriLaunchOrchestrator.setVirtualCdRom(
+        fun map(game: File?) = WinePrefixManager.setVirtualCdRom(
             prefixRoot, prefix, game, onExternalMapping = { external++ }, patchDrive = { patches.add(it) },
         )
 
@@ -1151,15 +1152,15 @@ class RuntimeConfigTest {
         val prefix = File(prefixRoot, ".wine")
         val marker = File(prefix, ".shiori_virtual_cdrom_e")
         val game = tempFolder.newFolder("game").canonicalFile
-        ShioriLaunchOrchestrator.setVirtualCdRom(prefixRoot, prefix, game)
+        WinePrefixManager.setVirtualCdRom(prefixRoot, prefix, game)
         try {
-            ShioriLaunchOrchestrator.setVirtualCdRom(prefixRoot, prefix, null, patchDrive = { error("disk") })
+            WinePrefixManager.setVirtualCdRom(prefixRoot, prefix, null, patchDrive = { error("disk") })
             fail("Registry failure must be reported")
         } catch (e: IllegalStateException) {
             assertEquals("disk", e.message)
         }
         assertTrue(marker.exists())
-        ShioriLaunchOrchestrator.setVirtualCdRom(prefixRoot, prefix, null, patchDrive = { assertEquals(false, it) })
+        WinePrefixManager.setVirtualCdRom(prefixRoot, prefix, null, patchDrive = { assertEquals(false, it) })
         assertFalse(marker.exists())
     }
 
@@ -1174,16 +1175,16 @@ class RuntimeConfigTest {
         assertFalse(request.mountVirtualCdRom)
         assertEquals(
             listOf("-force-gfx-direct", "-force-d3d11-singlethread", "-popupwindow", "-screen-fullscreen", "0"),
-            ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request),
+            LaunchEnvironmentBuilder.unityWindowSafeLaunchArgs(request),
         )
         assertEquals(
             listOf("-force-gfx-direct", "-force-d3d11-singlethread"),
-            ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request.copy(virtualDesktop = true)),
+            LaunchEnvironmentBuilder.unityWindowSafeLaunchArgs(request.copy(virtualDesktop = true)),
         )
-        assertTrue(ShioriLaunchOrchestrator.unityWindowSafeLaunchArgs(request.copy(engineId = "kirikiri")).isEmpty())
+        assertTrue(LaunchEnvironmentBuilder.unityWindowSafeLaunchArgs(request.copy(engineId = "kirikiri")).isEmpty())
 
         val unityBoxEnv = mutableMapOf("BOX64_DYNAREC_BIGBLOCK" to "1", "BOX64_DYNAREC_CALLRET" to "1")
-        assertTrue(ShioriLaunchOrchestrator.applyUnityBox64Overrides(unityBoxEnv, request))
+        assertTrue(LaunchEnvironmentBuilder.applyUnityBox64Overrides(unityBoxEnv, request))
         assertEquals("0", unityBoxEnv["BOX64_DYNAREC_BIGBLOCK"])
         assertEquals("0", unityBoxEnv["BOX64_DYNAREC_CALLRET"])
         assertEquals("1", unityBoxEnv["BOX64_DYNAREC_STRONGMEM"])
@@ -1191,53 +1192,54 @@ class RuntimeConfigTest {
         assertEquals("0", unityBoxEnv["BOX64_DYNAREC_WAIT"])
 
         val perfBoxEnv = mutableMapOf("BOX64_DYNAREC_BIGBLOCK" to "2")
-        assertFalse(ShioriLaunchOrchestrator.applyUnityBox64Overrides(perfBoxEnv, request.copy(translatorPreset = TranslatorPreset.PERFORMANCE)))
+        assertFalse(LaunchEnvironmentBuilder.applyUnityBox64Overrides(perfBoxEnv, request.copy(translatorPreset = TranslatorPreset.PERFORMANCE)))
         assertEquals("2", perfBoxEnv["BOX64_DYNAREC_BIGBLOCK"])
-        assertFalse(ShioriLaunchOrchestrator.applyUnityBox64Overrides(perfBoxEnv, request.copy(engineId = "kirikiri")))
+        assertFalse(LaunchEnvironmentBuilder.applyUnityBox64Overrides(perfBoxEnv, request.copy(engineId = "kirikiri")))
 
-        val overrides = "version=n,b;d3d11=n"
-        assertEquals("$overrides;winemenubuilder.exe=d", ShioriLaunchOrchestrator.withMenuBuilderDisabled(overrides))
-        val explicit = "$overrides;winemenubuilder.exe=b"
-        assertEquals(explicit, ShioriLaunchOrchestrator.withMenuBuilderDisabled(explicit))
+        val modes = parseDllOverrides(RendererDeployment.buildRendererDllOverrides(
+            request.renderer, DxvkStageSummary(), emptyList(), emptySet(),
+        ).wineDllOverrides)
+        assertEquals("d", modes["winemenubuilder.exe"])
+        assertEquals("d", modes["winedbg.exe"])
 
         val expectedDxvkEnv = mapOf(
-            "KEEP" to "1", "DXVK_ASYNC" to "1", "DXVK_GPLASYNCCACHE" to "1",
+            "KEEP" to "1",
             "WRAPPER_EXTENSION_BLACKLIST" to "VK_EXT_swapchain_maintenance1;VK_KHR_present_id",
         )
         for (renderer in listOf(RendererBackend.DXVK_MODERN, RendererBackend.DXVK_SAREK)) {
             val env = mutableMapOf("KEEP" to "1")
-            ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(env, renderer, false)
+            LaunchEnvironmentBuilder.applyGraphicsDiagnosticsEnv(env, renderer, false)
             assertEquals(expectedDxvkEnv, env)
-            ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(env, renderer, true)
+            LaunchEnvironmentBuilder.applyGraphicsDiagnosticsEnv(env, renderer, true)
             assertEquals(expectedDxvkEnv + ("WRAPPER_LOG_LEVEL" to "info,error"), env)
         }
         val nativeEnv = mutableMapOf<String, String>()
-        ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(nativeEnv, RendererBackend.WINED3D, false)
+        LaunchEnvironmentBuilder.applyGraphicsDiagnosticsEnv(nativeEnv, RendererBackend.WINED3D, false)
         assertTrue(nativeEnv.isEmpty())
-        ShioriLaunchOrchestrator.applyGraphicsDiagnosticsEnv(nativeEnv, RendererBackend.WINED3D, true)
+        LaunchEnvironmentBuilder.applyGraphicsDiagnosticsEnv(nativeEnv, RendererBackend.WINED3D, true)
         assertEquals(mapOf("WRAPPER_LOG_LEVEL" to "info,error"), nativeEnv)
 
-        val rootlessReg = ShioriLaunchOrchestrator.buildRuntimeUserRegPatches(GameLocale.ZH_CN, false, "1280x720")
+        val rootlessReg = LaunchEnvironmentBuilder.buildRuntimeUserRegPatches(GameLocale.ZH_CN, false, "1280x720")
         assertTrue(rootlessReg.any { it.section == "Software\\Wine\\X11 Driver" && it.name == "UseTakeFocus" && it.value == "N" })
         assertTrue(rootlessReg.any { it.section == "Software\\Wine\\Explorer" && it.name == "Desktop" && it.type == RegValueType.DELETE })
-        val vdReg = ShioriLaunchOrchestrator.buildRuntimeUserRegPatches(GameLocale.JA_JP, true, "1280x720")
+        val vdReg = LaunchEnvironmentBuilder.buildRuntimeUserRegPatches(GameLocale.JA_JP, true, "1280x720")
         assertTrue(vdReg.any { it.section == "Software\\Wine\\X11 Driver" && it.name == "UseTakeFocus" && it.value == "N" })
         assertTrue(vdReg.any { it.section == "Software\\Wine\\Explorer\\Desktops" && it.name == "Default" && it.value == "1280x720" })
 
-        assertTrue(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = false, isRegistryHelper = false, userStopped = false, exitCode = 0))
-        assertTrue(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = false, isRegistryHelper = false, userStopped = true, exitCode = 143))
-        assertFalse(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = false, isRegistryHelper = true, userStopped = false, exitCode = 0))
-        assertFalse(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = false, isRegistryHelper = true, userStopped = true, exitCode = 0))
-        assertFalse(ShioriLaunchOrchestrator.shouldRetainWarmServer(forceCold = true, isRegistryHelper = false, userStopped = false, exitCode = 0))
+        assertTrue(SessionMonitor.shouldRetainWarmServer(forceCold = false, isRegistryHelper = false, userStopped = false, exitCode = 0))
+        assertTrue(SessionMonitor.shouldRetainWarmServer(forceCold = false, isRegistryHelper = false, userStopped = true, exitCode = 143))
+        assertFalse(SessionMonitor.shouldRetainWarmServer(forceCold = false, isRegistryHelper = true, userStopped = false, exitCode = 0))
+        assertFalse(SessionMonitor.shouldRetainWarmServer(forceCold = false, isRegistryHelper = true, userStopped = true, exitCode = 0))
+        assertFalse(SessionMonitor.shouldRetainWarmServer(forceCold = true, isRegistryHelper = false, userStopped = false, exitCode = 0))
     }
 
     @Test
     fun wrapperDisablePlacedFollowsBox64Mmap32MutualExclusion() {
-        assertEquals("0", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = "0", useArm64Ec = false))
-        assertEquals("0", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = null, useArm64Ec = false))
-        assertEquals("1", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = "1", useArm64Ec = false))
-        assertEquals("0", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = "1", useArm64Ec = true))
-        assertEquals("0", ShioriLaunchOrchestrator.resolveWrapperDisablePlaced(box64Mmap32 = null, useArm64Ec = true))
+        assertEquals("0", LaunchEnvironmentBuilder.resolveWrapperDisablePlaced(box64Mmap32 = "0", useArm64Ec = false))
+        assertEquals("0", LaunchEnvironmentBuilder.resolveWrapperDisablePlaced(box64Mmap32 = null, useArm64Ec = false))
+        assertEquals("1", LaunchEnvironmentBuilder.resolveWrapperDisablePlaced(box64Mmap32 = "1", useArm64Ec = false))
+        assertEquals("0", LaunchEnvironmentBuilder.resolveWrapperDisablePlaced(box64Mmap32 = "1", useArm64Ec = true))
+        assertEquals("0", LaunchEnvironmentBuilder.resolveWrapperDisablePlaced(box64Mmap32 = null, useArm64Ec = true))
     }
 
     @Test
@@ -1310,7 +1312,7 @@ class RuntimeConfigTest {
                 Charsets.UTF_8,
             )
         }
-        val fallbackTemplate = ShioriLaunchOrchestrator.resolveCncDdrawIniTemplate(null, prefixRoot, existingPrefixIni)
+        val fallbackTemplate = RendererDeployment.resolveCncDdrawIniTemplate(null, prefixRoot, existingPrefixIni)
         assertNotNull(fallbackTemplate)
         val preserved = ShioriLaunchOrchestrator.buildShioriCncDdrawIni(fallbackTemplate)
         assertTrue("fixchilds=2" in preserved)
@@ -1322,36 +1324,36 @@ class RuntimeConfigTest {
         val componentIni = tempFolder.newFile("component-ddraw.ini").apply {
             writeText("[ddraw]\nrenderer=auto\n\n[ComponentGame]\nhook=4\n", Charsets.UTF_8)
         }
-        val fromComponent = ShioriLaunchOrchestrator.resolveCncDdrawIniTemplate(componentIni, prefixRoot, existingPrefixIni)
+        val fromComponent = RendererDeployment.resolveCncDdrawIniTemplate(componentIni, prefixRoot, existingPrefixIni)
         assertTrue(fromComponent != null && "[ComponentGame]" in fromComponent)
 
         // Symlinked prefix INI must be rejected without reading outside prefixRoot.
         val outsideIni = tempFolder.newFile("outside-ddraw.ini").apply { writeText("[Outside]\nsecret=1\n") }
         Files.delete(existingPrefixIni.toPath())
         Files.createSymbolicLink(existingPrefixIni.toPath(), outsideIni.toPath())
-        assertNull(ShioriLaunchOrchestrator.resolveCncDdrawIniTemplate(null, prefixRoot, existingPrefixIni))
+        assertNull(RendererDeployment.resolveCncDdrawIniTemplate(null, prefixRoot, existingPrefixIni))
     }
 
     @Test
     fun zinkAndWineD3dEnvSetsCompactDescriptorsAndOnlyInjectsWineD3dConfigForWineD3d() {
         val imageFs = tempFolder.newFolder("zink-imagefs")
         val logs = tempFolder.newFolder("zink-logs")
-        val cacheDir = ShioriLaunchOrchestrator.prepareMesaShaderCacheDir(imageFs, logs)
+        val cacheDir = LaunchEnvironmentBuilder.prepareMesaShaderCacheDir(imageFs, logs)
         assertNotNull(cacheDir)
         assertTrue(cacheDir!!.isDirectory)
 
         val wineD3dEnv = mutableMapOf<String, String>()
-        ShioriLaunchOrchestrator.applyZinkAndWineD3dEnv(wineD3dEnv, RendererBackend.WINED3D, cacheDir)
+        LaunchEnvironmentBuilder.applyZinkAndWineD3dEnv(wineD3dEnv, RendererBackend.WINED3D, cacheDir)
         assertEquals("lazy", wineD3dEnv["ZINK_DESCRIPTORS"])
         assertEquals("compact", wineD3dEnv["ZINK_DEBUG"])
         assertEquals("false", wineD3dEnv["MESA_SHADER_CACHE_DISABLE"])
         assertEquals("512MB", wineD3dEnv["MESA_SHADER_CACHE_MAX_SIZE"])
         assertEquals(cacheDir.absolutePath, wineD3dEnv["MESA_SHADER_CACHE_DIR"])
-        assertEquals(ShioriLaunchOrchestrator.WINED3D_GL_CONFIG, wineD3dEnv["WINE_D3D_CONFIG"])
+        assertEquals(LaunchEnvironmentBuilder.WINED3D_GL_CONFIG, wineD3dEnv["WINE_D3D_CONFIG"])
 
         for (other in listOf(RendererBackend.DXVK_MODERN, RendererBackend.DXVK_SAREK, RendererBackend.CNC_DDRAW)) {
             val env = mutableMapOf("WINE_D3D_CONFIG" to "stale")
-            ShioriLaunchOrchestrator.applyZinkAndWineD3dEnv(env, other, cacheDir)
+            LaunchEnvironmentBuilder.applyZinkAndWineD3dEnv(env, other, cacheDir)
             assertEquals("lazy", env["ZINK_DESCRIPTORS"])
             assertEquals("compact", env["ZINK_DEBUG"])
             assertFalse("WINE_D3D_CONFIG must not leak into $other", "WINE_D3D_CONFIG" in env)
@@ -1365,7 +1367,7 @@ class RuntimeConfigTest {
         val outside = tempFolder.newFolder("zink-outside")
         val usr = File(symlinkedImageFs, "usr").apply { mkdir() }
         Files.createSymbolicLink(File(usr, "var").toPath(), outside.toPath())
-        assertNull(ShioriLaunchOrchestrator.prepareMesaShaderCacheDir(symlinkedImageFs, logs))
+        assertNull(LaunchEnvironmentBuilder.prepareMesaShaderCacheDir(symlinkedImageFs, logs))
         assertFalse(File(outside, "cache").exists())
     }
 
@@ -1392,7 +1394,7 @@ class RuntimeConfigTest {
             Files.createSymbolicLink(File(syswow, dll).toPath(), dangling.toPath())
         }
 
-        val staged = ShioriLaunchOrchestrator.stageDxvkFromDirectory(component, prefix, syswow, sys32)
+        val staged = RendererDeployment.stageDxvkFromDirectory(component, prefix, syswow, sys32)
         assertEquals(dxvkDlls, staged.stagedX64Dlls)
         assertEquals(dxvkDlls, staged.stagedX32Dlls)
         assertTrue(staged.hasCompleteDxgiPair)

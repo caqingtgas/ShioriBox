@@ -123,7 +123,7 @@ class WineProcessScopeTest {
                 )
                 assertEquals(WineProcessIdentity(12, 101), scope.findServer())
                 assertEquals(WineStopState.RUNNING, WineProcessScope.checkWineLock(serverDir))
-                assertEquals(WineStopState.STOPPED, scope.stopAll(logs))
+                assertEquals(WineStopState.FORCED, scope.stopAll(logs))
                 assertEquals(listOf(12 to 15, 12 to 9), signals)
                 assertEquals(WineStopState.STOPPED, WineProcessScope.checkWineLock(serverDir))
             }
@@ -155,9 +155,9 @@ class WineProcessScopeTest {
         assertFalse(tracker.shouldWait(112, 0, true, true))
         assertFalse(tracker.shouldWait(113, 1, false, true))
 
-        assertFalse(ShioriLaunchOrchestrator.isVisibleGameWindow("explorer.exe\u0000desktop", "Default", 1280, 720))
-        assertFalse(ShioriLaunchOrchestrator.isVisibleGameWindow("probe", "", 1, 1))
-        assertTrue(ShioriLaunchOrchestrator.isVisibleGameWindow("game.exe", "Main", 320, 240))
+        assertFalse(SessionMonitor.isVisibleGameWindow("explorer.exe\u0000desktop", "Default", 1280, 720))
+        assertFalse(SessionMonitor.isVisibleGameWindow("probe", "", 1, 1))
+        assertTrue(SessionMonitor.isVisibleGameWindow("game.exe", "Main", 320, 240))
     }
 
     @Test
@@ -215,7 +215,7 @@ class WineProcessScopeTest {
                 if (pid == 13 && signal == 15) File(service, "stat").writeText(stat(pid, 102, "Z"))
             },
         )
-        assertEquals(WineStopState.STOPPED, scope.stopAll(logs))
+        assertEquals(WineStopState.FORCED, scope.stopAll(logs))
         // Fallback loop must finish signaling wineserver (15 -> 9) BEFORE ever touching services.exe (13).
         assertEquals(listOf(12 to 15, 12 to 9, 13 to 15), signals)
     }
@@ -238,7 +238,7 @@ class WineProcessScopeTest {
                 if (pid == 12 && signal == 9) File(server, "stat").writeText(stat(pid, 101, "Z"))
             },
         )
-        assertEquals(WineStopState.STOPPED, scope.stopAll(logs, alternates = listOf(alternate)))
+        assertEquals(WineStopState.FORCED, scope.stopAll(logs, alternates = listOf(alternate)))
         assertEquals(listOf(12 to 15, 12 to 9), signals)
     }
 
@@ -302,4 +302,77 @@ class WineProcessScopeTest {
 
     private fun stat(pid: Int, ticks: Long, state: String = "S"): String =
         "$pid (foo with ) punctuation) $state " + (List(18) { "0" } + ticks).joinToString(" ")
+
+    @Test
+    fun hiddenServerAndUnconfirmedOrHeldLockNeverSweepClients() {
+        val base = temp.newFolder("invisible")
+        val proc = temp.newFolder("proc-hidden")
+        val logs = temp.newFolder("logs-hidden")
+        val container = WineContainer(true, File(base, "wine"), File(base, "fs"), base)
+        writeKillCommand(container, "exit 2")
+        val dir = File(container.winePrefix, ".wineserver/server-test").apply { mkdirs() }
+        File(dir, "socket").writeText("")
+        val client = fakeProcess(proc, 35, 105, "C:\\windows\\system32\\services.exe")
+        File(client, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+        val signals = mutableListOf<Pair<Int, Int>>()
+        val scope = WineProcessScope(container, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 },
+            signalProcess = { pid, signal -> signals.add(pid to signal) })
+        assertEquals(WineStopState.UNCONFIRMED, scope.stopAll(logs))
+        val lock = File(dir, "lock").apply { writeText("") }
+        FileChannel.open(lock.toPath(), WRITE).use { channel ->
+            channel.lock(0, 1, false).use {
+                assertEquals(WineStopState.UNCONFIRMED, scope.stopAll(logs))
+            }
+        }
+        assertTrue(signals.isEmpty())
+    }
+
+    @Test
+    fun warmClientCleanupPreservesBareAndBox64WrappedServicesAndClassifiesHelpers() {
+        val base = temp.newFolder("box")
+        val proc = temp.newFolder("proc-box")
+        val container = WineContainer(false, File(base, "wine"), File(base, "fs"), base)
+        val services = listOf("services", "winedevice", "plugplay", "svchost", "explorer", "rpcss", "nsi")
+        val helpers = listOf("conhost", "winedbg", "winemenubuilder")
+        val signals = mutableListOf<Int>()
+        for ((index, name) in (services + helpers).withIndex()) {
+            val cmd = if (index % 2 == 0) "box64\u0000wine\u0000$name.exe" else "C:\\windows\\system32\\$name.exe"
+            val dir = fakeProcess(proc, 20 + index, 100, cmd)
+            File(dir, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+        }
+        val scope = WineProcessScope(container, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 },
+            signalProcess = { pid, _ ->
+                signals.add(pid)
+                File(proc, "$pid/stat").writeText(stat(pid, 100, "Z"))
+            })
+        assertEquals(WineStopState.STOPPED, scope.gameClientState(File("novel.exe")))
+        val snapshot = scope.captureLiveThreadSnapshot(sampleDeltaMs = 0)
+        assertTrue(snapshot.contains("_SC_CLK_TCK="))
+        assertTrue(snapshot.contains("PID=24 role=service"))
+        assertTrue(snapshot.contains("PID=28 role=helper"))
+        assertTrue(scope.activitySummary().contains("services=7"))
+        assertTrue(scope.stopClients(File("novel.exe"), temp.newFolder("logs-box")))
+        assertEquals(listOf(27, 28, 29), signals.sorted())
+    }
+
+    @Test
+    fun observationExcludesLauncherAndOtherWorkPrefixes() {
+        val base = temp.newFolder("handoff")
+        val proc = temp.newFolder("proc-handoff")
+        val container = WineContainer(true, File(base, "wine"), File(base, "fs"), base)
+        val launcher = File("launcher.exe")
+        val scope = WineProcessScope(container, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 })
+        fun child(pid: Int, name: String, prefix: File): File {
+            val child = fakeProcess(proc, pid, 100, "D:\\game\\$name")
+            File(child, "environ").writeText("WINEPREFIX=${prefix.absolutePath}\u0000")
+            return child
+        }
+        child(28, launcher.name, container.winePrefix)
+        child(29, "another.exe", File(base, "another/.wine"))
+        assertEquals(WineStopState.STOPPED, scope.gameBodyState(launcher))
+        val body = child(30, "novel.exe", container.winePrefix)
+        assertEquals(WineStopState.RUNNING, scope.gameBodyState(launcher))
+        File(body, "stat").writeText(stat(30, 100, "Z"))
+        assertEquals(WineStopState.STOPPED, scope.gameBodyState(launcher))
+    }
 }
