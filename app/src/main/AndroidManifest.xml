@@ -44,7 +44,17 @@
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"
-            android:theme="@style/Theme.ShioriBox.Fullscreen" />
+            android:theme="@style/Theme.ShioriBox.Fullscreen"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.game.WebVnGameActivity"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenSize|screenLayout|smallestScreenSize|density|navigation"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.ShioriBox.Fullscreen"
+            android:windowSoftInputMode="adjustResize" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

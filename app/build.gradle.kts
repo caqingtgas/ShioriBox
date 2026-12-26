@@ -23,8 +23,8 @@ android {
         // Sideload container compatibility: targetSdk 28 allows execve() of Bionic Wine/Box64 binaries in app filesDir.
         @Suppress("ExpiredTargetSdkVersion")
         targetSdk = 28
-        versionCode = 24
-        versionName = "0.3.3"
+        versionCode = 25
+        versionName = "0.4.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -90,6 +90,12 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -124,6 +130,7 @@ dependencies {
     implementation(libs.androidx.compose.material3.windowsize)
     implementation(libs.androidx.compose.material.icons)
     debugImplementation(libs.androidx.compose.ui.tooling)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
@@ -134,4 +141,7 @@ dependencies {
     implementation(libs.okhttp)
 
     testImplementation(libs.junit4)
+    testImplementation(libs.robolectric)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.compose.ui.test.junit4)
 }

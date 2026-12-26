@@ -170,7 +170,7 @@ fun SaveManagerDialog(
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
-                            text = "导入新存档包前，系统会自动备份本次将被覆盖的既有存档文件至回滚区，并校验 SHA-256 与路径安全。",
+                            text = "导入新存档包前，系统会自动备份将被覆盖的既有存档，并校验文件完整性与路径安全。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

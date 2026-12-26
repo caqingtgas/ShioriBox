@@ -1,5 +1,7 @@
 package io.github.caqingtgas.shioribox.ui.runtime
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -8,21 +10,32 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Gavel
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -37,59 +50,103 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
+import io.github.caqingtgas.shioribox.ui.RuntimeBatchProgress
+import io.github.caqingtgas.shioribox.ui.library.InfoBadge
+import io.github.caqingtgas.shioribox.ui.theme.ShioriTheme
 
 @Composable
 fun RuntimeScreen(
     status: RuntimeInstallStatus,
     progress: RuntimeProgress?,
+    batchProgress: RuntimeBatchProgress? = null,
     catalog: List<RuntimeComponentSpec>,
     gpuRenderer: String,
-    onInstallRequiredOnline: () -> Unit,
+    onInstallPrimaryEngine: () -> Unit,
+    onInstallBackupWow64: () -> Unit = {},
+    onCancelDownload: () -> Unit = {},
     onInstallSingleOnline: (RuntimeComponentSpec) -> Unit,
     onReinitializePrefix: () -> Unit,
     onImportLocalPack: () -> Unit,
     onOpenOfficialVcRedist: () -> Unit,
     onClearUserDirectX9: () -> Unit,
-    isBusy: Boolean = progress != null,
+    hotfixRulesVersion: Long? = null,
+    hotfixRulesBundle: HotfixRulesBundle? = null,
+    isBusy: Boolean = progress != null || batchProgress != null,
     modifier: Modifier = Modifier,
 ) {
-    val needsPrefixOnly = status.missingRequiredIds.isEmpty() && !status.prefixInitialized
-    val busy = isBusy || progress != null
+    val context = LocalContext.current
+    val semantic = ShioriTheme.semanticColors
+    val needsInitOnly = status.missingRequiredIds.isEmpty() && !status.prefixInitialized
+    val busy = isBusy || progress != null || batchProgress != null
+    val turnipSpec = remember(catalog) { catalog.firstOrNull { it.type == RuntimeComponentType.TURNIP } }
+    val dx9Spec = remember(catalog) { catalog.firstOrNull { it.type == RuntimeComponentType.DIRECTX9 } }
+    val installedCount = remember(catalog, status.installedIds) {
+        catalog.count { it.id in status.installedIds }
+    }
+
+    var componentsExpanded by remember { mutableStateOf(false) }
+    var showLicensesDialog by remember { mutableStateOf(false) }
     var showClearDx9Confirm by remember { mutableStateOf(false) }
     var pendingDx9DownloadSpec by remember { mutableStateOf<RuntimeComponentSpec?>(null) }
 
+    val noticesText = remember(showLicensesDialog, hotfixRulesVersion) {
+        if (!showLicensesDialog) ""
+        else {
+            val base = runCatching {
+                context.assets.open("THIRD_PARTY_NOTICES.txt").bufferedReader().use { it.readText() }
+            }.getOrElse {
+                "ShioriBox (MIT License). Full third-party notices are available in THIRD_PARTY_NOTICES.md."
+            }
+            val appendix = RuntimeCatalog.buildHotfixNoticesAppendix(hotfixRulesBundle)
+            if (appendix.isBlank()) base else "$base\n\n$appendix"
+        }
+    }
+
+    val cardModifier = Modifier
+        .widthIn(max = 760.dp)
+        .fillMaxWidth()
+
     LazyColumn(
-        contentPadding = PaddingValues(20.dp),
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier.fillMaxSize(),
     ) {
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = cardModifier,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
-                    text = "AVG 黄金底座",
+                    text = "运行底座",
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
-                    text = "管理 Wine、Box64、CJK 字体与图形渲染组件",
+                    text = "管理本地作品的运行引擎、多语言字体与可选加速扩展",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
 
-        // 总览卡片
+        // 双引擎总览与一键配置卡片
         item {
-            ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+            ElevatedCard(shape = MaterialTheme.shapes.large, modifier = cardModifier) {
                 Column(
                     modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -102,57 +159,153 @@ fun RuntimeScreen(
                                 Icons.Rounded.CloudDownload
                             },
                             contentDescription = null,
-                            tint = if (status.isReadyToLaunch) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.secondary
-                            },
+                            tint = if (status.isReadyToLaunch) semantic.success else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(24.dp),
                         )
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = when {
-                                    status.isReadyToLaunch -> "核心运行底座已就绪"
-                                    needsPrefixOnly -> "组件已就位，待初始化 Wine 容器"
-                                    else -> "尚缺 ${status.missingRequiredIds.size} 项必需核心组件"
+                                    status.isReadyToLaunch -> "运行底座已就绪"
+                                    needsInitOnly -> "组件已就位，待初始化模板"
+                                    else -> "尚未完成运行环境安装"
                                 },
                                 style = MaterialTheme.typography.titleMedium,
                             )
                             Text(
-                                text = buildString {
-                                    append("当前设备图形硬件：$gpuRenderer")
-                                    if (status.unverifiedCustomIds.isNotEmpty()) {
-                                        append(" · 含 ${status.unverifiedCustomIds.size} 项本地自定义包")
-                                    }
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
+                                text = "图形芯片：$gpuRenderer",
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
 
-                    if (progress != null) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "${progress.stageZh} (${progress.percent}%)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.primary,
+                    // 双引擎状态行（主力引擎 + 按需备用引擎）
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = MaterialTheme.shapes.medium,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            EngineStackStatusRow(
+                                title = "主力现代引擎",
+                                subtitle = "默认推荐，覆盖现代与绝大多数视觉小说",
+                                ready = status.hasArm64EcStack && status.openSourceFontsReady,
+                                busy = busy,
+                                actionLabel = "安装主力",
+                                onAction = onInstallPrimaryEngine,
                             )
-                            LinearProgressIndicator(
-                                progress = { (progress.percent / 100f).coerceIn(0f, 1f) },
-                                modifier = Modifier.fillMaxWidth(),
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            EngineStackStatusRow(
+                                title = "备用兼容引擎",
+                                subtitle = "面向早期经典 32 位作品，按需一键补装",
+                                ready = status.hasWow64Stack,
+                                busy = busy,
+                                actionLabel = "一键补装",
+                                onAction = onInstallBackupWow64,
                             )
                         }
                     }
 
+                    // 总体下载进度卡（X / Y MB + 当前阶段 + 真实取消按钮）
+                    if (batchProgress != null || progress != null) {
+                        val stageText = batchProgress?.stageZh ?: progress?.stageZh.orEmpty()
+                        val pct = batchProgress?.overallPercent ?: progress?.percent ?: 0
+                        val hasByteTotals = (batchProgress?.totalBytes ?: 0L) > 0L
+                        val canCancel = batchProgress?.canCancel == true
+
+                        Surface(
+                            color = semantic.infoContainer.copy(alpha = 0.72f),
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = stageText,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = semantic.onInfoContainer,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    )
+                                    Text(
+                                        text = "$pct%",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = semantic.onInfoContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { (pct / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(999.dp)),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val detailText = buildString {
+                                        if (hasByteTotals && batchProgress != null) {
+                                            append(FastGameStorageManager.formatByteSizeZh(batchProgress.downloadedBytes))
+                                            append(" / ")
+                                            append(FastGameStorageManager.formatByteSizeZh(batchProgress.totalBytes))
+                                        }
+                                        if (batchProgress != null && batchProgress.totalCount > 1) {
+                                            if (isNotEmpty()) append(" · ")
+                                            append("第 ${(batchProgress.completedCount + 1).coerceAtMost(batchProgress.totalCount)}/${batchProgress.totalCount} 项")
+                                        }
+                                    }
+                                    Text(
+                                        text = detailText.ifEmpty { "正在准备中…" },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = semantic.onInfoContainer.copy(alpha = 0.9f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (canCancel) {
+                                        TextButton(
+                                            onClick = onCancelDownload,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("取消下载", maxLines = 1, softWrap = false)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 主操作按钮组（在线安装 + 离线 .shioripack 导入）
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Button(
-                            onClick = if (needsPrefixOnly) onReinitializePrefix else onInstallRequiredOnline,
+                            onClick = if (needsInitOnly) onReinitializePrefix else onInstallPrimaryEngine,
                             enabled = !busy && !status.isReadyToLaunch,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = MaterialTheme.shapes.medium,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -160,8 +313,8 @@ fun RuntimeScreen(
                             Text(
                                 text = when {
                                     status.isReadyToLaunch -> "底座已就绪"
-                                    needsPrefixOnly -> "初始化容器"
-                                    else -> "在线拉取"
+                                    needsInitOnly -> "初始化环境"
+                                    else -> "一键在线安装"
                                 },
                                 maxLines = 1,
                                 softWrap = false,
@@ -171,8 +324,10 @@ fun RuntimeScreen(
                         OutlinedButton(
                             onClick = onImportLocalPack,
                             enabled = !busy,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shape = MaterialTheme.shapes.medium,
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         ) {
                             Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -185,183 +340,321 @@ fun RuntimeScreen(
                             )
                         }
                     }
-
-                    Text(
-                        text = "在线拉取与合并离线包 (.shioripack) 均强制校验固定 SHA-256 摘要；单个本地组件包与 DirectX 9.0c (.exe / .cab / .zip / .dll) 均可通过「导入离线包」导入；升级本体 APK 不丢底座与存档。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
         }
 
-        // 合规官方 VC++ 运行库向导
+        // 开源 Turnip 扩展卡
+        if (turnipSpec != null) {
+            item {
+                val installed = status.turnipInstalled
+                val sizeMb = "%.1f MB".format(turnipSpec.approxSizeBytes / 1048576.0)
+                ElevatedCard(shape = MaterialTheme.shapes.large, modifier = cardModifier) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Speed,
+                                    contentDescription = null,
+                                    tint = if (installed) semantic.success else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = "开源 Turnip 图形加速驱动",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            InfoBadge(
+                                text = if (installed) "已安装" else "可选 · $sizeMb",
+                                containerColor = if (installed) semantic.successContainer else semantic.badgeSurface,
+                                contentColor = if (installed) semantic.onSuccessContainer else semantic.onBadgeSurface,
+                            )
+                        }
+                        Text(
+                            text = "面向主流骁龙设备的开源图形驱动，可在作品详情「专业微调」中开启以进一步提升流畅度。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            if (installed) {
+                                OutlinedButton(
+                                    onClick = { onInstallSingleOnline(turnipSpec) },
+                                    enabled = !busy,
+                                    shape = MaterialTheme.shapes.medium,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("重新安装", maxLines = 1, softWrap = false)
+                                }
+                            } else {
+                                Button(
+                                    onClick = { onInstallSingleOnline(turnipSpec) },
+                                    enabled = !busy,
+                                    shape = MaterialTheme.shapes.medium,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("下载安装", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // DirectX 9.0c 扩展卡
+        if (dx9Spec != null) {
+            item {
+                val installed = dx9Spec.id in status.installedIds
+                val isCustomLocal = dx9Spec.id in status.unverifiedCustomIds
+                val sizeMb = "%.1f MB".format(dx9Spec.approxSizeBytes / 1048576.0)
+                ElevatedCard(shape = MaterialTheme.shapes.large, modifier = cardModifier) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Memory,
+                                    contentDescription = null,
+                                    tint = if (installed) semantic.success else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = "DirectX 9.0c 兼容扩展",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            InfoBadge(
+                                text = if (installed) "已装 ${status.userDirectX9FileCount} 项" else "按需 · $sizeMb",
+                                containerColor = if (installed) semantic.successContainer else semantic.badgeSurface,
+                                contentColor = if (installed) semantic.onSuccessContainer else semantic.onBadgeSurface,
+                            )
+                        }
+                        Text(
+                            text = "部分早期 3D 或特效作品提示缺少 D3DX9 组件时按需安装，将直连微软官方地址获取并本地提取。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (installed) {
+                                TextButton(
+                                    onClick = { showClearDx9Confirm = true },
+                                    enabled = !busy,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(
+                                        text = "恢复内置",
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { pendingDx9DownloadSpec = dx9Spec },
+                                    enabled = !busy,
+                                    shape = MaterialTheme.shapes.medium,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(if (isCustomLocal) "换官方版" else "重新安装", maxLines = 1, softWrap = false)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { pendingDx9DownloadSpec = dx9Spec },
+                                    enabled = !busy && status.isReadyToLaunch,
+                                    shape = MaterialTheme.shapes.medium,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text("直连官方下载", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 微软官方运行库向导
         item {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                modifier = cardModifier,
             ) {
                 Row(
-                    modifier = Modifier.padding(14.dp),
+                    modifier = Modifier.padding(16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                        Text("微软官方 VC++ 运行库（按需）", style = MaterialTheme.typography.titleMedium)
+                        Text("微软官方 VC++ 运行库（按需）", style = MaterialTheme.typography.titleSmall)
+                        Spacer(Modifier.height(2.dp))
                         Text(
-                            text = "绝大多数作品可直接使用开源 Wine 内置库；若少数作品提示缺 MSVCP140，可前往微软官网下载安装包并在容器内运行。",
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = "少数作品提示缺运行库时可前往官网获取安装包",
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     TextButton(
                         onClick = onOpenOfficialVcRedist,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("官方直链", maxLines = 1, softWrap = false)
+                        Text("官方链接", maxLines = 1, softWrap = false)
                     }
                 }
             }
         }
 
-        // 组件清单
-        items(catalog, key = { it.id }) { spec ->
-            val isDirectX9 = spec.type == RuntimeComponentType.DIRECTX9
-            val installed = spec.id in status.installedIds
-            val isCustomLocal = spec.id in status.unverifiedCustomIds
-            val sizeMb = "%.1f MB".format(spec.approxSizeBytes / 1048576.0)
-            val triggerOnlineInstall = {
-                if (isDirectX9) {
-                    pendingDx9DownloadSpec = spec
-                } else {
-                    onInstallSingleOnline(spec)
-                }
-            }
-            ElevatedCard(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+        // 默认折叠的 19 项组件清单与开源归属
+        item {
+            ElevatedCard(shape = MaterialTheme.shapes.large, modifier = cardModifier) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 54.dp)
+                            .clickable { componentsExpanded = !componentsExpanded }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                imageVector = if (installed) {
-                                    Icons.Rounded.CheckCircle
-                                } else {
-                                    Icons.Rounded.RadioButtonUnchecked
-                                },
-                                contentDescription = null,
-                                tint = if (installed) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.outline
-                                },
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "全部组件清单与开源归属",
+                                style = MaterialTheme.typography.titleMedium,
                             )
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = spec.displayNameZh,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = buildString {
-                                        append("v${spec.version} · 约 $sizeMb · ${spec.licenseSpdx}")
-                                        if (spec.requiredForMvp) append(" · 必需") else append(" · 可选")
-                                        if (isCustomLocal) append(" · 本地自定义")
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                if (isDirectX9 && installed && status.userDirectX9FileCount > 0) {
-                                    val detailText = if (status.userDirectX9Dlls.isNotEmpty()) {
-                                        "已装 ${status.userDirectX9Dlls.size} 种组件（${status.userDirectX9FileCount} 文件）：${formatDirectX9PreviewNames(status.userDirectX9Dlls, maxItems = 3)}"
-                                    } else {
-                                        "已装 ${status.userDirectX9FileCount} 个原生文件"
-                                    }
-                                    Text(
-                                        text = detailText,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
+                            Text(
+                                text = "已安装 $installedCount / ${catalog.size} 项 · 展开查看各组件版本、许可与单独重装",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
-                        if (!installed) {
-                            Spacer(Modifier.width(8.dp))
-                            OutlinedButton(
-                                onClick = triggerOnlineInstall,
-                                enabled = !busy,
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            ) {
-                                Text("下载", maxLines = 1, softWrap = false)
-                            }
-                        } else if (!isDirectX9) {
-                            Spacer(Modifier.width(8.dp))
-                            TextButton(
-                                onClick = triggerOnlineInstall,
-                                enabled = !busy,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                            ) {
-                                Text(
-                                    text = if (isCustomLocal) "换官方版" else "重装",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                            }
-                        }
+                        Icon(
+                            imageVector = if (componentsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (componentsExpanded) "收起清单" else "展开清单",
+                        )
                     }
 
-                    if (isDirectX9 && installed) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                            verticalAlignment = Alignment.CenterVertically,
+                    AnimatedVisibility(visible = componentsExpanded) {
+                        Column(
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            TextButton(
-                                onClick = { showClearDx9Confirm = true },
-                                enabled = !busy,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            HorizontalDivider()
+                            OutlinedButton(
+                                onClick = { showLicensesDialog = true },
+                                shape = MaterialTheme.shapes.medium,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
                             ) {
-                                Text(
-                                    text = "恢复内置",
-                                    color = if (!busy) {
-                                        MaterialTheme.colorScheme.error
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Icon(Icons.Rounded.Gavel, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("查看开源归属与许可全文", maxLines = 1, softWrap = false)
                             }
-                            TextButton(
-                                onClick = triggerOnlineInstall,
-                                enabled = !busy,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text(
-                                    text = if (isCustomLocal) "换官方版" else "重装",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+
+                            catalog.forEach { spec ->
+                                val isDirectX9 = spec.type == RuntimeComponentType.DIRECTX9
+                                val installed = spec.id in status.installedIds
+                                val isCustomLocal = spec.id in status.unverifiedCustomIds
+                                val sizeMb = "%.1f MB".format(spec.approxSizeBytes / 1048576.0)
+                                val triggerOnlineInstall = {
+                                    if (isDirectX9) pendingDx9DownloadSpec = spec
+                                    else onInstallSingleOnline(spec)
+                                }
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    shape = MaterialTheme.shapes.medium,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.weight(1f),
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Icon(
+                                                imageVector = if (installed) {
+                                                    Icons.Rounded.CheckCircle
+                                                } else {
+                                                    Icons.Rounded.RadioButtonUnchecked
+                                                },
+                                                contentDescription = null,
+                                                tint = if (installed) semantic.success else MaterialTheme.colorScheme.outline,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = spec.displayNameZh,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    text = buildString {
+                                                        append("v${spec.version} · $sizeMb · ${spec.licenseSpdx}")
+                                                        if (spec.requiredForMvp) append(" · 必装") else append(" · 可选")
+                                                        if (isCustomLocal) append(" · 本地自定义")
+                                                    },
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        TextButton(
+                                            onClick = triggerOnlineInstall,
+                                            enabled = !busy,
+                                            modifier = Modifier.heightIn(min = 44.dp),
+                                        ) {
+                                            Text(
+                                                text = if (installed) "重装" else "下载",
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -372,6 +665,30 @@ fun RuntimeScreen(
         item { Spacer(Modifier.height(12.dp)) }
     }
 
+    if (showLicensesDialog) {
+        AlertDialog(
+            onDismissRequest = { showLicensesDialog = false },
+            title = { Text("开源归属与许可全文") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = noticesText,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLicensesDialog = false }) {
+                    Text("关闭")
+                }
+            },
+        )
+    }
+
     val confirmDx9Spec = pendingDx9DownloadSpec
     if (confirmDx9Spec != null) {
         val sizeMb = "%.1f MB".format(confirmDx9Spec.approxSizeBytes / 1048576.0)
@@ -380,7 +697,7 @@ fun RuntimeScreen(
             title = { Text("下载安装 Microsoft DirectX 9.0c") },
             text = {
                 Text(
-                    text = "将由本机直连微软官方地址下载 directx_Jun2010_redist.exe（约 $sizeMb），强制校验固定 SHA-256 后被动提取 d3dx9 / d3dcompiler 组件，安装完成后自动清理临时安装包。使用须遵循微软软件许可条款。",
+                    text = "将由本机直连微软官方地址下载安装包（约 $sizeMb），完成完整性校验后被动提取所需图形组件并自动清理临时文件。使用须遵循微软软件许可条款。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -391,41 +708,26 @@ fun RuntimeScreen(
                         pendingDx9DownloadSpec = null
                         onInstallSingleOnline(confirmDx9Spec)
                     },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.small,
                 ) {
-                    Text(
-                        text = "确认下载",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text("确认下载", maxLines = 1, softWrap = false)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDx9DownloadSpec = null }) {
-                    Text(
-                        text = "取消",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text("取消", maxLines = 1, softWrap = false)
                 }
             },
         )
     }
 
     if (showClearDx9Confirm) {
-        val fileCountLabel = if (status.userDirectX9FileCount > 0) {
-            "${status.userDirectX9FileCount} 个"
-        } else {
-            "所有"
-        }
         AlertDialog(
             onDismissRequest = { showClearDx9Confirm = false },
-            title = { Text("恢复 Wine 内置 DirectX 库") },
+            title = { Text("恢复内置图形兼容库") },
             text = {
                 Text(
-                    text = "将清除已安装的 $fileCountLabel DirectX 9.0c 原生文件，并恢复使用 Wine 内置实现。需要时可随时在组件清单重新下载。",
+                    text = "将清除已安装的外部 DirectX 9.0c 组件文件，并恢复使用系统内置实现。需要时可随时重新下载。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -436,32 +738,59 @@ fun RuntimeScreen(
                         showClearDx9Confirm = false
                         onClearUserDirectX9()
                     },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.small,
                 ) {
-                    Text(
-                        text = "确认恢复",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text("确认恢复", maxLines = 1, softWrap = false)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showClearDx9Confirm = false }) {
-                    Text(
-                        text = "取消",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Text("取消", maxLines = 1, softWrap = false)
                 }
             },
         )
     }
 }
 
-private fun formatDirectX9PreviewNames(dllNames: List<String>, maxItems: Int = 4): String {
-    if (dllNames.isEmpty()) return ""
-    val shown = dllNames.take(maxItems).joinToString("、")
-    return if (dllNames.size > maxItems) "$shown…" else shown
+@Composable
+private fun EngineStackStatusRow(
+    title: String,
+    subtitle: String,
+    ready: Boolean,
+    busy: Boolean,
+    actionLabel: String,
+    onAction: () -> Unit,
+) {
+    val semantic = ShioriTheme.semanticColors
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (ready) {
+            InfoBadge(
+                text = "已就绪",
+                containerColor = semantic.successContainer,
+                contentColor = semantic.onSuccessContainer,
+            )
+        } else {
+            OutlinedButton(
+                onClick = onAction,
+                enabled = !busy,
+                shape = MaterialTheme.shapes.small,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text(actionLabel, maxLines = 1, softWrap = false)
+            }
+        }
+    }
 }

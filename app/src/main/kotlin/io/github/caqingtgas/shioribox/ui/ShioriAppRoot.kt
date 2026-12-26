@@ -1,7 +1,14 @@
 package io.github.caqingtgas.shioribox.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,18 +21,23 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoStories
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
@@ -54,9 +66,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
+import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.diag.TelemetryPairingPayload
 import io.github.caqingtgas.shioribox.diag.endpointOrigin
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
@@ -66,10 +80,11 @@ import io.github.caqingtgas.shioribox.ui.library.LibraryScreen
 import io.github.caqingtgas.shioribox.ui.library.SaveManagerDialog
 import io.github.caqingtgas.shioribox.ui.runtime.RuntimeScreen
 import io.github.caqingtgas.shioribox.ui.settings.SettingsScreen
+import io.github.caqingtgas.shioribox.ui.theme.ShioriTheme
 import io.github.caqingtgas.shioribox.update.ReleaseManifest
 import java.io.File
 
-private enum class TopDestination(val label: String, val icon: ImageVector) {
+enum class TopDestination(val label: String, val icon: ImageVector) {
     LIBRARY("书架", Icons.Rounded.AutoStories),
     RUNTIME("底座", Icons.Rounded.Memory),
     SETTINGS("设置", Icons.Rounded.Settings),
@@ -80,6 +95,8 @@ private enum class TopDestination(val label: String, val icon: ImageVector) {
 fun ShioriAppRoot(
     viewModel: MainViewModel,
     windowSizeClass: WindowSizeClass,
+    requestedTab: TopDestination? = null,
+    onConsumeRequestedTab: () -> Unit = {},
     onPickGameDirectory: () -> Unit,
     onImportLocalRuntimePack: () -> Unit,
     onPickSaveImportFile: () -> Unit,
@@ -90,9 +107,11 @@ fun ShioriAppRoot(
 ) {
     val workGroups by viewModel.workGroups.collectAsState()
     val selectedGroupDir by viewModel.selectedGroupDirPath.collectAsState()
+    val selectedWebProbe by viewModel.selectedGroupWebProbe.collectAsState()
     val fastStorageStates by viewModel.fastStorageStates.collectAsState()
     val runtimeStatus by viewModel.runtimeStatus.collectAsState()
     val runtimeProgress by viewModel.runtimeProgress.collectAsState()
+    val runtimeBatchProgress by viewModel.runtimeBatchProgress.collectAsState()
     val catalog by viewModel.catalog.collectAsState()
     val isMaintenanceBusy by viewModel.isMaintenanceBusy.collectAsState()
     val isResettingWarm by viewModel.isResettingWarm.collectAsState()
@@ -115,13 +134,28 @@ fun ShioriAppRoot(
     val pendingImport by viewModel.pendingImport.collectAsState()
     val saveDialog by viewModel.saveDialog.collectAsState()
 
-    var currentTab by remember { mutableStateOf(TopDestination.LIBRARY) }
+    var currentTab by remember { mutableStateOf(requestedTab ?: TopDestination.LIBRARY) }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val isTabletLayout = windowSizeClass.widthSizeClass != WindowWidthSizeClass.Compact
-    val isExpandedLayout = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded
-    val selectedGroup = remember(workGroups, selectedGroupDir) {
+    LaunchedEffect(requestedTab) {
+        if (requestedTab != null) {
+            currentTab = requestedTab
+            onConsumeRequestedTab()
+        }
+    }
+
+    val isCompact = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Compact
+    val isMedium = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Medium
+    val isExpanded = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded
+
+    val explicitSelectedGroup = remember(workGroups, selectedGroupDir) {
         workGroups.find { it.gameDirPath == selectedGroupDir }
+    }
+    // 平板横屏（Expanded）未显式选中时自动聚焦首作，确保主从分栏丰盈充实
+    val expandedDetailGroup = explicitSelectedGroup ?: if (isExpanded) workGroups.firstOrNull() else null
+
+    LaunchedEffect(expandedDetailGroup?.activeEntry?.id) {
+        viewModel.refreshWebProbeFor(expandedDetailGroup?.activeEntry ?: explicitSelectedGroup?.activeEntry)
     }
 
     LaunchedEffect(Unit) {
@@ -140,17 +174,17 @@ fun ShioriAppRoot(
         }
     }
 
-    // 图底分离：温润暗色藏书阁氛围光晕背景
+    val semantic = ShioriTheme.semanticColors
+
+    // 图底分离：先铺不透明主题底色，再叠顶部温润书房柔光（杜绝浅色窗底透色降低暗色对比度）
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
             .background(
                 Brush.verticalGradient(
-                    listOf(
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.18f),
-                        MaterialTheme.colorScheme.background,
-                        MaterialTheme.colorScheme.background,
-                    ),
+                    0f to semantic.shelfWarmGlow.copy(alpha = 0.34f),
+                    0.26f to Color.Transparent,
                 ),
             ),
     ) {
@@ -159,7 +193,7 @@ fun ShioriAppRoot(
             contentColor = MaterialTheme.colorScheme.onBackground,
             snackbarHost = { SnackbarHost(snackbarHostState) },
             bottomBar = {
-                if (!isTabletLayout) {
+                if (isCompact) {
                     NavigationBar {
                         TopDestination.entries.forEach { dest ->
                             NavigationBarItem(
@@ -178,9 +212,9 @@ fun ShioriAppRoot(
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                if (isTabletLayout) {
+                if (!isCompact) {
                     NavigationRail(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.72f),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.78f),
                     ) {
                         Spacer(Modifier.height(16.dp))
                         TopDestination.entries.forEach { dest ->
@@ -192,7 +226,7 @@ fun ShioriAppRoot(
                             )
                         }
                     }
-                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                 }
 
                 when (currentTab) {
@@ -200,11 +234,12 @@ fun ShioriAppRoot(
                         Row(modifier = Modifier.fillMaxSize()) {
                             LibraryScreen(
                                 workGroups = workGroups,
-                                selectedGroupDirPath = selectedGroupDir,
+                                selectedGroupDirPath = if (isExpanded) expandedDetailGroup?.gameDirPath else selectedGroupDir,
                                 fastStorageStates = fastStorageStates,
                                 runtimeReady = runtimeStatus.isReadyToLaunch && !isMaintenanceBusy,
                                 isMaintenanceBusy = isMaintenanceBusy,
-                                isExpandedWidth = isExpandedLayout,
+                                isExpandedWidth = isExpanded,
+                                isMediumWidth = isMedium,
                                 availableUpdate = availableUpdate,
                                 updateBannerDismissed = updateBannerDismissed,
                                 updateDownloadProgress = updateDownloadProgress,
@@ -219,45 +254,30 @@ fun ShioriAppRoot(
                                 modifier = Modifier.weight(1f),
                             )
 
-                            // 平板宽屏：右侧常驻详情与快捷配置抽屉
-                            if (isExpandedLayout && selectedGroup != null) {
-                                val active = selectedGroup.activeEntry
-                                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            // 平板横屏（Expanded）：常驻 392dp 右侧主从详情栏
+                            if (isExpanded) {
+                                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                                 Surface(
-                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier
-                                        .width(388.dp)
+                                        .width(392.dp)
                                         .fillMaxHeight(),
                                 ) {
-                                    GameDetailPanel(
-                                        group = selectedGroup,
-                                        runtimeStatus = runtimeStatus,
-                                        fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(selectedGroup.gameDirPath)],
-                                        isMaintenanceBusy = isMaintenanceBusy,
-                                        onSelectVariant = { viewModel.switchActiveVariant(selectedGroup.gameDirPath, it.id) },
-                                        onScanMoreVariants = viewModel::inspectDirectoryForImport,
-                                        onLaunch = onLaunchGame,
-                                        onImportFastStorage = { viewModel.importGameToFastStorage(selectedGroup) },
-                                        onCancelFastStorageImport = { viewModel.cancelFastStorageImport(selectedGroup.gameDirPath) },
-                                        onReleaseFastStorage = { viewModel.releaseFastStorage(selectedGroup) },
-                                        onRetrySyncFastStorage = { viewModel.retrySyncFastStorageSaves(selectedGroup) },
-                                        onLocaleChange = { viewModel.updateGameLocale(active.id, it) },
-                                        onAutoFitWindowChange = { viewModel.updateGameAutoFitWindow(active.id, it) },
-                                        onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(active.id, it) },
-                                        onDisabledHookDllsChange = { viewModel.updateGameDisabledHookDlls(active.id, it) },
-                                        onRendererChange = { viewModel.updateGameRenderer(active.id, it) },
-                                        onVulkanDriverChange = { viewModel.updateGameVulkanDriver(active.id, it) },
-                                        onWineRuntimeChange = { viewModel.updateGameWineRuntime(active.id, it) },
-                                        onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(active.id, it) },
-                                        onResolutionChange = { viewModel.updateGameResolution(active.id, it) },
-                                        onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(active.id, it) },
-                                        onMountVirtualCdRomChange = { viewModel.updateGameMountVirtualCdRom(active.id, it) },
-                                        onOpenSaves = viewModel::openSaveManager,
-                                        onRescan = viewModel::rescanGame,
-                                        onDeleteVariant = viewModel::deleteVariant,
-                                        onDeleteGroup = { grp, cleanFast -> viewModel.deleteWorkGroup(grp, cleanFast) },
-                                        onGoToRuntime = { currentTab = TopDestination.RUNTIME },
-                                    )
+                                    if (expandedDetailGroup != null) {
+                                        WiredGameDetailPanel(
+                                            group = expandedDetailGroup,
+                                            viewModel = viewModel,
+                                            runtimeStatus = runtimeStatus,
+                                            fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(expandedDetailGroup.gameDirPath)],
+                                            webProbe = selectedWebProbe,
+                                            isMaintenanceBusy = isMaintenanceBusy,
+                                            onLaunch = onLaunchGame,
+                                            onGoToRuntime = { currentTab = TopDestination.RUNTIME },
+                                        )
+                                    } else {
+                                        EmptyDetailPlaceholder()
+                                    }
                                 }
                             }
                         }
@@ -267,15 +287,21 @@ fun ShioriAppRoot(
                         RuntimeScreen(
                             status = runtimeStatus,
                             progress = runtimeProgress,
+                            batchProgress = runtimeBatchProgress,
                             catalog = catalog,
                             gpuRenderer = remember { viewModel.runtimeManager.getGpuRendererString() },
-                            onInstallRequiredOnline = viewModel::installRequiredComponentsOnline,
+                            onInstallPrimaryEngine = viewModel::installRequiredComponentsOnline,
+                            onInstallBackupWow64 = viewModel::installBackupWow64StackOnline,
+                            onCancelDownload = viewModel::cancelRuntimeTask,
                             onInstallSingleOnline = viewModel::installSingleComponentOnline,
                             onReinitializePrefix = viewModel::reinitializePrefix,
                             onImportLocalPack = onImportLocalRuntimePack,
                             onOpenOfficialVcRedist = onOpenOfficialVcRedist,
                             onClearUserDirectX9 = viewModel::clearUserDirectX9Dlls,
-                            isBusy = isMaintenanceBusy || runtimeProgress != null,
+                            hotfixRulesVersion = hotfixRulesState.activeBundle?.rulesVersion,
+                            hotfixRulesBundle = hotfixRulesState.activeBundle,
+                            isBusy = isMaintenanceBusy || runtimeProgress != null || runtimeBatchProgress != null,
+                            modifier = Modifier.weight(1f),
                         )
                     }
 
@@ -289,7 +315,7 @@ fun ShioriAppRoot(
                             onShowCapsuleChange = viewModel::setShowCapsuleOnLaunch,
                             onVerboseDiagnosticsChange = viewModel::setVerboseDiagnostics,
                             onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdates,
-                            onExportDiagnosticBundle = { viewModel.exportDiagnosticBundle(selectedGroup?.activeEntry) },
+                            onExportDiagnosticBundle = { viewModel.exportDiagnosticBundle(expandedDetailGroup?.activeEntry ?: explicitSelectedGroup?.activeEntry) },
                             onClearDiagnosticLogs = viewModel::clearDiagnosticLogs,
                             onResetWarmContainer = viewModel::resetWarmContainer,
                             isResettingWarm = isResettingWarm,
@@ -313,49 +339,30 @@ fun ShioriAppRoot(
                             onTestTelemetryConnection = viewModel::testTelemetryConnection,
                             onFlushTelemetryQueue = viewModel::flushTelemetryQueueNow,
                             onClearTelemetryQueue = viewModel::clearTelemetryQueue,
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
             }
         }
 
-        // 手机端与中等屏：底部优雅弹层展示单作品详情
-        if (!isExpandedLayout && selectedGroup != null && currentTab == TopDestination.LIBRARY) {
-            val active = selectedGroup.activeEntry
+        // 手机竖屏（Compact）：底部 ModalBottomSheet 详情
+        if (isCompact && explicitSelectedGroup != null && currentTab == TopDestination.LIBRARY) {
             ModalBottomSheet(
                 onDismissRequest = { viewModel.selectWorkGroup(null) },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             ) {
-                GameDetailPanel(
-                    group = selectedGroup,
+                WiredGameDetailPanel(
+                    group = explicitSelectedGroup,
+                    viewModel = viewModel,
                     runtimeStatus = runtimeStatus,
-                    fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(selectedGroup.gameDirPath)],
+                    fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(explicitSelectedGroup.gameDirPath)],
+                    webProbe = selectedWebProbe,
                     isMaintenanceBusy = isMaintenanceBusy,
-                    onSelectVariant = { viewModel.switchActiveVariant(selectedGroup.gameDirPath, it.id) },
-                    onScanMoreVariants = viewModel::inspectDirectoryForImport,
                     onLaunch = {
                         viewModel.selectWorkGroup(null)
                         onLaunchGame(it)
                     },
-                    onImportFastStorage = { viewModel.importGameToFastStorage(selectedGroup) },
-                    onCancelFastStorageImport = { viewModel.cancelFastStorageImport(selectedGroup.gameDirPath) },
-                    onReleaseFastStorage = { viewModel.releaseFastStorage(selectedGroup) },
-                    onRetrySyncFastStorage = { viewModel.retrySyncFastStorageSaves(selectedGroup) },
-                    onLocaleChange = { viewModel.updateGameLocale(active.id, it) },
-                    onAutoFitWindowChange = { viewModel.updateGameAutoFitWindow(active.id, it) },
-                    onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(active.id, it) },
-                    onDisabledHookDllsChange = { viewModel.updateGameDisabledHookDlls(active.id, it) },
-                    onRendererChange = { viewModel.updateGameRenderer(active.id, it) },
-                    onVulkanDriverChange = { viewModel.updateGameVulkanDriver(active.id, it) },
-                    onWineRuntimeChange = { viewModel.updateGameWineRuntime(active.id, it) },
-                    onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(active.id, it) },
-                    onResolutionChange = { viewModel.updateGameResolution(active.id, it) },
-                    onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(active.id, it) },
-                    onMountVirtualCdRomChange = { viewModel.updateGameMountVirtualCdRom(active.id, it) },
-                    onOpenSaves = viewModel::openSaveManager,
-                    onRescan = viewModel::rescanGame,
-                    onDeleteVariant = viewModel::deleteVariant,
-                    onDeleteGroup = { grp, cleanFast -> viewModel.deleteWorkGroup(grp, cleanFast) },
                     onGoToRuntime = {
                         viewModel.selectWorkGroup(null)
                         currentTab = TopDestination.RUNTIME
@@ -364,16 +371,100 @@ fun ShioriAppRoot(
             }
         }
 
-        // 多 .exe 目录导入弹窗（支持一键合并收录全部启动项或点选单个）
+        // 平板竖屏（Medium 800×1280）：右侧滑入详情抽屉
+        if (isMedium && currentTab == TopDestination.LIBRARY) {
+            val drawerVisible = explicitSelectedGroup != null
+            BackHandler(enabled = drawerVisible) {
+                viewModel.selectWorkGroup(null)
+            }
+            AnimatedVisibility(
+                visible = drawerVisible,
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.42f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { viewModel.selectWorkGroup(null) },
+                        ),
+                )
+            }
+            AnimatedVisibility(
+                visible = drawerVisible,
+                enter = slideInHorizontally(initialOffsetX = { it }),
+                exit = slideOutHorizontally(targetOffsetX = { it }),
+                modifier = Modifier.align(Alignment.CenterEnd),
+            ) {
+                if (explicitSelectedGroup != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 6.dp,
+                        shadowElevation = 12.dp,
+                        shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
+                        modifier = Modifier
+                            .width(420.dp)
+                            .fillMaxHeight(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .statusBarsPadding(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "作品详情",
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                IconButton(
+                                    onClick = { viewModel.selectWorkGroup(null) },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "关闭详情")
+                                }
+                            }
+                            WiredGameDetailPanel(
+                                group = explicitSelectedGroup,
+                                viewModel = viewModel,
+                                runtimeStatus = runtimeStatus,
+                                fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(explicitSelectedGroup.gameDirPath)],
+                                webProbe = selectedWebProbe,
+                                isMaintenanceBusy = isMaintenanceBusy,
+                                onLaunch = {
+                                    viewModel.selectWorkGroup(null)
+                                    onLaunchGame(it)
+                                },
+                                onGoToRuntime = {
+                                    viewModel.selectWorkGroup(null)
+                                    currentTab = TopDestination.RUNTIME
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 多启动项目录导入弹窗
         val importChoice = pendingImport
         if (importChoice != null) {
             AlertDialog(
                 onDismissRequest = viewModel::dismissPendingImport,
-                title = { Text("收录《${importChoice.gameDir.name}》启动程序") },
+                title = { Text("收录《${importChoice.gameDir.name}》启动项") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "在目录中发现多个可执行文件。您可以一键将全部主程序合并收录为同一张作品卡片（点开卡片随时切换原版/汉化版），或只点选其中单个：",
+                            text = "在目录中发现多个启动入口。可以一键合并收录为同一张作品卡片（点开详情随时切换版本），或只选择单个：",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -385,9 +476,11 @@ fun ShioriAppRoot(
                                         importChoice.primaryCandidates.map { it.file },
                                     )
                                 },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp),
                             ) {
                                 Text(
                                     text = "一键收录全部 ${importChoice.primaryCandidates.size} 个启动项",
@@ -404,9 +497,10 @@ fun ShioriAppRoot(
                             items(importChoice.allCandidates, key = { it.relativePath }) { candidate ->
                                 Surface(
                                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = MaterialTheme.shapes.medium,
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
                                         .clickable {
                                             viewModel.finalizeImport(importChoice.gameDir, candidate.file)
                                         },
@@ -466,6 +560,100 @@ fun ShioriAppRoot(
 }
 
 @Composable
+private fun WiredGameDetailPanel(
+    group: GameWorkGroup,
+    viewModel: MainViewModel,
+    runtimeStatus: io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus,
+    fastStorageState: io.github.caqingtgas.shioribox.runtime.FastGameStorageState?,
+    webProbe: io.github.caqingtgas.shioribox.core.model.WebGameProbeResult,
+    isMaintenanceBusy: Boolean,
+    onLaunch: (GameEntryEntity) -> Unit,
+    onGoToRuntime: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val active = group.activeEntry
+    GameDetailPanel(
+        group = group,
+        runtimeStatus = runtimeStatus,
+        fastStorageState = fastStorageState,
+        webProbe = webProbe,
+        isMaintenanceBusy = isMaintenanceBusy,
+        onSelectVariant = { viewModel.switchActiveVariant(group.gameDirPath, it.id) },
+        onScanMoreVariants = viewModel::inspectDirectoryForImport,
+        onLaunch = onLaunch,
+        onImportFastStorage = { viewModel.importGameToFastStorage(group) },
+        onCancelFastStorageImport = { viewModel.cancelFastStorageImport(group.gameDirPath) },
+        onReleaseFastStorage = { viewModel.releaseFastStorage(group) },
+        onRetrySyncFastStorage = { includeLarge -> viewModel.retrySyncFastStorageSaves(group, includeLarge) },
+        onResolveFastStorageConflict = { relPath, keepInternal ->
+            viewModel.resolveFastStorageConflict(group, relPath, keepInternal)
+        },
+        onExportLargeAndRelease = { viewModel.exportLargeSavesAndRelease(group) },
+        onRecoverCorruptSaves = { viewModel.recoverCorruptFastSaves(group) },
+        onDiscardCorruptCopy = { viewModel.discardCorruptFastCopy(group) },
+        onLocaleChange = { viewModel.updateGameLocale(active.id, it) },
+        onLaunchTrackChange = { viewModel.updateGameLaunchTrack(active.id, it) },
+        onAutoFitWindowChange = { viewModel.updateGameAutoFitWindow(active.id, it) },
+        onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(active.id, it) },
+        onDisabledHookDllsChange = { viewModel.updateGameDisabledHookDlls(active.id, it) },
+        onRendererChange = { viewModel.updateGameRenderer(active.id, it) },
+        onVulkanDriverChange = { viewModel.updateGameVulkanDriver(active.id, it) },
+        onWineRuntimeChange = { viewModel.updateGameWineRuntime(active.id, it) },
+        onTranslatorPresetChange = { viewModel.updateGameTranslatorPreset(active.id, it) },
+        onResolutionChange = { viewModel.updateGameResolution(active.id, it) },
+        onVirtualDesktopChange = { viewModel.updateGameVirtualDesktop(active.id, it) },
+        onMountVirtualCdRomChange = { viewModel.updateGameMountVirtualCdRom(active.id, it) },
+        onOpenSaves = viewModel::openSaveManager,
+        onRescan = viewModel::rescanGame,
+        onDeleteVariant = viewModel::deleteVariant,
+        onDeleteGroup = { grp, cleanFast -> viewModel.deleteWorkGroup(grp, cleanFast) },
+        onGoToRuntime = onGoToRuntime,
+        modifier = modifier,
+    )
+}
+
+@Composable
+fun EmptyDetailPlaceholder(modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.size(64.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoStories,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(30.dp),
+                    )
+                }
+            }
+            Text(
+                text = "典雅藏书阁",
+                style = MaterialTheme.typography.titleLarge,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = "添加或点选一部作品后，可在此查看封面、管理存档与调整语言区域。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+@Composable
 private fun TelemetryPairingVerifyDialog(
     payload: TelemetryPairingPayload,
     currentEndpointUrl: String,
@@ -485,7 +673,7 @@ private fun TelemetryPairingVerifyDialog(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(14.dp),
+                    shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -558,7 +746,7 @@ private fun TelemetryPairingVerifyDialog(
             Button(
                 onClick = onConfirm,
                 enabled = !isVerifying,
-                shape = RoundedCornerShape(12.dp),
+                shape = MaterialTheme.shapes.small,
             ) {
                 Text(
                     text = if (isVerifying) "验证中…" else "验证并配对",
