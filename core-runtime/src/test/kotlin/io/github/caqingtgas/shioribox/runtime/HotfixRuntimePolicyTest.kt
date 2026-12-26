@@ -602,8 +602,15 @@ class HotfixRuntimePolicyTest {
             rawJsonBytes = rawBytes,
             signatureBase64 = sigB64,
             appVersionCode = 24,
+            builtinBaselineVersion = 2026122501L,
         )
         assertTrue("Expected repository rules-bundle.json to validate for v0.3.3 (24), got $result", result is RulesVerifyResult.Valid)
+        val retiredInV04 = HotfixRulesVerifier.parseAndValidate(
+            rawJsonBytes = rawBytes,
+            signatureBase64 = sigB64,
+            appVersionCode = 25,
+        )
+        assertTrue("Expected v0.4.0 baseline to reject retired #2026122601 bundle, got $retiredInV04", retiredInV04 is RulesVerifyResult.Rejected)
         val bundle = (result as RulesVerifyResult.Valid).bundle
         assertTrue("Expected #2026122601 to retire legacy launchEnvPolicies", bundle.launchEnvPolicies.isEmpty())
 

@@ -367,6 +367,12 @@ internal class SessionMonitor(
             addToSnippet("ShioriBox launcher error: ${it.message}")
             LauncherLogger.error(logsDir, "Monitor", "Session $shortId output read failed: ${it.message}", it)
         }
+        val rendererPresentSummary = runCatching {
+            resources.xServer.renderer?.getPresentationMetricsSummary()?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+        if (rendererPresentSummary != null) {
+            XServerTelemetry.logForSession(shortId, "PresentMetrics", rendererPresentSummary)
+        }
         val keep = shouldRetainWarmServer(forceCold, registryToolLaunch, userStopped, exit)
         val clean = resources.release(prepared.signature.takeIf { keep })
         if (!process.isAlive && launcherExitCode == null) launcherExitCode = process.exitValue()
@@ -379,7 +385,7 @@ internal class SessionMonitor(
             LauncherLogger.error(logsDir, "Monitor", "Crash diagnosis failed for $shortId", it)
             emptyList()
         }
-        val metrics = sessionMetrics()
+        val metrics = sessionMetrics(rendererPresentSummary)
         val outcome = VnSessionOutcome(
             sessionId = sessionId,
             exitCode = finalExit,
@@ -424,11 +430,12 @@ internal class SessionMonitor(
     }
 
     /** Read only this session's bounded telemetry. The Present counter is sampled, never a frame-rate estimate. */
-    private fun sessionMetrics(): Pair<String, String?> {
+    private fun sessionMetrics(rendererPresentSummary: String? = null): Pair<String, String?> {
         val file = File(logsDir, XServerTelemetry.fileNameForSession(shortId))
         var present = 0L
         var connections = 0
         var disconnections = 0
+        var lastAlsaSummary: String? = null
         runCatching {
             if (file.isRegular()) file.forEachLine { line ->
                 when {
@@ -436,12 +443,22 @@ internal class SessionMonitor(
                         line.substringAfter("presentPixmap #").substringBefore(' ').toLongOrNull() ?: 0)
                     "[ALSA] Client connected" in line -> connections++
                     "[ALSA] Client disconnected" in line -> disconnections++
+                    "[ALSA] rate=" in line -> lastAlsaSummary = line.substringAfter("[ALSA] ").trim()
                 }
             }
         }
-        val presentation = "heartbeats=$heartbeats visibleSamples=$visibleSamples maxMappedWindows=$maxMappedWindows " +
+        val basePresentation = "heartbeats=$heartbeats visibleSamples=$visibleSamples maxMappedWindows=$maxMappedWindows " +
             "firstWindowMapMs=${firstWindowMapMs.get()} lastLoggedPresent=$present"
-        val audio = if (connections + disconnections > 0) "connections=$connections disconnections=$disconnections" else null
+        val presentation = if (!rendererPresentSummary.isNullOrBlank()) {
+            "$basePresentation | $rendererPresentSummary"
+        } else {
+            basePresentation
+        }
+        val audioParts = buildList {
+            if (connections + disconnections > 0) add("connections=$connections disconnections=$disconnections")
+            if (!lastAlsaSummary.isNullOrBlank()) add(lastAlsaSummary!!)
+        }
+        val audio = audioParts.takeIf { it.isNotEmpty() }?.joinToString(" | ")
         return presentation to audio
     }
 
