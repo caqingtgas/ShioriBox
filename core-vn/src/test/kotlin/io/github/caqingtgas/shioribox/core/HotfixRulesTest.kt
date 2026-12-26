@@ -138,12 +138,12 @@ class HotfixRulesTest {
             appVersionCode = 21,
         )
         assertTrue(valid is RulesVerifyResult.Valid, "Expected Valid for v0.3.0 (21) but got $valid")
-        val validV031 = HotfixRulesVerifier.parseAndValidate(
+        val validV033 = HotfixRulesVerifier.parseAndValidate(
             rawJsonBytes = rawBytes,
             signatureBase64 = sigB64,
-            appVersionCode = 22,
+            appVersionCode = 24,
         )
-        assertTrue(validV031 is RulesVerifyResult.Valid, "Expected Valid for v0.3.1 (22) but got $validV031")
+        assertTrue(validV033 is RulesVerifyResult.Valid, "Expected Valid for v0.3.3 (24) but got $validV033")
         val parsed = (valid as RulesVerifyResult.Valid).bundle
         assertEquals(HotfixRulesConstants.SUPPORTED_SCHEMA_VERSION, parsed.schemaVersion)
         assertTrue(
@@ -151,18 +151,20 @@ class HotfixRulesTest {
             "Expected rulesVersion >= ${HotfixRulesConstants.BUILTIN_RULES_VERSION} but got ${parsed.rulesVersion}",
         )
         assertEquals(21, parsed.minAppVersionCode)
+        assertEquals(24, parsed.maxAppVersionCode)
 
-        // Verify live #2026122502 rules behavior (systemnnn stub -> CNC_DDRAW, DXVK alloc failure -> dxvk-memory-alloc-failed).
-        val systemNnnStubPreset = AdrenoPresetRouter.recommendPreset(
-            engine = EngineMatch("systemnnn", "SystemNNN", 80, emptyList(), GameLocale.JA_JP, RendererBackend.WINED3D),
-            pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, usesDirectDraw = false, usesDirect3d9 = false, usesDirect3d11 = false),
-            gpuRenderer = "Adreno (TM) 740",
-            hotfixRules = parsed,
+        // Verify #2026122601 hotfix retired redundant presetRules & legacy DXVK env overrides while keeping diagnostics.
+        assertTrue(parsed.presetRules.isEmpty(), "Expected retired presetRules to be empty")
+        assertTrue(parsed.launchEnvPolicies.isEmpty(), "Expected retired launchEnvPolicies to be empty")
+        val tooNewApp = HotfixRulesVerifier.parseAndValidate(
+            rawJsonBytes = rawBytes,
+            signatureBase64 = sigB64,
+            appVersionCode = 25,
         )
-        assertEquals(RendererBackend.CNC_DDRAW, systemNnnStubPreset.renderer)
+        assertTrue(tooNewApp is RulesVerifyResult.Rejected, "Expected v0.4.0+ (25) to reject v0.3.x hotfix")
 
         val systemNnnD3d9Preset = AdrenoPresetRouter.recommendPreset(
-            engine = EngineMatch("systemnnn", "SystemNNN", 80, emptyList(), GameLocale.JA_JP, RendererBackend.WINED3D),
+            engine = EngineMatch("systemnnn", "SystemNNN", 80, emptyList(), GameLocale.JA_JP, RendererBackend.CNC_DDRAW),
             pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, usesDirectDraw = false, usesDirect3d9 = true, usesDirect3d11 = false),
             gpuRenderer = "Adreno (TM) 740",
             hotfixRules = parsed,

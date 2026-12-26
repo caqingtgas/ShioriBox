@@ -583,7 +583,7 @@ class HotfixRuntimePolicyTest {
     }
 
     @Test
-    fun repositoryRulesBundleInjects32BitDxvkTuningWithoutAffectingArm64EcOrZink() {
+    fun repositoryRulesBundleRetiresLegacyDxvkEnvOverridesAcrossAllBackends() {
         var dir: File? = File(System.getProperty("user.dir") ?: ".").canonicalFile
         var rulesDir: File? = null
         while (dir != null) {
@@ -601,10 +601,11 @@ class HotfixRuntimePolicyTest {
         val result = HotfixRulesVerifier.parseAndValidate(
             rawJsonBytes = rawBytes,
             signatureBase64 = sigB64,
-            appVersionCode = 21,
+            appVersionCode = 24,
         )
-        assertTrue("Expected repository rules-bundle.json to validate, got $result", result is RulesVerifyResult.Valid)
+        assertTrue("Expected repository rules-bundle.json to validate for v0.3.3 (24), got $result", result is RulesVerifyResult.Valid)
         val bundle = (result as RulesVerifyResult.Valid).bundle
+        assertTrue("Expected #2026122601 to retire legacy launchEnvPolicies", bundle.launchEnvPolicies.isEmpty())
 
         fun baseEnv(): MutableMap<String, String> = linkedMapOf(
             "WRAPPER_DISABLE_PLACED" to "0",
@@ -613,69 +614,64 @@ class HotfixRuntimePolicyTest {
             "WRAPPER_RESOURCE_TYPE" to "auto",
         )
 
-        // 1. 32-bit WoW64 + DXVK_MODERN receives 2048 MiB VRAM cap and DXVK_CONFIG tuning.
-        val dxvkModernEnv = baseEnv()
+        // 1. Live repository rules must no longer inject WRAPPER_VMEM_MAX_SIZE or DXVK_CONFIG on any backend.
+        for (renderer in listOf(
+            RendererBackend.DXVK_MODERN,
+            RendererBackend.DXVK_SAREK,
+            RendererBackend.WINED3D,
+            RendererBackend.CNC_DDRAW,
+        )) {
+            for (useArm64Ec in listOf(false, true)) {
+                val env = baseEnv()
+                val applied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
+                    env = env,
+                    renderer = renderer,
+                    useArm64Ec = useArm64Ec,
+                    engineId = "ai6win",
+                    gpuGeneration = AdrenoGeneration.ADRENO_7XX_TURNIP,
+                    policies = bundle.launchEnvPolicies,
+                )
+                assertTrue("Expected no policy for $renderer / arm64ec=$useArm64Ec", applied.isEmpty())
+                assertFalse("WRAPPER_VMEM_MAX_SIZE" in env)
+                assertFalse("DXVK_CONFIG" in env)
+            }
+        }
+
+        // 2. Keep coverage for explicit hotfix launchEnvPolicies matching and protected-key isolation.
+        val syntheticPolicies = listOf(
+            HotfixLaunchEnvPolicy(
+                policyId = "synthetic-dxvk-policy",
+                renderers = listOf(RendererBackend.DXVK_MODERN, RendererBackend.DXVK_SAREK),
+                useArm64Ec = false,
+                setEnv = mapOf("DXVK_CONFIG" to "dxvk.numCompilerThreads = 2"),
+            ),
+        )
+        val modernEnv = baseEnv()
         val modernApplied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
-            env = dxvkModernEnv,
+            env = modernEnv,
             renderer = RendererBackend.DXVK_MODERN,
             useArm64Ec = false,
             engineId = "ai6win",
             gpuGeneration = AdrenoGeneration.ADRENO_7XX_TURNIP,
-            policies = bundle.launchEnvPolicies,
+            policies = syntheticPolicies,
         )
-        assertEquals(listOf("wow64-dxvk-32bit-vmem-tuning"), modernApplied)
-        assertEquals("2048", dxvkModernEnv["WRAPPER_VMEM_MAX_SIZE"])
-        assertEquals(
-            "d3d9.maxAvailableMemory = 2048; d3d9.textureMemory = 64; dxvk.numCompilerThreads = 2; d3d9.presentInterval = 1",
-            dxvkModernEnv["DXVK_CONFIG"],
-        )
-        assertEquals("0", dxvkModernEnv["WRAPPER_DISABLE_PLACED"])
-        assertEquals("info,error", dxvkModernEnv["WRAPPER_LOG_LEVEL"])
-        assertEquals("VK_EXT_swapchain_maintenance1;VK_KHR_present_id", dxvkModernEnv["WRAPPER_EXTENSION_BLACKLIST"])
-        assertEquals("auto", dxvkModernEnv["WRAPPER_RESOURCE_TYPE"])
+        assertEquals(listOf("synthetic-dxvk-policy"), modernApplied)
+        assertEquals("dxvk.numCompilerThreads = 2", modernEnv["DXVK_CONFIG"])
+        assertEquals("0", modernEnv["WRAPPER_DISABLE_PLACED"])
+        assertEquals("info,error", modernEnv["WRAPPER_LOG_LEVEL"])
+        assertEquals("VK_EXT_swapchain_maintenance1;VK_KHR_present_id", modernEnv["WRAPPER_EXTENSION_BLACKLIST"])
 
-        // 2. 32-bit WoW64 + DXVK_SAREK also receives the tuning.
-        val dxvkSarekEnv = baseEnv()
-        val sarekApplied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
-            env = dxvkSarekEnv,
-            renderer = RendererBackend.DXVK_SAREK,
-            useArm64Ec = false,
-            engineId = "ai6win",
-            gpuGeneration = AdrenoGeneration.ADRENO_6XX,
-            policies = bundle.launchEnvPolicies,
-        )
-        assertEquals(listOf("wow64-dxvk-32bit-vmem-tuning"), sarekApplied)
-        assertEquals("2048", dxvkSarekEnv["WRAPPER_VMEM_MAX_SIZE"])
-
-        // 3. 64-bit ARM64EC + DXVK_MODERN (Unity) must remain untouched.
-        val arm64EcEnv = baseEnv()
+        val arm64Env = baseEnv()
         val arm64Applied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
-            env = arm64EcEnv,
+            env = arm64Env,
             renderer = RendererBackend.DXVK_MODERN,
             useArm64Ec = true,
             engineId = "unity",
             gpuGeneration = AdrenoGeneration.ADRENO_7XX_TURNIP,
-            policies = bundle.launchEnvPolicies,
+            policies = syntheticPolicies,
         )
         assertTrue(arm64Applied.isEmpty())
-        assertFalse("WRAPPER_VMEM_MAX_SIZE" in arm64EcEnv)
-        assertFalse("DXVK_CONFIG" in arm64EcEnv)
-
-        // 4. WINED3D (Zink) and CNC_DDRAW must remain untouched.
-        for (otherRenderer in listOf(RendererBackend.WINED3D, RendererBackend.CNC_DDRAW)) {
-            val otherEnv = baseEnv()
-            val otherApplied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
-                env = otherEnv,
-                renderer = otherRenderer,
-                useArm64Ec = false,
-                engineId = "systemnnn",
-                gpuGeneration = AdrenoGeneration.ADRENO_7XX_TURNIP,
-                policies = bundle.launchEnvPolicies,
-            )
-            assertTrue("Expected no policy for $otherRenderer", otherApplied.isEmpty())
-            assertFalse("WRAPPER_VMEM_MAX_SIZE" in otherEnv)
-            assertFalse("DXVK_CONFIG" in otherEnv)
-        }
+        assertFalse("DXVK_CONFIG" in arm64Env)
     }
 
     @Test

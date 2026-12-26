@@ -1,40 +1,16 @@
 {
   "schemaVersion": 1,
-  "rulesVersion": 2026122502,
+  "rulesVersion": 2026122601,
   "minAppVersionCode": 21,
-  "publishedAtUtc": "2026-12-25T16:00:00Z",
-  "notesZh": "v0.3.0 首条实战热更：为 32 位 WoW64 + DXVK 注入 2048 MiB 显存上限与 D3D9 内存/帧率收敛，为 SystemNNN 外部启动器补齐 cnc-ddraw 默认路由，并细化 DXVK 显存分配失败诊断。",
+  "maxAppVersionCode": 24,
+  "publishedAtUtc": "2026-12-26T12:10:00Z",
+  "notesZh": "v0.3.x 紧急止血热更：撤下跨版本反噬的 32 位 DXVK 显存/纹理/呈现环境覆盖与已内置的 SystemNNN 预设，仅保留 DXVK 显存分配失败诊断规则。",
   "runtimeCatalogOverrides": [],
   "engineFingerprints": [],
   "chromiumEngineIds": [],
   "packerSectionNames": [],
-  "presetRules": [
-    {
-      "ruleId": "systemnnn-default-cnc-ddraw",
-      "engineIds": [
-        "systemnnn"
-      ],
-      "requiresD3d9": false,
-      "requiresD3d11": false,
-      "renderer": "CNC_DDRAW",
-      "noteZh": "SystemNNN 2D 引擎及其外部启动器默认使用 cnc-ddraw 托管渲染。"
-    }
-  ],
-  "launchEnvPolicies": [
-    {
-      "policyId": "wow64-dxvk-32bit-vmem-tuning",
-      "renderers": [
-        "DXVK_MODERN",
-        "DXVK_SAREK"
-      ],
-      "useArm64Ec": false,
-      "setEnv": {
-        "WRAPPER_VMEM_MAX_SIZE": "2048",
-        "DXVK_CONFIG": "d3d9.maxAvailableMemory = 2048; d3d9.textureMemory = 64; dxvk.numCompilerThreads = 2; d3d9.presentInterval = 1"
-      },
-      "unsetEnv": []
-    }
-  ],
+  "presetRules": [],
+  "launchEnvPolicies": [],
   "cncDdrawDefaults": {},
   "cncDdrawSectionOverrides": {},
   "crashDoctorRules": [
