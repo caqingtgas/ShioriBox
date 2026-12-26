@@ -369,6 +369,7 @@ class FastGameStorageV4Test {
         assertEquals(FastSyncOutcome.PARTIAL_LARGE_FILES, result.outcome)
         assertTrue(result.hasPendingIssues)
         assertEquals(listOf("save/large.sav"), result.skippedLargeFiles)
+        assertEquals(internal, manager().resolveSaveSourceDir(path))
         assertTrue(manager.releaseFastCopy(path, { false }).isFailure)
         val streamed = manager.syncModifiedFilesBackToExternal(path, includeLargeFiles = true).getOrThrow()
         assertFalse(streamed.hasPendingIssues)

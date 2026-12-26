@@ -425,6 +425,24 @@ class FastGameStorageManager internal constructor(
         }
     }
 
+    /** Launch readiness is stricter than read-only rescue of pending saves. Never guess on lock failure. */
+    fun resolveSaveSourceDir(externalDirPath: String): File {
+        val copy = copyFor(externalDirPath)
+        check(copy.lock.tryLock()) { BUSY }
+        try {
+            check(_states.value[copy.norm]?.phase != FastGameCopyPhase.CORRUPT)
+            val meta = copy.load() ?: return copy.source
+            check(copy.dir.canRead() && !hasBrokenExecutable(copy.dir, meta))
+            // A clean copy with only external edits is waiting to be refreshed on next launch.
+            return if (!meta.pending && meta.pendingRefreshFiles.isNotEmpty()) copy.source else copy.dir
+        } catch (e: Exception) {
+            if (copy.owner == null) copy.publish(copy.corrupt())
+            throw IllegalStateException("高速副本损坏，请先使用救援导出保留存档", e)
+        } finally {
+            copy.lock.unlock()
+        }
+    }
+
     fun resolveReadyExecutable(externalDirPath: String, relativeExePath: String): Pair<File, File>? {
         val copy = copyFor(externalDirPath)
         if (!copy.lock.tryLock()) return null

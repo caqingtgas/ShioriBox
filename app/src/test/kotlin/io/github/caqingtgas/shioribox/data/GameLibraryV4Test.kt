@@ -227,6 +227,54 @@ class GameLibraryV4Test {
     }
 
     @Test
+    fun pendingAndConflictingSavesExportFromFastStorageWhileCorruptionRequiresRescue() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+        val slot = File(dir, "save/slot.sav").apply { parentFile!!.mkdirs(); writeText("old") }
+        val copy = storage.importToFastStorage(dir.path, { false }).getOrThrow()
+        val newest = File(copy.fastDirPath, "save/slot.sav")
+        assertTrue(repo.acquireSessionOccupancy(dir.path, "aborted"))
+        assertTrue(repo.abortSessionOccupancy(dir.path, "aborted"))
+        assertTrue(repo.acquireSessionOccupancy(dir.path, "interrupted"))
+        newest.writeText("new progress")
+        assertTrue(repo.releaseSessionOccupancy(dir.path, "interrupted"))
+        suspend fun checkArchive() {
+            assertEquals(newest.parent, repo.locateSaves(game).single().absolutePath)
+            val (zip, manifest) = repo.exportSaves(game).getOrThrow()
+            assertTrue(manifest.sourceDevice.contains("高速副本"))
+            ZipFile(zip).use { archive ->
+                val entry = archive.getEntry("saves/GAME_DIR/save/slot.sav")
+                assertEquals("new progress", archive.getInputStream(entry).reader().use { it.readText() })
+            }
+        }
+        checkArchive()
+        slot.writeText("other device")
+        assertEquals(1, storage.syncModifiedFilesBackToExternal(dir.path).getOrThrow().conflicts.size)
+        checkArchive()
+        assertEquals("other device", slot.readText())
+        File(copy.fastDirPath, "Game.exe").writeText("")
+        assertTrue(repo.exportSaves(game).exceptionOrNull()?.message.orEmpty().contains("救援"))
+        assertTrue(runCatching { repo.locateSaves(game) }.isFailure)
+        assertEquals("new progress", newest.readText())
+    }
+
+    @Test
+    fun corruptCopyNotifiesTheListOnlyDialogAndStillFailsArchiveExport() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+        File(dir, "slot.sav").writeText("stale")
+        val copy = storage.importToFastStorage(dir.path, { false }).getOrThrow()
+        File(copy.fastDirPath, "slot.sav").writeText("latest")
+        File(copy.fastDirPath, FastGameStorageManager.META_FILENAME).delete()
+        val notices = mutableListOf<String>()
+        val withNotice = GameLibraryRepository(files, "lib", dao, runtime,
+            fastGameStorageManager = storage, onSaveLookupError = { notices.add(it) })
+        assertTrue(withNotice.locateSaves(game).isEmpty())
+        assertTrue(notices.single().contains("救援导出"))
+        assertTrue(withNotice.exportSaves(game).isFailure)
+        assertEquals("latest", File(copy.fastDirPath, "slot.sav").readText())
+        assertEquals("stale", File(dir, "slot.sav").readText())
+    }
+
+    @Test
     fun webAndUnitySaveArchiveRoundTripUsesOnlyTheChosenWork() = runBlocking {
         File(dir, "index.html").writeText("<html></html>")
         val entry = repo.importGame(dir)

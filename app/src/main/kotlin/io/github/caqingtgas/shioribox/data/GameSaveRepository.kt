@@ -40,7 +40,7 @@ internal class GameSaveRepository(
     private val gameDao: GameEntryDao,
     private val runtimeManager: ShioriRuntimeManager,
     private val fastGameStorageManager: FastGameStorageManager?,
-    private val resolveEffectiveGameDir: (GameEntryEntity) -> File,
+    private val resolveSaveSourceDir: (GameEntryEntity) -> File,
 ) {
     private fun roots(entity: GameEntryEntity, gameDir: File): SaveRoots {
         // Save management must still work when the web files are temporarily unavailable.
@@ -49,7 +49,7 @@ internal class GameSaveRepository(
     }
 
     suspend fun locateSaves(entity: GameEntryEntity) = withContext(Dispatchers.IO) {
-        locate(entity, roots(entity, resolveEffectiveGameDir(entity)))
+        locate(entity, roots(entity, resolveSaveSourceDir(entity)))
     }
 
     private suspend fun locate(entity: GameEntryEntity, roots: SaveRoots): List<SaveLocationSummary> {
@@ -94,7 +94,7 @@ internal class GameSaveRepository(
     suspend fun exportSaves(entity: GameEntryEntity): Result<Pair<File, SaveArchiveManifest>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val gameDir = resolveEffectiveGameDir(entity)
+                val gameDir = resolveSaveSourceDir(entity)
                 val roots = roots(entity, gameDir)
                 val locations = locate(entity, roots)
                 require(locations.isNotEmpty()) { "未发现可导出的存档文件" }
@@ -106,7 +106,7 @@ internal class GameSaveRepository(
                     outputZip = outFile,
                     gameId = entity.id,
                     gameTitle = entity.title,
-                    sourceDevice = deviceLabel,
+                    sourceDevice = if (gameDir == File(entity.gameDirPath).canonicalFile) deviceLabel else "$deviceLabel · 高速副本",
                     locations = locations,
                     rootDirs = roots.dirs,
                 )

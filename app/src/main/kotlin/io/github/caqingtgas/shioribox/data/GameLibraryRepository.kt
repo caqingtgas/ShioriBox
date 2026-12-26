@@ -18,6 +18,7 @@ import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesConstants
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesStore
+import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
 import io.github.caqingtgas.shioribox.runtime.FastSessionPhase
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
@@ -29,6 +30,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -47,6 +49,7 @@ class GameLibraryRepository internal constructor(
     runtimeManager: ShioriRuntimeManager,
     hotfixRulesStore: HotfixRulesStore? = null,
     private val fastGameStorageManager: FastGameStorageManager? = null,
+    private val onSaveLookupError: ((String) -> Unit)? = null,
 ) {
     constructor(
         context: Context,
@@ -54,9 +57,10 @@ class GameLibraryRepository internal constructor(
         runtimeManager: ShioriRuntimeManager,
         hotfixRulesStore: HotfixRulesStore? = null,
         fastGameStorageManager: FastGameStorageManager? = null,
+        onSaveLookupError: ((String) -> Unit)? = null,
     ) : this(
         context.filesDir, context.applicationInfo.nativeLibraryDir, gameDao,
-        runtimeManager, hotfixRulesStore, fastGameStorageManager,
+        runtimeManager, hotfixRulesStore, fastGameStorageManager, onSaveLookupError,
     )
 
     private val json = Json { prettyPrint = true; ignoreUnknownKeys = true }
@@ -64,7 +68,7 @@ class GameLibraryRepository internal constructor(
     private val autoFitMutexes = ConcurrentHashMap<String, Mutex>()
     private val pendingAutoFit = ConcurrentHashMap<String, Boolean>()
     private val inspector = GameInspector(filesDir, gameDao, runtimeManager::getGpuRendererString, runtimeManager::getLogsDir)
-    private val saves = GameSaveRepository(filesDir, gameDao, runtimeManager, fastGameStorageManager, ::resolveEffectiveGameDir)
+    private val saves = GameSaveRepository(filesDir, gameDao, runtimeManager, fastGameStorageManager, ::resolveSaveSourceDir)
     private val diagnostics = DiagnosticExporter(
         filesDir, nativeLibraryDir, gameDao, runtimeManager, hotfixRulesStore, fastGameStorageManager, ::resolveEffectiveGameDir,
     )
@@ -246,7 +250,7 @@ class GameLibraryRepository internal constructor(
         }
 
     /**
-     * Resolves the effective game directory for launching, save management, and engine log collection:
+     * Resolves the effective game directory for launching and engine log collection:
      * returns the ready internal fast copy (`filesDir/fast_games/<dirKey>/`) when intact and the
      * target executable passes non-empty + baseline size verification, otherwise safely falls back
      * to the original external directory without deleting the fast copy or its saves.
@@ -261,6 +265,9 @@ class GameLibraryRepository internal constructor(
 
     fun isUsingFastInternalStorage(entity: GameEntryEntity): Boolean =
         fastGameStorageManager?.resolveReadyExecutable(entity.gameDirPath, entity.executableName) != null
+
+    fun resolveSaveSourceDir(entity: GameEntryEntity): File =
+        fastGameStorageManager?.resolveSaveSourceDir(entity.gameDirPath) ?: File(entity.gameDirPath).canonicalFile
 
     suspend fun updateLaunchTrack(gameId: String, track: LaunchTrack) = withContext(Dispatchers.IO) {
         if (track == LaunchTrack.AUTO) {
@@ -406,7 +413,16 @@ class GameLibraryRepository internal constructor(
             }
         }
 
-    suspend fun locateSaves(entity: GameEntryEntity) = saves.locateSaves(entity)
+    /** The existing dialog takes a list only. Surface errors via the storage notice channel. */
+    suspend fun locateSaves(entity: GameEntryEntity): List<SaveLocationSummary> = try {
+        saves.locateSaves(entity)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        val notify = onSaveLookupError ?: throw error
+        notify("存档定位失败：${error.message ?: "请检查存储权限"}")
+        emptyList()
+    }
     suspend fun exportSaves(entity: GameEntryEntity) = saves.exportSaves(entity)
     suspend fun importSaves(entity: GameEntryEntity, inputZip: File) = saves.importSaves(entity, inputZip)
 

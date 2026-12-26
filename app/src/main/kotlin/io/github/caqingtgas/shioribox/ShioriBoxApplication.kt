@@ -87,6 +87,7 @@ class ShioriBoxApplication : Application() {
             runtimeManager = runtimeManager,
             hotfixRulesStore = hotfixRulesStore,
             fastGameStorageManager = fastGameStorageManager,
+            onSaveLookupError = ::emitFastStorageNotice,
         )
         telemetryCoordinator = TelemetryCoordinator(this, preferences, runtimeManager, repository)
         appUpdateChecker = AppUpdateChecker(this)
