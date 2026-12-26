@@ -11,6 +11,7 @@ import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesStore
 import io.github.caqingtgas.shioribox.data.GameLibraryRepository.LogcatCaptureResult
 import io.github.caqingtgas.shioribox.diag.MultiEngineLogCollector
+import io.github.caqingtgas.shioribox.runtime.ArchiveExtractor
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
@@ -24,6 +25,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 internal class DiagnosticExporter(
     private val filesDir: File,
@@ -34,6 +38,49 @@ internal class DiagnosticExporter(
     private val fastGameStorageManager: FastGameStorageManager?,
     private val resolveEffectiveGameDir: (GameEntryEntity) -> File,
 ) {
+    @Serializable
+    private data class WindowsSession(val gameId: String, val workKey: String, val useArm64Ec: Boolean)
+    private val lastWindowsSession = File(filesDir, "last_windows_session.json")
+
+    fun recordLastWindowsSession(gameId: String, prefixDir: File, useArm64Ec: Boolean) {
+        val key = requireNotNull(prefixDir.parentFile).name
+        require(prefixDir == runtimeManager.getPrefixDir(key, useArm64Ec))
+        val record = WindowsSession(gameId, key, useArm64Ec)
+        ArchiveExtractor.writeTextIfChangedNoFollow(filesDir, lastWindowsSession, Json.encodeToString(record))
+    }
+
+    /** Rebuild the path from the current library row. A stale/deleted work cannot redirect inspection. */
+    private suspend fun diagnosticTarget(
+        selected: GameEntryEntity?,
+        status: RuntimeInstallStatus,
+    ): Pair<GameEntryEntity, File>? {
+        val last = runCatching {
+            if (Files.isRegularFile(lastWindowsSession.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                Json.decodeFromString<WindowsSession>(lastWindowsSession.readText())
+            } else null
+        }.getOrNull()
+        val recorded = last?.let { record ->
+            (selected ?: gameDao.getById(record.gameId))?.takeIf {
+                it.id == record.gameId && it.workKey() == record.workKey
+            }
+        }
+        val entry = selected ?: recorded ?: gameDao.listAll()
+            .filter { it.lastPlayedEpochMs > 0 && !it.isWebEntry() && it.executableName.endsWith(".exe", true) }
+            .maxByOrNull { it.lastPlayedEpochMs } ?: return null
+        val key = entry.workKey()
+        val preferred = if (recorded != null) last.useArm64Ec else status.useArm64EcFor(entry.parsedWineRuntime())
+        val home = runtimeManager.getPrefixDir(key, preferred)
+        val alternate = runtimeManager.getPrefixDir(key, !preferred)
+        val prefix = when {
+            recorded != null -> home
+            selected == null && runtimeManager.getPrefixDir() == alternate -> alternate
+            !File(home, ".wine").isDirectory && File(alternate, ".wine").isDirectory -> alternate
+            else -> home
+        }
+        ArchiveExtractor.assertNoSymlinkAncestors(filesDir, File(prefix, ".wine/drive_c/users"))
+        return entry to prefix
+    }
+
     suspend fun getDiagnosticLogStats(): Pair<Int, Long> = withContext(Dispatchers.IO) {
         val logsDir = runtimeManager.getLogsDir()
         if (!Files.isDirectory(logsDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return@withContext 0 to 0L
@@ -113,15 +160,17 @@ internal class DiagnosticExporter(
             selectedPerSession.addAll(allLogFiles.filterNot { it in selectedPerSession }.take(4))
 
             val status = runtimeManager.getStatus()
+            val target = if (rawDebugMode) diagnosticTarget(game, status) else null
+            val entry = target?.first ?: game
             if (rawDebugMode) {
                 // Insert snapshot and logcat early so they always stay pinned ahead of older per-session logs.
-                val prefix = game?.let { runtimeManager.prefixFor(it, status) }
+                val prefix = target?.second
                 collected["env_snapshot.txt"] = buildEnvironmentSnapshot(statusOverride = status, prefixDir = prefix)
                 collected["logcat.log"] = captureProcessLogcat()
                 prefix?.let(::collectLatestUnityPlayerLog)?.let { (label, content) ->
                     collected[label] = content
                 }
-                val gameDir = game?.let { resolveEffectiveGameDir(it) }
+                val gameDir = entry?.let { resolveEffectiveGameDir(it) }
                 val engineLogs = runCatching {
                     MultiEngineLogCollector.collectEngineLogs(
                         gameDir = gameDir,
@@ -149,9 +198,9 @@ internal class DiagnosticExporter(
                 appendLine("""  "device": "${Build.MANUFACTURER} ${Build.MODEL}",""")
                 appendLine("""  "androidSdk": ${Build.VERSION.SDK_INT},""")
                 appendLine("""  "gpuRenderer": "${runtimeManager.getGpuRendererString().replace("\"", "'")}",""")
-                appendLine("""  "engine": "${game?.engineId ?: "none"}",""")
-                appendLine("""  "locale": "${game?.selectedLocale ?: "none"}",""")
-                appendLine("""  "renderer": "${game?.rendererBackend ?: "none"}",""")
+                appendLine("""  "engine": "${entry?.engineId ?: "none"}",""")
+                appendLine("""  "locale": "${entry?.selectedLocale ?: "none"}",""")
+                appendLine("""  "renderer": "${entry?.rendererBackend ?: "none"}",""")
                 appendLine("""  "runtimeReady": ${status.isReadyToLaunch}""")
                 appendLine("}")
             }
@@ -160,7 +209,7 @@ internal class DiagnosticExporter(
                 sessionId = sessionId,
                 metadataJson = meta,
                 rawLogs = collected,
-                gameDirPath = game?.gameDirPath,
+                gameDirPath = entry?.gameDirPath,
                 sanitizePaths = !rawDebugMode,
             )
             outZip
@@ -284,7 +333,7 @@ internal class DiagnosticExporter(
         appendLine("LAV registered=${status.lavRegisteredArchs.sorted()}")
         for (arm in listOf(true, false)) {
             val template = runtimeManager.getTemplateDir(arm)
-            val meta = File(template, ".shiori_template_meta.json")
+            val meta = File(template, ".wine/.shiori_template_meta.json")
             appendLine("template=$template meta=${meta.isFile} wine=${runtimeManager.getWineRoot(arm)}")
         }
         appendLine("isolatedPrefix=${prefixDir ?: "none"}")

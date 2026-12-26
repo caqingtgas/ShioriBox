@@ -27,9 +27,10 @@ sealed class WarmServerResetResult {
     data class CleanupFailed(val detail: String) : WarmServerResetResult()
 }
 
-class ShioriLaunchOrchestrator(
+class ShioriLaunchOrchestrator @JvmOverloads constructor(
     @Suppress("UNUSED_PARAMETER") context: Context,
     private val runtimeManager: ShioriRuntimeManager,
+    private val onWindowsSessionStarted: (String, File, Boolean) -> Unit = { _, _, _ -> },
 ) {
     fun prepareEnvironment(
         request: VnLaunchRequest,
@@ -95,6 +96,9 @@ class ShioriLaunchOrchestrator(
             val prepared = prepareSession(resources, onStage)
             val prepareMs = msSince(prepareStarted)
             resources.start(prepared, onStage)
+            runCatching {
+                onWindowsSessionStarted(request.gameId, resources.container.prefixRoot, resources.container.useArm64Ec)
+            }.onFailure { LauncherLogger.error(logsDir, "Launch", "Cannot record the active Wine prefix", it) }
             val session = RunningVnSession(resources)
             val monitor = SessionMonitor(session, prepared, prepareMs, onLogLine, onFinished)
             activeSessionHolder.set(session)

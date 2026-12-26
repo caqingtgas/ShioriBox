@@ -80,6 +80,9 @@ class GameLibraryRepository internal constructor(
     internal var lastWindowsLaunch: GameEntryEntity? = null
         private set
 
+    fun recordLastWindowsSession(gameId: String, prefixDir: File, useArm64Ec: Boolean) =
+        diagnostics.recordLastWindowsSession(gameId, prefixDir, useArm64Ec)
+
     fun observeGames(): Flow<List<GameEntryEntity>> = gameDao.observeAll()
 
     suspend fun getGame(id: String): GameEntryEntity? = withContext(Dispatchers.IO) {
