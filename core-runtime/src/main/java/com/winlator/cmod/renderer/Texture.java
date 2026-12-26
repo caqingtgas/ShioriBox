@@ -135,6 +135,16 @@ public class Texture {
         }
     }
 
+    /** Called after eglDestroyContext. A late teardown must not invalidate its replacement. */
+    static void onGlContextDestroyed(long generation) {
+        synchronized (GL_DELETE_LOCK) {
+            if (generation == 0 || generation != activeContextGeneration) return;
+            activeGlContextToken = null;
+            activeContextGeneration++;
+            PENDING_GL_DELETES.clear();
+        }
+    }
+
     /** Drains any GL texture names deferred while the surface was paused with a preserved context. */
     public static void drainPendingDeletionsOnGlThread() {
         synchronized (GL_DELETE_LOCK) {

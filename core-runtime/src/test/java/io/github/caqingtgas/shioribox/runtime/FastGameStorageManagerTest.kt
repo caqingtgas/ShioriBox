@@ -1,5 +1,6 @@
 package io.github.caqingtgas.shioribox.runtime
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.file.Files
@@ -200,6 +201,42 @@ class FastGameStorageV4Test {
         assertEquals("done", outside.readText())
     }
 
+    @Test fun abortOnlyClearsTheOwnersUnmodifiedPreparationAcrossRestart() = runBlocking {
+        assertTrue(manager.acquireSessionOccupancy(path, "external"))
+        assertTrue(manager.abortSessionOccupancy(path, "external"))
+        assertFalse(manager.isBusyForDir(path))
+        import()
+        outside.change("next")
+        assertTrue(manager.acquireSessionOccupancy(path, "cancel"))
+        assertTrue(meta().sessionDirty)
+        assertFalse(manager.abortSessionOccupancy(path, "someone-else"))
+        assertTrue(manager.isBusyForDir(path))
+        assertTrue(manager.abortSessionOccupancy(path, "cancel"))
+        assertFalse(manager.isBusyForDir(path))
+        assertFalse(meta().sessionDirty)
+        assertEquals("next", inside.readText())
+        val restarted = manager()
+        assertTrue(restarted.acquireSessionOccupancy(path, "launched"))
+        assertTrue(restarted.markSessionPendingSync(path, "launched"))
+        assertFalse(restarted.abortSessionOccupancy(path, "launched"))
+        assertTrue(restarted.isBusyForDir(path))
+        assertTrue(meta().sessionDirty)
+        restarted.syncModifiedFilesBackToExternal(path, sessionId = "launched").getOrThrow()
+        assertTrue(restarted.releaseSessionOccupancy(path, "launched"))
+        assertFalse(meta().sessionDirty)
+    }
+
+    @Test fun lateAbortCannotClearAnActualSaveWriteOrCopyItBack() = runBlocking {
+        import()
+        assertTrue(manager.acquireSessionOccupancy(path, "late"))
+        inside.change("save")
+        assertFalse(manager.abortSessionOccupancy(path, "late"))
+        assertFalse(manager.isBusyForDir(path))
+        assertTrue(meta().sessionDirty)
+        assertEquals("zero", outside.readText())
+        assertEquals("save", inside.readText())
+    }
+
     @Test fun dirtyColdStartRequiresExplicitRecoveryAndKeepsBothCopies() = runBlocking {
         import()
         assertTrue(manager.acquireSessionOccupancy(path, "crash"))
@@ -333,6 +370,7 @@ class FastGameStorageV4Test {
         assertEquals(FastSyncOutcome.PARTIAL_LARGE_FILES, result.outcome)
         assertTrue(result.hasPendingIssues)
         assertEquals(listOf("save/large.sav"), result.skippedLargeFiles)
+        assertEquals(internal, manager().resolveSaveSourceDir(path))
         assertTrue(manager.releaseFastCopy(path, { false }).isFailure)
         val streamed = manager.syncModifiedFilesBackToExternal(path, includeLargeFiles = true).getOrThrow()
         assertFalse(streamed.hasPendingIssues)
@@ -360,6 +398,79 @@ class FastGameStorageV4Test {
         ZipFile(zip).use { assertEquals(size, it.getEntry("huge.bin").size) }
         assertFalse(internal.exists())
         assertFalse(File(external, "huge.bin").exists())
+    }
+
+    private suspend fun largeSave(name: String = "save/large.sav"): File {
+        val large = File(internal, name)
+        RandomAccessFile(large, "rw").use { it.setLength(FastGameStorageManager.MAX_SYNC_FILE_BYTES + 1) }
+        assertTrue(name in sync().skippedLargeFiles)
+        return large
+    }
+
+    @Test fun zipOnlyExportDoesNotReleaseOrWriteBackAndCannotAuthorizeChangedBytes() = runBlocking {
+        import()
+        val file = largeSave()
+        inside.writeText("after sync")
+        val zip = File(temp.root, "external.zip")
+        val receipt = manager.exportLargeSavesToZip(path, zip) { false }.getOrThrow()
+        assertTrue(receipt.verified)
+        assertEquals(listOf("save/large.sav"), receipt.exportedLargeFiles)
+        assertEquals("zero", outside.readText())
+        assertTrue(meta().sessionDirty)
+        assertTrue(file.isFile)
+        val oldTime = file.lastModified()
+        RandomAccessFile(file, "rw").use { it.write(7) }
+        assertTrue(file.setLastModified(oldTime))
+        assertTrue(manager.releaseFastCopy(path, receipt, { false }).isFailure)
+        assertTrue(file.isFile)
+        ZipFile(zip).use { assertEquals(file.length(), it.getEntry("save/large.sav").size) }
+    }
+
+    @Test fun streamExportVerifiesEveryEntryAndCentralDirectoryBeforeSeparateRelease() = runBlocking {
+        import()
+        val file = largeSave()
+        largeSave("save/second.sav")
+        val document = ByteArrayOutputStream()
+        val output = { document.apply { reset() } }
+        var opened = false
+        assertTrue(manager.exportLargeSavesToStream(path, { opened = true; output() }) { true }.isFailure)
+        assertFalse(opened)
+        val unverified = manager.exportLargeSavesToStream(path, output) { false }.getOrThrow()
+        assertFalse(unverified.verified)
+        assertTrue(manager.releaseFastCopy(path, unverified, { false }).isFailure)
+        for (cut in listOf(1, document.size() / 2)) {
+            val broken = manager.exportLargeSavesToStream(path, output, {
+                document.toByteArray().copyOf(document.size() - cut).inputStream()
+            }) { false }
+            assertTrue(broken.isFailure)
+            assertTrue(file.isFile)
+        }
+        val receipt = manager.exportLargeSavesToStream(path, output, { document.toByteArray().inputStream() }) {
+            false
+        }.getOrThrow()
+        assertTrue(receipt.verified)
+        assertEquals(setOf("save/large.sav", "save/second.sav"), receipt.exportedLargeFiles.toSet())
+        assertTrue(file.isFile)
+        assertTrue(manager.releaseFastCopy(path, { false }).isFailure)
+        assertTrue(manager.releaseFastCopy(path, receipt, { true }).isFailure)
+        assertTrue(manager.releaseFastCopy(path, receipt, { false }).isSuccess)
+        assertFalse(internal.exists())
+    }
+
+    @Test fun legacyDeleteFailureAfterUnlinkNeverTriggersCallerCleanupOfVerifiedZip() = runBlocking {
+        import()
+        val size = largeSave().length()
+        val zip = File(temp.root, "only-copy.zip")
+        val result = manager.exportLargeSavesAndRelease(path, zip, { false }) { unlink ->
+            assertTrue(zip.isFile)
+            unlink()
+            error("maintenance release failed")
+        }.onFailure { zip.delete() }.getOrThrow()
+        assertEquals(FastSyncOutcome.FAILED, result.outcome)
+        assertTrue(result.errorZh.orEmpty().contains("maintenance release failed"))
+        assertEquals(listOf("save/large.sav"), result.exportedLargeFiles)
+        assertFalse(internal.exists())
+        ZipFile(zip).use { assertEquals(size, it.getEntry("save/large.sav").size) }
     }
 
     @Test fun importBlockSurfacesConcurrentConflictAndNeverReportsFalseSuccess() = runBlocking {

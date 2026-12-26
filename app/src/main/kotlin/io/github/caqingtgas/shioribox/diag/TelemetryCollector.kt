@@ -291,6 +291,7 @@ internal class TelemetryCollector(
             put("audioMetricsSummary", outcome.audioMetricsSummary)
             put("durationMs", outcome.durationMs)
             put("stopReason", outcome.stopReason)
+            put("userStopped", outcome.userStopped)
             put("findingsCount", outcome.findings.size)
             putJsonArray("findingIds") { outcome.findings.forEach { add(it.ruleId) } }
             putJsonArray("findingTitles") { outcome.findings.forEach { add(it.titleZh) } }

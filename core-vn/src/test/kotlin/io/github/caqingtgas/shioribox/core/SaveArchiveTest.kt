@@ -63,6 +63,27 @@ class SaveArchiveTest {
     }
 
     @Test
+    fun isolatedUnityFindsUnrelatedVendorAndProductForGenericExeAcrossUsers() {
+        val game = temp.resolve("Translation").toFile()
+        File(game, "Game.exe").writeCreatingParents("MZ")
+        val drive = temp.resolve("drive_c").toFile()
+        fun low(profile: String, name: String) = File(drive, "Users/$profile/AppData/LocalLow/$name")
+        low("xuser", "Studio/My Story/progress.bin").writeCreatingParents("save")
+        low("user2", "同人社/星空/slot1.dat").writeCreatingParents("slot")
+        low("public", "Other/Product/file.sav").writeCreatingParents("skip")
+        low("xuser", "Microsoft/Windows/Config").writeCreatingParents("skip")
+        low("xuser", "Studio/Empty").mkdirs()
+        low("xuser", "Studio/Dead/Crashes/2026/error.txt").writeCreatingParents("skip")
+        low("xuser", "Studio/Dead/Player.log").writeCreatingParents("skip")
+        low("xuser", "Studio/TempOnly/a.dmp").writeCreatingParents("skip")
+        Files.createSymbolicLink(low("xuser", "Studio/Linked").toPath(), game.toPath())
+        assertTrue(SaveLocator.locateSaves(game, drive).isEmpty())
+        val found = SaveLocator.locateSaves(game, drive, isIsolatedWorkPrefix = true)
+        assertEquals(setOf("Studio/My Story", "同人社/星空"), found.map { it.relativePath }.toSet())
+        assertTrue(found.all { it.rootType == SaveRootType.APPDATA_LOCALLOW })
+    }
+
+    @Test
     fun webViewFilesRoundTripOnlyUnderTheSpecifiedWorkRoot() {
         val web = temp.resolve("web-source").toFile()
         File(web, "localStorage.json").writeCreatingParents("progress")

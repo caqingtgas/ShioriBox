@@ -7,7 +7,9 @@ import io.github.caqingtgas.shioribox.core.doctor.CrashContext
 import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticFinding
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
+import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import io.github.caqingtgas.shioribox.core.web.WebGameDetector
 import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -388,7 +390,8 @@ internal class SessionMonitor(
         val metrics = sessionMetrics(rendererPresentSummary)
         val outcome = VnSessionOutcome(
             sessionId = sessionId,
-            exitCode = finalExit,
+            exitCode = sessionResultCode(finalExit, userStopped, clean, findings),
+            userStopped = userStopped,
             launcherExitCode = launcherExitCode,
             durationMs = durationMs,
             logFile = logFile.takeIf { it.isFile },
@@ -432,34 +435,10 @@ internal class SessionMonitor(
     /** Read only this session's bounded telemetry. The Present counter is sampled, never a frame-rate estimate. */
     private fun sessionMetrics(rendererPresentSummary: String? = null): Pair<String, String?> {
         val file = File(logsDir, XServerTelemetry.fileNameForSession(shortId))
-        var present = 0L
-        var connections = 0
-        var disconnections = 0
-        var lastAlsaSummary: String? = null
-        runCatching {
-            if (file.isRegular()) file.forEachLine { line ->
-                when {
-                    "[Present] presentPixmap #" in line -> present = maxOf(present,
-                        line.substringAfter("presentPixmap #").substringBefore(' ').toLongOrNull() ?: 0)
-                    "[ALSA] Client connected" in line -> connections++
-                    "[ALSA] Client disconnected" in line -> disconnections++
-                    "[ALSA] rate=" in line -> lastAlsaSummary = line.substringAfter("[ALSA] ").trim()
-                }
-            }
-        }
-        val basePresentation = "heartbeats=$heartbeats visibleSamples=$visibleSamples maxMappedWindows=$maxMappedWindows " +
-            "firstWindowMapMs=${firstWindowMapMs.get()} lastLoggedPresent=$present"
-        val presentation = if (!rendererPresentSummary.isNullOrBlank()) {
-            "$basePresentation | $rendererPresentSummary"
-        } else {
-            basePresentation
-        }
-        val audioParts = buildList {
-            if (connections + disconnections > 0) add("connections=$connections disconnections=$disconnections")
-            if (!lastAlsaSummary.isNullOrBlank()) add(lastAlsaSummary!!)
-        }
-        val audio = audioParts.takeIf { it.isNotEmpty() }?.joinToString(" | ")
-        return presentation to audio
+        val (presentation, audio) = readSessionMetrics(file, rendererPresentSummary)
+        val base = "heartbeats=$heartbeats visibleSamples=$visibleSamples maxMappedWindows=$maxMappedWindows " +
+            "firstWindowMapMs=${firstWindowMapMs.get()}"
+        return "$base $presentation" to audio
     }
 
     private fun diagnose(finalExit: Int, durationMs: Long, userStopped: Boolean): List<DiagnosticFinding> {
@@ -467,7 +446,8 @@ internal class SessionMonitor(
             GameDirectoryScanner.findRegistryHelperName(plan.workingDir, request.gameDir.canonicalFile)
                 ?.takeUnless { it.equals(request.executableFile.name, ignoreCase = true) }
         }
-        return CrashDoctorEngine.diagnose(
+        return diagnoseLaunch(
+            request = request,
             logText = buildString {
                 append(logSnippet)
                 if (logFile.isFile) append('\n').append(readLogTail(logFile))
@@ -555,6 +535,55 @@ internal class SessionMonitor(
         "(exists=${file.exists()},size=${file.length()},symlink=${Files.isSymbolicLink(file.toPath())})"
 
     companion object {
+        // Stopping Wine can yield a signal exit. Keep the launcher code in logs and telemetry.
+        internal fun sessionResultCode(
+            observed: Int, userStopped: Boolean, cleanupConfirmed: Boolean, findings: List<DiagnosticFinding>,
+        ): Int = if (userStopped && cleanupConfirmed && findings.isEmpty()) 0 else observed
+
+        internal fun diagnoseLaunch(request: VnLaunchRequest, logText: String, context: CrashContext) =
+            CrashDoctorEngine.diagnose(logText, context.copy(
+                mountVirtualCdRom = request.mountVirtualCdRom,
+                launchTrack = request.launchTrack,
+                hasWindowsExecutable = request.executableFile.isFile,
+                webProbe = runCatching { WebGameDetector.probe(request.gameDir) }.getOrDefault(WebGameProbeResult()),
+            ))
+
+        internal fun readSessionMetrics(file: File, rendererSummary: String?): Pair<String, String?> {
+            var present = 0L
+            var lastSummary: String? = null
+            fun record(summary: String) {
+                val count = summary.substringAfter("present=", "").substringBefore(' ').toLongOrNull() ?: return
+                if (count >= present) {
+                    present = count
+                    lastSummary = summary
+                }
+            }
+            var connections = 0
+            var disconnections = 0
+            val clients = mutableListOf<String>()
+            runCatching {
+                if (file.isRegular()) file.forEachLine { line ->
+                    when {
+                        "[Present] presentPixmap #" in line -> present = maxOf(present,
+                            line.substringAfter("presentPixmap #").substringBefore(' ').toLongOrNull() ?: 0)
+                        "[Present] present=" in line -> record(line.substringAfter("[Present] "))
+                        "[PresentMetrics] present=" in line -> record(line.substringAfter("[PresentMetrics] "))
+                        "[ALSA] Client connected" in line -> connections++
+                        "[ALSA] Client disconnected" in line -> disconnections++
+                        "[ALSA] rate=" in line -> clients += line.substringAfter("[ALSA] ").trim()
+                    }
+                }
+            }
+            rendererSummary?.let(::record)
+            val summary = lastSummary ?: rendererSummary?.takeIf { it.isNotBlank() }
+            val presentation = "lastLoggedPresent=$present" + (summary?.let { " | $it" } ?: "")
+            val audio = buildList {
+                if (connections + disconnections > 0) add("connections=$connections disconnections=$disconnections")
+                clients.forEachIndexed { i, stats -> add("client${i + 1}: $stats") }
+            }
+            return presentation to audio.takeIf { it.isNotEmpty() }?.joinToString(" | ")
+        }
+
         internal fun shouldRetainWarmServer(
             forceCold: Boolean,
             isRegistryHelper: Boolean,

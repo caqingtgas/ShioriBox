@@ -19,6 +19,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileVisitResult
@@ -29,12 +30,15 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.DigestInputStream
+import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.text.Normalizer
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import kotlin.coroutines.CoroutineContext
 
@@ -90,6 +94,15 @@ data class FastGameStorageState(
 
 enum class FastSessionPhase { RUNNING, PENDING_SYNC, SYNCING }
 enum class FastSyncOutcome { ALL_SYNCED, CONFLICTS_PENDING, PARTIAL_LARGE_FILES, FAILED }
+
+/** A write-only document can be shared, but cannot authorize deletion of the source. */
+class LargeSaveExport internal constructor(
+    internal val generation: String,
+    internal val hashes: Map<String, String>,
+    val verified: Boolean,
+) {
+    val exportedLargeFiles: List<String> get() = hashes.keys.toList()
+}
 
 @Serializable
 data class FastSaveConflict(
@@ -324,10 +337,42 @@ class FastGameStorageManager internal constructor(
             }.isSuccess
         } catch (ce: CancellationException) {
             // withContext can discard its result during dispatch back to a cancelled caller.
-            acquired?.let { releaseSessionOccupancy(it.norm, sessionId) }
+            acquired?.let { abortSessionOccupancy(it.norm, sessionId) }
             throw ce
         }
     }
+
+    /** Only for a cancelled launch before process creation. Never clear an exit job's dirty bit. */
+    suspend fun abortSessionOccupancy(externalDirPath: String, sessionId: String): Boolean =
+        withContext(NonCancellable + Dispatchers.IO) {
+            val copy = copyFor(externalDirPath)
+            copy.lock.withLock {
+                val live = _states.value[copy.norm]
+                if (copy.owner != sessionId || live?.sessionPhase != FastSessionPhase.RUNNING) return@withLock false
+                try {
+                    val meta = copy.load() ?: return@withLock true
+                    // A late abort must not bless any new or edited slot, even at identical size and mtime.
+                    val ctx = currentCoroutineContext()
+                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                    val unchanged = scan(copy.dir, ctx).files.all { (rel, stamp) ->
+                        val base = meta.baselineFiles[rel] ?: return@all false
+                        stamp.size == base.size && stamp.mtime == base.mtimeMs &&
+                            (base.commonSha256 == null ||
+                                transfer(RuntimeSavePaths.resolve(copy.dir, rel), stamp, ctx, buffer) == base.commonSha256)
+                    }
+                    if (!unchanged || meta.conflicts.isNotEmpty() || meta.skippedLargeFiles.isNotEmpty() ||
+                        meta.lastSyncErrorZh != null
+                    ) return@withLock false
+                    writeMeta(copy, meta.copy(sessionDirty = false))
+                    true
+                } catch (_: Exception) {
+                    false // The durable dirty marker remains available for explicit recovery.
+                } finally {
+                    owners.remove(copy.key, sessionId)
+                    copy.refresh()
+                }
+            }
+        }
 
     /** The owner remains held while the exit job is queued, including for external-only sessions. */
     fun markSessionPendingSync(externalDirPath: String, sessionId: String): Boolean {
@@ -388,6 +433,24 @@ class FastGameStorageManager internal constructor(
         } catch (_: Exception) {
             if (copy.owner == null) copy.publish(copy.corrupt())
             null
+        } finally {
+            copy.lock.unlock()
+        }
+    }
+
+    /** Launch readiness is stricter than read-only rescue of pending saves. Never guess on lock failure. */
+    fun resolveSaveSourceDir(externalDirPath: String): File {
+        val copy = copyFor(externalDirPath)
+        check(copy.lock.tryLock()) { BUSY }
+        try {
+            check(_states.value[copy.norm]?.phase != FastGameCopyPhase.CORRUPT)
+            val meta = copy.load() ?: return copy.source
+            check(copy.dir.canRead() && !hasBrokenExecutable(copy.dir, meta))
+            // A clean copy with only external edits is waiting to be refreshed on next launch.
+            return if (!meta.pending && meta.pendingRefreshFiles.isNotEmpty()) copy.source else copy.dir
+        } catch (e: Exception) {
+            if (copy.owner == null) copy.publish(copy.corrupt())
+            throw IllegalStateException("高速副本损坏，请先使用救援导出保留存档", e)
         } finally {
             copy.lock.unlock()
         }
@@ -1001,6 +1064,11 @@ class FastGameStorageManager internal constructor(
             publish(state(updated, if (releasing || (refreshInternal && complete)) phase else FastGameCopyPhase.READY, session))
             return Sync(updated, result)
         } catch (e: Exception) {
+            if (refreshInternal && e is CancellationException) {
+                // No writer received the prepared directory. A retry will recheck both trees.
+                publish(state(original))
+                throw e
+            }
             // The original baseline is still safe: on retry, successfully replaced pairs compare equal.
             val message = if (e is CancellationException) DIRTY_WARNING else e.message ?: "存档同步失败"
             val failed = original.copy(sessionDirty = true, lastSyncErrorZh = message)
@@ -1055,39 +1123,139 @@ class FastGameStorageManager internal constructor(
         release(sessionActiveCheck, deleteRunner, null)
     }
 
-    /** Explicit alternative to includeLargeFiles. Verify the ZIP before dropping the only local copy. */
+    suspend fun exportLargeSavesToZip(
+        externalDirPath: String,
+        outputZip: File,
+        sessionActiveCheck: () -> Boolean,
+    ): Result<LargeSaveExport> = operation(externalDirPath) {
+        exportAtomically(outputZip) { temp ->
+            exportLarge({ temp.outputStream() }, { temp.inputStream() }, sessionActiveCheck)
+        }
+    }
+
+    suspend fun exportLargeSavesToStream(
+        externalDirPath: String,
+        outputStreamProvider: () -> OutputStream,
+        verifyStreamProvider: (() -> InputStream)? = null,
+        sessionActiveCheck: () -> Boolean,
+    ): Result<LargeSaveExport> = operation(externalDirPath) {
+        exportLarge(outputStreamProvider, verifyStreamProvider, sessionActiveCheck)
+    }
+
+    private suspend fun Copy.exportLarge(
+        output: () -> OutputStream,
+        readBack: (() -> InputStream)?,
+        sessionActiveCheck: () -> Boolean,
+    ): LargeSaveExport {
+        check(!sessionActiveCheck()) { BUSY }
+        val meta = checkNotNull(load()) { "未找到高速副本" }
+        val ctx = currentCoroutineContext()
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
+        val files = scan(dir, ctx).files.filter { (name, stamp) ->
+            if (stamp.size <= MAX_SYNC_FILE_BYTES) return@filter false
+            val base = meta.baselineFiles[name]
+            name in meta.skippedLargeFiles || base == null || stamp.size != base.size ||
+                stamp.mtime != base.mtimeMs || (base.commonSha256 != null &&
+                transfer(RuntimeSavePaths.resolve(dir, name), stamp, ctx, buffer) != base.commonSha256)
+        }
+        check(files.isNotEmpty()) { "没有待导出的大存档，高速副本已保留" }
+        check(files.keys.containsAll(meta.skippedLargeFiles)) { "大存档已发生变化，请重新同步" }
+        val hashes = linkedMapOf<String, String>()
+        val written = MessageDigest.getInstance("SHA-256")
+        ZipOutputStream(DigestOutputStream(output().buffered(), written)).use { zip ->
+            for ((name, stamp) in files) {
+                val file = RuntimeSavePaths.resolve(dir, name)
+                zip.putNextEntry(ZipEntry(name).apply { time = stamp.mtime })
+                hashes[name] = transfer(file, stamp, ctx, buffer, zip)!!
+                zip.closeEntry()
+            }
+        }
+        if (readBack != null) {
+            val received = MessageDigest.getInstance("SHA-256")
+            val raw = DigestInputStream(readBack().buffered(), received)
+            ZipInputStream(raw).use { zip ->
+                for ((name, hash) in hashes) {
+                    check(zip.nextEntry?.name == name) { "大存档 ZIP 条目不完整：$name" }
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var size = 0L
+                    val expected = files.getValue(name).size
+                    while (true) {
+                        ctx.ensureActive()
+                        val count = zip.read(buffer)
+                        if (count < 0) break
+                        size += count
+                        check(size <= expected) { "大存档长度异常：$name" }
+                        digest.update(buffer, 0, count)
+                    }
+                    check(size == expected && digest.digest().toHex() == hash) { "导出校验失败：$name" }
+                }
+                check(zip.nextEntry == null) { "导出 ZIP 包含意外条目" }
+                // ZipInputStream stops at the central directory. Hash the rest too, including EOCD.
+                while (raw.read(buffer) >= 0) ctx.ensureActive()
+            }
+            check(received.digest().contentEquals(written.digest())) { "导出 ZIP 回读不完整" }
+        }
+        return LargeSaveExport(meta.generation, hashes, readBack != null)
+    }
+
+    /** A verified export covers only these exact bytes in this generation of the fast copy. */
+    suspend fun releaseFastCopy(
+        externalDirPath: String,
+        verifiedExport: LargeSaveExport,
+        sessionActiveCheck: () -> Boolean,
+        deleteRunner: suspend (deleteAction: suspend () -> Unit) -> Unit = { it() },
+    ): Result<FastSaveSyncResult> = operation(externalDirPath) {
+        check(verifiedExport.verified) { "大存档尚未回读校验，高速副本已保留" }
+        release(sessionActiveCheck, deleteRunner, verifiedExport)
+    }
+
+    /** Legacy callers delete the output on Result.failure. Report a post-export failure in the sync outcome. */
     suspend fun exportLargeSavesAndRelease(
         externalDirPath: String,
         exportZip: File,
         sessionActiveCheck: () -> Boolean,
         deleteRunner: suspend (deleteAction: suspend () -> Unit) -> Unit = { it() },
-    ): Result<FastSaveSyncResult> = operation(externalDirPath) {
-        release(sessionActiveCheck, deleteRunner, exportZip)
+    ): Result<FastSaveSyncResult> {
+        val export = exportLargeSavesToZip(externalDirPath, exportZip, sessionActiveCheck)
+            .getOrElse { return Result.failure(it) }
+        check(export.verified)
+        return releaseFastCopy(externalDirPath, export, sessionActiveCheck, deleteRunner).recover { error ->
+            FastSaveSyncResult(0, 0L, exportedLargeFiles = export.exportedLargeFiles,
+                errorZh = "大存档已导出，释放高速副本失败：${error.message}")
+        }
     }
 
     private suspend fun Copy.release(
         sessionActiveCheck: () -> Boolean,
         deleteRunner: suspend (suspend () -> Unit) -> Unit,
-        exportZip: File?,
+        export: LargeSaveExport?,
     ): FastSaveSyncResult {
         check(!sessionActiveCheck()) { BUSY }
         val meta = load() ?: return FastSaveSyncResult(0, 0L)
-        if (meta.pending && (exportZip == null || meta.skippedLargeFiles.isEmpty() || meta.conflicts.isNotEmpty())) {
+        if (export != null) check(export.generation == meta.generation) { "高速副本已更换，请重新导出" }
+        if (meta.pending && (export == null || meta.skippedLargeFiles.isEmpty() || meta.conflicts.isNotEmpty())) {
             ensureComplete(FastSaveSyncResult(0, 0, meta.skippedLargeFiles, meta.conflicts, meta.pendingRefreshFiles,
                 if (meta.conflicts.isEmpty() && meta.skippedLargeFiles.isEmpty()) meta.lastSyncErrorZh ?: DIRTY_WARNING else null))
         }
         val result = reconcile(meta, releasing = true).result
-        if (exportZip != null && result.conflicts.isEmpty()) {
-            val selected = result.skippedLargeFiles.toSet()
-            check(selected.isNotEmpty()) { "没有待导出的大存档，高速副本已保留" }
-            val saved = exportFiles(exportZip, listOf(dir), selected)
-            check(saved == selected.size) { "大存档未完整导出" }
+        if (export != null && result.conflicts.isEmpty()) {
+            check(result.skippedLargeFiles.toSet() == export.hashes.keys) { "大存档列表已变化，请重新导出" }
         } else {
             ensureComplete(result)
         }
         var deleted = false
         deleteRunner {
             check(!sessionActiveCheck() && !deleted) { BUSY }
+            if (export != null) {
+                val ctx = currentCoroutineContext()
+                val buffer = ByteArray(COPY_BUFFER_BYTES)
+                for ((rel, hash) in export.hashes) {
+                    val file = RuntimeSavePaths.resolve(dir, rel)
+                    check(transfer(file, Stamp(file.length(), file.lastModified()), ctx, buffer) == hash) {
+                        "大存档已变化，请重新导出：$rel"
+                    }
+                }
+            }
             currentCoroutineContext().ensureActive()
             ArchiveExtractor.deleteRecursivelyNoFollow(dir)
             check(!dir.existsNoFollow()) { "无法删除高速副本" }
@@ -1096,7 +1264,7 @@ class FastGameStorageManager internal constructor(
         }
         check(deleted) { "未执行高速副本释放" }
         publish(null)
-        return if (exportZip != null) result.copy(
+        return if (export != null) result.copy(
             skippedLargeFiles = emptyList(), exportedLargeFiles = result.skippedLargeFiles,
         ) else result
     }
@@ -1107,12 +1275,10 @@ class FastGameStorageManager internal constructor(
             check(!Files.isSymbolicLink(fastGamesRoot.toPath()))
             val roots = (listOf(dir) + backups()).filter { it.isDirectoryNoFollow() }
             check(roots.isNotEmpty()) { "未找到可救援的高速副本" }
-            exportFiles(exportZip, roots)
+            exportAtomically(exportZip) { temp -> exportFiles(temp, roots) }
         }
 
-    private suspend fun Copy.exportFiles(output: File, roots: List<File>, selected: Set<String>? = null): Int {
-        val ctx = currentCoroutineContext()
-        val buffer = ByteArray(COPY_BUFFER_BYTES)
+    private suspend fun <T> Copy.exportAtomically(output: File, write: suspend (File) -> T): T {
         val target = output.canonicalFile
         require(!Files.isSymbolicLink(output.toPath()) && target.name.isNotBlank() &&
             listOf(source, fastGamesRoot, metaRoot).none { target.toPath().startsWith(it.canonicalFile.toPath()) }
@@ -1123,49 +1289,35 @@ class FastGameStorageManager internal constructor(
         val parent = checkNotNull(target.parentFile)
         Files.createDirectories(parent.toPath())
         val temp = Files.createTempFile(parent.toPath(), ".shiori-export-", ".tmp").toFile()
-        val hashes = linkedMapOf<String, String>()
-        var count = 0
         try {
-            ZipOutputStream(temp.outputStream().buffered()).use { zip ->
-                for (root in roots) {
-                    val files = scan(root, ctx, recovering = true).files
-                    val prefix = if (roots.size == 1) "" else if (root == dir) "current/" else "backup/${root.name}/"
-                    for ((rel, stamp) in files) {
-                        if (selected != null && rel !in selected) continue
-                        val file = File(root, rel)
-                        ArchiveExtractor.assertNoSymlinkAncestors(root, file)
-                        val name = prefix + rel
-                        zip.putNextEntry(ZipEntry(name).apply { time = stamp.mtime })
-                        val hash = transfer(file, stamp, ctx, buffer, zip, hash = selected != null)
-                        if (hash != null) hashes[name] = hash
-                        zip.closeEntry()
-                        count++
-                    }
-                }
-            }
-            if (selected != null) {
-                check(hashes.keys == selected)
-                java.util.zip.ZipFile(temp).use { archive ->
-                    for ((path, hash) in hashes) {
-                        val digest = MessageDigest.getInstance("SHA-256")
-                        archive.getInputStream(archive.getEntry(path)).use { input ->
-                            while (true) {
-                                ctx.ensureActive()
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                digest.update(buffer, 0, count)
-                            }
-                        }
-                        check(digest.digest().toHex() == hash) { "导出校验失败：$path" }
-                    }
-                }
-            }
-            ctx.ensureActive()
+            val result = write(temp)
+            currentCoroutineContext().ensureActive()
             replace(temp, target)
-            return count
+            return result
         } finally {
             Files.deleteIfExists(temp.toPath())
         }
+    }
+
+    private suspend fun Copy.exportFiles(temp: File, roots: List<File>): Int {
+        val ctx = currentCoroutineContext()
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
+        var count = 0
+        ZipOutputStream(temp.outputStream().buffered()).use { zip ->
+            for (root in roots) {
+                val files = scan(root, ctx, recovering = true).files
+                val prefix = if (roots.size == 1) "" else if (root == dir) "current/" else "backup/${root.name}/"
+                for ((rel, stamp) in files) {
+                    val file = File(root, rel)
+                    ArchiveExtractor.assertNoSymlinkAncestors(root, file)
+                    zip.putNextEntry(ZipEntry(prefix + rel).apply { time = stamp.mtime })
+                    transfer(file, stamp, ctx, buffer, zip, hash = false)
+                    zip.closeEntry()
+                    count++
+                }
+            }
+        }
+        return count
     }
 
     /** Explicit destructive action for the confirmation dialog, never part of startup cleanup. */

@@ -35,6 +35,11 @@ public final class GpuImageTestAccess {
             return bridge.ops.stream().anyMatch(op -> op.startsWith("lock"));
         }
 
+        public boolean hasLiveHandles() {
+            return !bridge.liveAhbs.isEmpty() || !bridge.liveImages.isEmpty() || !bridge.liveSyncs.isEmpty()
+                || !bridge.lockedMode.isEmpty() || bridge.extraRefs.values().stream().anyMatch(refs -> refs != 0);
+        }
+
         public int getDeletedGlTextureCount() {
             return bridge.deletedGlTextures.size();
         }
@@ -59,6 +64,10 @@ public final class GpuImageTestAccess {
         if (token != null) {
             Texture.onGlContextActive();
         }
+    }
+
+    public static void destroyGlContext() {
+        Texture.onGlContextDestroyed(Texture.getActiveContextGeneration());
     }
 
     public static void resetGlBridge() {

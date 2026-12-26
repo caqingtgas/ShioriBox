@@ -3,6 +3,7 @@ package io.github.caqingtgas.shioribox.runtime
 import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
+import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 import io.github.caqingtgas.shioribox.core.rules.HotfixRuntimeComponentOverride
@@ -55,6 +56,91 @@ class RuntimeInstallerIsolationTest {
     @get:Rule val temp = TemporaryFolder()
     private val manager by lazy { ShioriRuntimeManager(temp.newFolder("files"), temp.newFolder("cache")) }
     private val fs get() = manager.files
+
+    @Test
+    fun legacyWrapperNeedsMatchingVersionAndDigestForBothEnginePlans() {
+        val spec = RuntimeCatalog.effectiveComponents().single { it.id == "vulkan-wrapper" }
+        val library = File(fs.getImageFsRoot(), "usr/lib/libvulkan_wrapper.so").writeFixture("legacy")
+        fun assertNeedsUpgrade() {
+            val status = manager.getStatus()
+            assertTrue(spec.id in status.outdatedIds && spec.id in status.missingRequiredIds)
+            assertFalse(spec.id in status.installedIds || spec.id in status.unverifiedCustomIds)
+            for (mode in listOf(WineRuntimeMode.ARM64EC_FEX, WineRuntimeMode.WOW64_BOX64)) {
+                assertTrue(spec in manager.missingComponentsFor(mode))
+            }
+        }
+        assertNeedsUpgrade()
+        File(fs.filesRootDir, "runtime_state.json").writeText(
+            """{"installedVersions":{"vulkan-wrapper":"cmod-26f65e9"}}"""
+        )
+        assertNeedsUpgrade()
+        fs.recordInstalled(spec.id, spec.version, true)
+        assertNeedsUpgrade()
+        fs.recordInstalled(spec.id, spec.version, true, "0".repeat(64))
+        assertNeedsUpgrade()
+        fs.recordInstalled(spec.id, "older", true, spec.expectedSha256)
+        assertNeedsUpgrade()
+        fs.recordInstalled(spec.id, spec.version, true, spec.expectedSha256)
+        assertTrue(spec.id in manager.getStatus().installedIds)
+        library.delete()
+        assertFalse(spec.id in manager.getStatus().outdatedIds)
+        assertTrue(spec.id in manager.getStatus().missingRequiredIds)
+    }
+
+    @Test
+    fun onlineWrapperRepairStampsOnlyVerifiedDeploymentAndSurvivesRestart() = runBlocking {
+        val id = "vulkan-wrapper"
+        val path = "usr/lib/libvulkan_wrapper.so"
+        fs.seedBase()
+        fs.seedStack(true)
+        fs.recordInstalled(id, "cmod-26f65e9", true)
+        val archive = temp.newFile("wrapper.tar").writeTar(mapOf(path to "fixed"))
+        val sha = Sha256Verifier.sha256Hex(archive)
+        val previous = HotfixRulesHolder.current()
+        try {
+            HotfixRulesHolder.update(HotfixRulesBundle(
+                rulesVersion = 2026122604,
+                runtimeCatalogOverrides = listOf(HotfixRuntimeComponentOverride(id, expectedSha256 = sha)),
+            ))
+            assertFalse(manager.getStatus().isReadyToLaunch)
+            withLocalHttpServer(archive.length(), { it.write(archive.readBytes()) }) { port ->
+                val spec = manager.missingComponentsFor(WineRuntimeMode.ARM64EC_FEX).single()
+                    .copy(urls = listOf("http://127.0.0.1:$port/wrapper"))
+                assertEquals(id, spec.id)
+                assertTrue(manager.installComponentOnline(spec.copy(expectedSha256 = "0".repeat(64))) {}.isFailure)
+                assertEquals("fixture", File(fs.getImageFsRoot(), path).readText())
+                assertTrue(id in manager.getStatus().outdatedIds)
+                manager.installComponentOnline(spec) {}.getOrThrow()
+            }
+            val restarted = ShioriRuntimeManager(fs.filesRootDir, fs.cacheRootDir)
+            assertEquals("fixed", File(fs.getImageFsRoot(), path).readText())
+            assertEquals("fixed", File(fs.runtimes, "graphics/$id/$path").readText())
+            assertEquals(sha, restarted.files.readState().installedSha256[id])
+            assertTrue(restarted.getStatus().isReadyToLaunch)
+            assertTrue(restarted.missingComponentsFor(WineRuntimeMode.ARM64EC_FEX).isEmpty())
+            HotfixRulesHolder.update(previous)
+            assertEquals(setOf(id), restarted.getStatus().outdatedIds)
+        } finally {
+            HotfixRulesHolder.update(previous)
+        }
+    }
+
+    @Test
+    fun legacyCustomWrapperSurvivesBaseReplacementAndIsExcludedFromRepair() {
+        val id = "vulkan-wrapper"
+        val path = "usr/lib/libvulkan_wrapper.so"
+        val library = File(fs.getImageFsRoot(), path).writeFixture("custom")
+        File(fs.filesRootDir, "runtime_state.json").writeText(
+            """{"installedVersions":{"vulkan-wrapper":"local-custom"},"unverifiedCustomIds":["vulkan-wrapper"]}"""
+        )
+        val image = temp.newFile("imagefs.tar").writeTar(mapOf(path to "bundled"))
+        manager.importLocalPackageFileBlocking(image, image.name)
+        assertEquals("custom", library.readText())
+        val status = manager.getStatus()
+        assertTrue(id in status.installedIds && id in status.unverifiedCustomIds)
+        assertFalse(id in status.outdatedIds)
+        assertFalse(manager.missingComponentsFor(WineRuntimeMode.ARM64EC_FEX).any { it.id == id })
+    }
 
     @Test
     fun imageReplacementFiltersProprietaryEntriesAndPreservesWineAndOverlays() = runBlocking {
@@ -207,6 +293,15 @@ class RuntimeInstallerIsolationTest {
             manager.importLocalPackageFileBlocking(archive, RuntimeCatalog.CLEAN_IMAGEFS_FILENAME)
         }.isFailure)
         assertFalse(File(manager.getImageFsRoot(), "usr/lib/fake").exists())
+    }
+
+    @Test
+    fun verifiedCleanImageStampOnlyMatchesItsOriginalBasePin() {
+        val base = RuntimeCatalog.defaultComponents().single { it.id == "bionic-imagefs" }
+        fs.recordInstalled(base.id, base.version, true, RuntimeCatalog.CLEAN_IMAGEFS_SHA256)
+        val state = fs.readState()
+        assertTrue(state.matchesPin(base))
+        assertFalse(state.matchesPin(base.copy(expectedSha256 = "0".repeat(64))))
     }
 
     @Test

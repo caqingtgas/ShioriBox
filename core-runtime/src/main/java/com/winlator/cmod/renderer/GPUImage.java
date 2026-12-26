@@ -647,18 +647,24 @@ public class GPUImage extends Texture {
             return !needsGlFinish();
         }
 
-        /** Timeout retains the handle. A failed wait requires an explicit, same-context drain. */
+        /** Timeouts keep a usable fence even across generations. Only a consumed, failed
+         * fence can be abandoned after its owning context has gone away. */
         public synchronized boolean tryRelease(long timeoutNs) {
             if (released) return true;
-            if (!retired || needsGlFinish()) return false;
+            if (!retired) return false;
             for (ReadFence f = last; f != null; f = f.previous) {
-                if (f.handle == 0) continue;
-                int status = waitFence(f.handle, timeoutNs);
-                if (status == FENCE_TIMEOUT) return false;
-                f.handle = 0; // JNI consumes the handle on either success or error.
-                if (status != FENCE_SIGNALED) {
-                    f.faulted = true;
-                    return false;
+                if (f.handle != 0) {
+                    int status = waitFence(f.handle, timeoutNs);
+                    if (status == FENCE_TIMEOUT) return false;
+                    f.handle = 0; // JNI consumes the handle on either success or error.
+                    f.faulted = status != FENCE_SIGNALED;
+                }
+                if (f.faulted) {
+                    if (f.generation >= getActiveContextGeneration()) return false;
+                    // The owner was destroyed. glFinish on a replacement cannot drain it.
+                    XServerTelemetry.logFirst("Present-fence-lost",
+                        "Retiring failed read from lost EGL generation " + f.generation, 3);
+                    f.faulted = false;
                 }
             }
             released = true;

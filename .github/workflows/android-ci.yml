@@ -164,8 +164,12 @@ jobs:
               assert browsable not in tree, f"BROWSABLE in packaged AndroidManifest.xml: {apk}"
               with zipfile.ZipFile(apk) as z:
                   names = set(z.namelist())
-                  for forbidden in (".jks", ".keystore", ".pem", ".p12", ".pfx", "keystore.properties"):
-                      assert not any(n.lower().endswith(forbidden) for n in names), f"Keystore artifact in {apk}"
+                  forbidden = (".jks", ".keystore", ".pem", ".p12", ".pfx", ".key",
+                               "keystore.properties", "signing.properties", "telemetry.properties")
+                  for name in names:
+                      filename = name.rsplit("/", 1)[-1].lower()
+                      assert not (filename.endswith(forbidden) or filename.startswith("rules-signing.")), \
+                          f"Credential artifact in {apk}: {name}"
                   assert "lib/arm64-v8a/libvnlocale.so" in names, f"Missing libvnlocale.so in {apk}"
                   assert "lib/arm64-v8a/libwinlator.so" in names, f"Missing libwinlator.so in {apk}"
                   assert "lib/arm64-v8a/libvnzstd.so" in names, f"Missing libvnzstd.so in {apk}"

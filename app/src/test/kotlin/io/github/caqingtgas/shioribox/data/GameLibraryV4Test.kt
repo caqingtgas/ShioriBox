@@ -19,6 +19,7 @@ import java.io.File
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 import java.util.zip.ZipFile
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -127,6 +128,28 @@ class GameLibraryV4Test {
     }
 
     @Test
+    fun matchingFirstRecommendationNeverOptsLegacyValuesIntoAutomaticUpdates() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+        val first = game.copy(rendererBackend = "WINED3D", wineRuntimeMode = "WOW64_BOX64", virtualDesktop = false)
+        val legacy = first.copy(rendererSource = null, wineRuntimeSource = null, virtualDesktopSource = null)
+        assertEquals(ConfigValueSource.MANUAL, legacy.parsedRendererSource())
+        assertEquals(ConfigValueSource.MANUAL, legacy.parsedWineRuntimeSource())
+        assertEquals(ConfigValueSource.MANUAL, legacy.parsedVirtualDesktopSource())
+        dao.mergeScan(legacy, first)
+        assertTrue(writes.isEmpty())
+        val changed = first.copy(rendererBackend = "DXVK_MODERN", wineRuntimeMode = "ARM64EC_FEX", virtualDesktop = true)
+        dao.mergeScan(legacy, changed)
+        assertEquals(
+            listOf("updateRenderer" to "WINED3D", "updateWineRuntime" to "WOW64_BOX64", "updateVirtualDesktop" to false),
+            writes,
+        )
+        writes.clear()
+        dao.mergeScan(first, changed)
+        assertEquals(listOf("updateRendererIfAuto", "updateWineRuntimeIfAuto", "updateVirtualDesktopIfAuto"),
+            writes.map { it.first })
+    }
+
+    @Test
     fun webOnlyEntriesImportRescanAndServeWithoutWine() = runBlocking {
         for (entry in listOf("index.html", "www/index.html", "resources/app.asar", "jp/www/index.html")) {
             val root = temp.newFolder()
@@ -205,6 +228,54 @@ class GameLibraryV4Test {
     }
 
     @Test
+    fun pendingAndConflictingSavesExportFromFastStorageWhileCorruptionRequiresRescue() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+        val slot = File(dir, "save/slot.sav").apply { parentFile!!.mkdirs(); writeText("old") }
+        val copy = storage.importToFastStorage(dir.path, { false }).getOrThrow()
+        val newest = File(copy.fastDirPath, "save/slot.sav")
+        assertTrue(repo.acquireSessionOccupancy(dir.path, "aborted"))
+        assertTrue(repo.abortSessionOccupancy(dir.path, "aborted"))
+        assertTrue(repo.acquireSessionOccupancy(dir.path, "interrupted"))
+        newest.writeText("new progress")
+        assertTrue(repo.releaseSessionOccupancy(dir.path, "interrupted"))
+        suspend fun checkArchive() {
+            assertEquals(newest.parent, repo.locateSaves(game).single().absolutePath)
+            val (zip, manifest) = repo.exportSaves(game).getOrThrow()
+            assertTrue(manifest.sourceDevice.contains("高速副本"))
+            ZipFile(zip).use { archive ->
+                val entry = archive.getEntry("saves/GAME_DIR/save/slot.sav")
+                assertEquals("new progress", archive.getInputStream(entry).reader().use { it.readText() })
+            }
+        }
+        checkArchive()
+        slot.writeText("other device")
+        assertEquals(1, storage.syncModifiedFilesBackToExternal(dir.path).getOrThrow().conflicts.size)
+        checkArchive()
+        assertEquals("other device", slot.readText())
+        File(copy.fastDirPath, "Game.exe").writeText("")
+        assertTrue(repo.exportSaves(game).exceptionOrNull()?.message.orEmpty().contains("救援"))
+        assertTrue(runCatching { repo.locateSaves(game) }.isFailure)
+        assertEquals("new progress", newest.readText())
+    }
+
+    @Test
+    fun corruptCopyNotifiesTheListOnlyDialogAndStillFailsArchiveExport() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+        File(dir, "slot.sav").writeText("stale")
+        val copy = storage.importToFastStorage(dir.path, { false }).getOrThrow()
+        File(copy.fastDirPath, "slot.sav").writeText("latest")
+        File(copy.fastDirPath, FastGameStorageManager.META_FILENAME).delete()
+        val notices = mutableListOf<String>()
+        val withNotice = GameLibraryRepository(files, "lib", dao, runtime,
+            fastGameStorageManager = storage, onSaveLookupError = { notices.add(it) })
+        assertTrue(withNotice.locateSaves(game).isEmpty())
+        assertTrue(notices.single().contains("救援导出"))
+        assertTrue(withNotice.exportSaves(game).isFailure)
+        assertEquals("latest", File(copy.fastDirPath, "slot.sav").readText())
+        assertEquals("stale", File(dir, "slot.sav").readText())
+    }
+
+    @Test
     fun webAndUnitySaveArchiveRoundTripUsesOnlyTheChosenWork() = runBlocking {
         File(dir, "index.html").writeText("<html></html>")
         val entry = repo.importGame(dir)
@@ -223,6 +294,43 @@ class GameLibraryV4Test {
         assertEquals("first", save.readText())
         assertEquals("other", other.readText())
         WebVnSaveBridge(config).use { assertEquals("""{"slot":"first"}""", it.snapshot()) }
+    }
+
+    @Test
+    fun dualArchitectureArchivesMergeSlotsAndRestoreIntoTheCurrentTarget() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+            .copy(wineRuntimeMode = "ARM64EC_FEX")
+        val wow = runtime.getPrefixDir(game.workKey(), false)
+        val arm = runtime.getPrefixDir(game.workKey(), true)
+        fun slots(prefix: File, user: String = "xuser") =
+            File(prefix, ".wine/drive_c/users/$user/AppData/LocalLow/Studio/Novel")
+        val old = slots(wow).apply { mkdirs() }
+        File(old, "one.sav").writeText("wow")
+        File(old, "shared.sav").writeText("last session")
+        repo.recordLastWindowsSession(game.id, wow, false)
+        assertEquals(old.path, repo.locateSaves(game).single().absolutePath)
+        val current = slots(arm).apply { mkdirs() }
+        File(current, "two.sav").writeText("arm")
+        File(current, "shared.sav").writeText("old arm")
+        val extraProfile = slots(arm, "user2").apply { mkdirs() }
+        File(extraProfile, "three.sav").writeText("other profile")
+        val locations = repo.locateSaves(game)
+        assertEquals(3, locations.size)
+        assertEquals(old.path, locations.first().absolutePath)
+        val (archive, manifest) = repo.exportSaves(game).getOrThrow()
+        assertEquals(4, manifest.entries.size)
+        assertTrue(manifest.entries.all { it.rootType == SaveRootType.APPDATA_LOCALLOW })
+        File(old, "one.sav").writeText("keep wow")
+        File(current, "two.sav").delete()
+        repo.importSaves(game, archive).getOrThrow()
+        assertEquals("wow", File(current, "one.sav").readText())
+        assertEquals("arm", File(current, "two.sav").readText())
+        assertEquals("other profile", File(current, "three.sav").readText())
+        assertEquals("last session", File(current, "shared.sav").readText())
+        assertEquals("keep wow", File(old, "one.sav").readText())
+        val restarted = GameLibraryRepository(files, "lib", dao, runtime)
+        assertEquals(current.path, restarted.locateSaves(game).first().absolutePath)
+        assertFalse(File(files, "exports").listFiles().orEmpty().any { it.name.startsWith(".profiles-") })
     }
 
     @Test
@@ -245,6 +353,69 @@ class GameLibraryV4Test {
             assertTrue(snapshot.contains(runtime.getTemplateDir(false).path))
             assertTrue(snapshot.contains(runtime.getRuntimesDir().path))
             assertTrue(snapshot.contains("Turnip HAL"))
+        }
+    }
+
+    @Test
+    fun settingsRawExportAfterRestartUsesTheActualWindowsSessionAndItsArchitecture() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+            .copy(engineId = "unity", wineRuntimeMode = "WOW64_BOX64", lastPlayedEpochMs = 1)
+        val later = game.copy(id = "later", gameDirPath = temp.newFolder().path, lastPlayedEpochMs = 5)
+        rows = listOf(game, later)
+        fun player(home: File, message: String) {
+            File(home, ".wine/drive_c/users/xuser/AppData/LocalLow/Studio/Story/Player.log").apply {
+                parentFile!!.mkdirs()
+                writeText(message)
+            }
+        }
+        val home = runtime.getPrefixDir(game.workKey(), true)
+        player(home, "actual game")
+        player(runtime.getPrefixDir(game.workKey(), false), "wrong architecture")
+        player(runtime.getPrefixDir(later.workKey(), false), "wrong game")
+        val wine = File(home, ".wine")
+        val drives = File(wine, "dosdevices").apply { mkdirs() }
+        Files.createSymbolicLink(File(drives, "d:").toPath(), dir.toPath())
+        File(wine, "user.reg").writeText("[Software\\\\Wine\\\\Drivers]\n\"Graphics\"=\"x11\"\n")
+        File(wine, "system.reg").writeText("[Software\\\\Wine\\\\Drives]\n\"d:\"=\"cdrom\"\n")
+        val template = runtime.getTemplateDir(true)
+        File(template, ".wine/.shiori_template_meta.json").apply { parentFile!!.mkdirs(); writeText("{}") }
+        repo.recordLastWindowsSession(game.id, home, useArm64Ec = true)
+        repo.buildLaunchRequest(later) // A request alone must not replace a launched session.
+        val restarted = GameLibraryRepository(files, "lib", dao, runtime)
+        val zip = restarted.exportDiagnosticBundle("settings", game = null, rawDebugMode = true).getOrThrow()
+        ZipFile(zip).use { archive ->
+            fun read(name: String) = archive.getInputStream(archive.getEntry(name)).reader().use { it.readText() }
+            assertTrue(read("metadata.json").contains("unity"))
+            assertTrue(read("logs/unity_player.log").contains("actual game"))
+            val snapshot = read("logs/env_snapshot.txt")
+            for (expected in listOf("isolatedPrefix=$home", "template=$template meta=true", "d: -> $dir",
+                "\"Graphics\"=\"x11\"", "\"d:\"=\"cdrom\"")) {
+                assertTrue(expected, snapshot.contains(expected))
+            }
+        }
+        val basic = restarted.exportDiagnosticBundle("basic", null, rawDebugMode = false).getOrThrow()
+        ZipFile(basic).use { archive ->
+            assertEquals(null, archive.getEntry("logs/env_snapshot.txt"))
+            assertEquals(null, archive.getEntry("logs/unity_player.log"))
+        }
+    }
+
+    @Test
+    fun settingsWithoutHistoryFindsLastPlayedWindowsWorkAndOnlyExistingArchitecture() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+            .copy(lastPlayedEpochMs = 10, launchTrack = "WINDOWS_WINE", wineRuntimeMode = "WOW64_BOX64")
+        rows = listOf(game.copy(id = "never", lastPlayedEpochMs = 0, gameDirPath = temp.newFolder().path),
+            game, game.copy(id = "web", launchTrack = "NATIVE_WEBVIEW", lastPlayedEpochMs = 20,
+                gameDirPath = temp.newFolder().path))
+        val home = runtime.getPrefixDir(game.workKey(), true)
+        File(home, ".wine/drive_c/users/xuser/AppData/LocalLow/A/B/Player.log").apply {
+            parentFile!!.mkdirs()
+            writeText("Windows fallback")
+        }
+        val archive = repo.exportDiagnosticBundle("fallback", null, rawDebugMode = true).getOrThrow()
+        ZipFile(archive).use { zip ->
+            val log = zip.getInputStream(zip.getEntry("logs/unity_player.log")).reader().use { it.readText() }
+            assertTrue(log.contains("Windows fallback"))
         }
     }
 

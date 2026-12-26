@@ -44,6 +44,8 @@ final class PresentPipeline {
     private final Set<Frame> pending = new LinkedHashSet<>();
     private final Set<Frame> live = ConcurrentHashMap.newKeySet();
 
+    int liveFrameCount() { return live.size(); }
+
     final class Frame {
         private final Drawable target;
         private final Pixmap pixmap;
@@ -136,9 +138,9 @@ final class PresentPipeline {
                         && display.isSurfaceActive();
                     Texture backing = target.getTexture();
                     if (current && backing instanceof GPUImage) {
-                        GPUImage gpu = (GPUImage)backing;
-                        GPUImage expected = gpu.getFrontBuffer();
-                        current = expected != null && gpu.resolveDisplayableBuffer(target) == expected;
+                        GPUImage expected = ((GPUImage)backing).getFrontBuffer();
+                        Texture resolved = target.resolveDisplayTextureOnGlThread();
+                        current = resolved != null && (!(resolved instanceof GPUImage) || resolved == expected);
                     }
                     decide(current ? Mode.COPY : Mode.SKIP);
                 }
@@ -194,7 +196,7 @@ final class PresentPipeline {
             if (lease.tryRelease(1_000_000L)) {
                 if (live.remove(this)) EVENTS.execute(this::returnPixmap);
             } else if (lease.needsGlFinish()) {
-                // An error is never evidence of completion. The owning GL thread must drain.
+                // The original generation is still active. Never glFinish a replacement.
                 display.queuePresentationEvent(() -> {
                     if (lease.finishOnGlThread()) RETIRE.execute(this::retire);
                     else XServerTelemetry.logFirst("Present-fence",
@@ -239,24 +241,36 @@ final class PresentPipeline {
         }
     }
 
-    void onDetach(Display display) {
-        ArrayList<Frame> batch = take(display);
-        if (batch != null) for (Frame frame : batch) frame.skip();
-        for (Frame frame : live) {
-            if (frame.display == display) frame.detach();
-        }
-        // GLSurfaceView processes queued work before pausing. Keep KHR-only fences usable
-        // even if the subsequent EGL teardown invalidates the display.
-        display.queuePresentationEvent(() -> {
+    // A queued GL recovery can be discarded with the old GL thread. The fence worker
+    // owns retirement, including the final release when that context is gone.
+    void retryFaultedRetirements() {
+        if (live.isEmpty()) return;
+        RETIRE.execute(() -> {
             for (Frame frame : live) {
-                if (frame.display == display && frame.lease.finishOnGlThread()
-                        && frame.lease.isRetired()) RETIRE.execute(frame::retire);
+                if (frame.lease.needsGlFinish()) frame.retire();
             }
         });
     }
 
+    void onDetach(Display display) {
+        ArrayList<Frame> batch = take(display);
+        if (batch != null) for (Frame frame : batch) frame.skip();
+        // Queue the drain before the copy worker retires the displayed frames, while the
+        // original EGL context is still current. Never wait on GL from the UI thread.
+        display.queuePresentationEvent(() -> {
+            for (Frame frame : live) {
+                if (frame.display != display) continue;
+                frame.lease.finishOnGlThread();
+                if (frame.lease.isRetired()) RETIRE.execute(frame::retire);
+            }
+        });
+        for (Frame frame : live) {
+            if (frame.display == display) frame.detach();
+        }
+    }
+
     void ensureBacking(Drawable content) {
-        if (!GPUImage.isSupported() || content.isRemoved() || content.getTexture() instanceof GPUImage) return;
+        if (!GPUImage.isSupported() || content.isRemoved() || !content.canUpgradeToGpuTexture()) return;
         GPUImage upgraded = new DoubleBufferedGPUImage(content.width, content.height);
         if (!upgraded.isValid()) {
             upgraded.destroy();
@@ -266,7 +280,7 @@ final class PresentPipeline {
         Texture old;
         synchronized (content.renderLock) {
             old = content.getTexture();
-            if (content.isRemoved() || old instanceof GPUImage || !upgraded.isValid()
+            if (content.isRemoved() || !content.canUpgradeToGpuTexture() || !upgraded.isValid()
                     || !content.upgradeToGpuTexture(upgraded)) {
                 upgraded.destroy();
                 return;

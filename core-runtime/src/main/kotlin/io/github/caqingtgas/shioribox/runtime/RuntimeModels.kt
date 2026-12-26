@@ -36,7 +36,11 @@ data class RuntimeInstallStatus(
     val openSourceFontsReady: Boolean = notoFontInstalled,
     val installedFontIds: Set<String> = emptySet(),
     val lavRegisteredArchs: Set<String> = emptySet(),
-)
+    val outdatedIds: Set<String> = emptySet(),
+) {
+    fun useArm64EcFor(requested: WineRuntimeMode): Boolean =
+        if (hasArm64EcStack == hasWow64Stack) requested == WineRuntimeMode.ARM64EC_FEX else hasArm64EcStack
+}
 
 data class DirectX9ImportSummary(
     val importedDllNames: List<String>,
@@ -154,6 +158,7 @@ data class VnSessionOutcome(
     val effectivePrefixDir: File? = null,
     val presentationMetricsSummary: String? = null,
     val audioMetricsSummary: String? = null,
+    val userStopped: Boolean = false,
 )
 
 data class TouchGestureConfig(
@@ -179,6 +184,8 @@ interface ActiveVnSession {
     fun sendMouseScroll(up: Boolean)
     fun setCtrlHeld(held: Boolean)
     fun sendKeyTap(xKeySym: Int)
+    /** True when this entire text was accepted for delivery to the Wine session. */
+    fun sendUnicodeText(text: String): Boolean = false
     fun stopGracefully(reason: String = "USER_STOP")
     fun captureLiveSnapshotReadOnly(includeCanvas: Boolean = true): LiveSessionSnapshot? = null
     fun prepareExitCanvasBeforeSurfaceDetach(timeoutMs: Long = 140L) = Unit

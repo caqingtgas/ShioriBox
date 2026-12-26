@@ -80,14 +80,15 @@ class ShioriBoxApplication : Application() {
         preferences = AppPreferences(this)
         runtimeManager = ShioriRuntimeManager(this)
         fastGameStorageManager = FastGameStorageManager(this, runtimeManager.getFastGamesDir())
-        launchOrchestrator = ShioriLaunchOrchestrator(this, runtimeManager)
         repository = GameLibraryRepository(
             context = this,
             gameDao = database.gameDao(),
             runtimeManager = runtimeManager,
             hotfixRulesStore = hotfixRulesStore,
             fastGameStorageManager = fastGameStorageManager,
+            onSaveLookupError = ::emitFastStorageNotice,
         )
+        launchOrchestrator = ShioriLaunchOrchestrator(this, runtimeManager, repository::recordLastWindowsSession)
         telemetryCoordinator = TelemetryCoordinator(this, preferences, runtimeManager, repository)
         appUpdateChecker = AppUpdateChecker(this)
         appUpdateDownloader = AppUpdateDownloader()

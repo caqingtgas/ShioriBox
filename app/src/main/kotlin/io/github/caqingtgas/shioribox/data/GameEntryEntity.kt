@@ -63,7 +63,7 @@ data class GameEntryEntity(
         LaunchTrack.entries.firstOrNull { it.name == launchTrack } ?: LaunchTrack.AUTO
 
     private fun source(raw: String?): ConfigValueSource =
-        if (raw == null || raw == ConfigValueSource.AUTO.name) ConfigValueSource.AUTO else ConfigValueSource.MANUAL
+        if (raw == ConfigValueSource.AUTO.name) ConfigValueSource.AUTO else ConfigValueSource.MANUAL
 
     fun parsedRendererSource() = source(rendererSource)
     fun parsedWineRuntimeSource() = source(wineRuntimeSource)

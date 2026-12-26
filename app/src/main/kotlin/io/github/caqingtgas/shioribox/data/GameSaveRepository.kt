@@ -2,12 +2,12 @@ package io.github.caqingtgas.shioribox.data
 
 import android.os.Build
 import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
-import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManager
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManifest
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
 import io.github.caqingtgas.shioribox.core.saves.SaveLocator
 import io.github.caqingtgas.shioribox.core.saves.SaveRootType
+import io.github.caqingtgas.shioribox.runtime.ArchiveExtractor
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
@@ -27,9 +27,7 @@ internal fun ShioriRuntimeManager.prefixFor(
     game: GameEntryEntity,
     status: RuntimeInstallStatus = getStatus(),
 ): File {
-    val preferArm = game.parsedWineRuntime() == WineRuntimeMode.ARM64EC_FEX
-    val useArm64Ec = if (status.hasArm64EcStack == status.hasWow64Stack) preferArm else status.hasArm64EcStack
-    return getPrefixDir(game.workKey(), useArm64Ec)
+    return getPrefixDir(game.workKey(), status.useArm64EcFor(game.parsedWineRuntime()))
 }
 
 internal fun GameEntryEntity.webConfig(filesDir: File, gameDir: File, probe: WebGameProbeResult) =
@@ -40,8 +38,13 @@ internal class GameSaveRepository(
     private val gameDao: GameEntryDao,
     private val runtimeManager: ShioriRuntimeManager,
     private val fastGameStorageManager: FastGameStorageManager?,
-    private val resolveEffectiveGameDir: (GameEntryEntity) -> File,
+    private val resolveSaveSourceDir: (GameEntryEntity) -> File,
 ) {
+    fun recordSavePrefix(prefix: File) {
+        val marker = File(prefix.parentFile, ".shiori_save_arch")
+        ArchiveExtractor.writeTextIfChangedNoFollow(filesDir, marker, prefix.name)
+    }
+
     private fun roots(entity: GameEntryEntity, gameDir: File): SaveRoots {
         // Save management must still work when the web files are temporarily unavailable.
         val web = entity.webConfig(filesDir, gameDir, WebGameProbeResult())
@@ -49,7 +52,7 @@ internal class GameSaveRepository(
     }
 
     suspend fun locateSaves(entity: GameEntryEntity) = withContext(Dispatchers.IO) {
-        locate(entity, roots(entity, resolveEffectiveGameDir(entity)))
+        locate(entity, roots(entity, resolveSaveSourceDir(entity)))
     }
 
     private suspend fun locate(entity: GameEntryEntity, roots: SaveRoots): List<SaveLocationSummary> {
@@ -83,18 +86,30 @@ internal class GameSaveRepository(
                 }
             }
         }
-        return SaveLocator.locateSaves(
-            gameDir = gameDir,
-            winePrefixDriveC = roots.driveC,
-            extraHints = hints.toList(),
-            webViewDataDir = roots.dirs.getValue(SaveRootType.WEBVIEW_DATA),
-        )
+        val target = roots.prefix
+        val marker = File(target.parentFile, ".shiori_save_arch")
+        ArchiveExtractor.assertNoSymlinkAncestors(filesDir, marker)
+        val recent = marker.takeIf { Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }?.readText()
+        val other = runtimeManager.getPrefixDir(entity.workKey(), target.name != "arm64ec")
+        val prefixes = listOf(target, other).filter { it == target || File(it, ".wine/drive_c").isDirectory }
+            .sortedByDescending { it.name == recent }
+        return prefixes.flatMapIndexed { index, prefix ->
+            val drive = File(prefix, ".wine/drive_c")
+            ArchiveExtractor.assertNoSymlinkAncestors(filesDir, File(drive, "users"))
+            SaveLocator.locateSaves(
+                gameDir = gameDir,
+                winePrefixDriveC = drive,
+                extraHints = hints.toList(),
+                webViewDataDir = roots.dirs.getValue(SaveRootType.WEBVIEW_DATA).takeIf { index == 0 },
+                isIsolatedWorkPrefix = true,
+            )
+        }.distinctBy { it.absolutePath }
     }
 
     suspend fun exportSaves(entity: GameEntryEntity): Result<Pair<File, SaveArchiveManifest>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val gameDir = resolveEffectiveGameDir(entity)
+                val gameDir = resolveSaveSourceDir(entity)
                 val roots = roots(entity, gameDir)
                 val locations = locate(entity, roots)
                 require(locations.isNotEmpty()) { "未发现可导出的存档文件" }
@@ -102,35 +117,92 @@ internal class GameSaveRepository(
                 val safeName = entity.title.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "_").take(36)
                 val outFile = File(exportsDir, "${safeName}_${System.currentTimeMillis()}.vnsave.zip")
                 val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE})"
-                val manifest = SaveArchiveManager.exportZip(
-                    outputZip = outFile,
-                    gameId = entity.id,
-                    gameTitle = entity.title,
-                    sourceDevice = deviceLabel,
-                    locations = locations,
-                    rootDirs = roots.dirs,
-                )
+                val manifest = withExportRoots(roots, locations, exportsDir) { dirs, selected ->
+                    SaveArchiveManager.exportZip(
+                        outputZip = outFile,
+                        gameId = entity.id,
+                        gameTitle = entity.title,
+                        sourceDevice = if (gameDir == File(entity.gameDirPath).canonicalFile) deviceLabel else "$deviceLabel · 高速副本",
+                        locations = selected,
+                        rootDirs = dirs,
+                    )
+                }
                 outFile to manifest
             }
         }
+
+    // The portable v1 archive has one root per type. Merge only roots shared by multiple
+    // architectures/profiles. The first profile wins identical paths, other slots are retained.
+    private fun withExportRoots(
+        roots: SaveRoots,
+        locations: List<SaveLocationSummary>,
+        exportsDir: File,
+        export: (Map<SaveRootType, File>, List<SaveLocationSummary>) -> SaveArchiveManifest,
+    ): SaveArchiveManifest {
+        val dirs = roots.dirs.toMutableMap()
+        val selected = mutableListOf<SaveLocationSummary>()
+        val stage = lazy { Files.createTempDirectory(exportsDir.toPath(), ".profiles-").toFile() }
+        try {
+            for ((type, group) in locations.groupBy { it.rootType }) {
+                if (type == SaveRootType.GAME_DIR || type == SaveRootType.WEBVIEW_DATA) {
+                    selected += group
+                    continue
+                }
+                val profiles = group.map { item ->
+                    var root = File(item.absolutePath)
+                    repeat(File(item.relativePath).toPath().nameCount) { root = checkNotNull(root.parentFile) }
+                    root
+                }.distinct()
+                if (profiles.size == 1) {
+                    dirs[type] = profiles.single()
+                    selected += group
+                    continue
+                }
+                val merged = File(stage.value, type.name)
+                dirs[type] = merged
+                for (item in group) {
+                    val source = File(item.absolutePath)
+                    val dest = File(merged, item.relativePath)
+                    Files.walk(source.toPath()).use { paths ->
+                        paths.filter { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }.forEach { path ->
+                            val target = dest.toPath().resolve(source.toPath().relativize(path)).toFile()
+                            if (!target.exists()) ArchiveExtractor.safeCopyFileNoFollow(path.toFile(), merged, target)
+                        }
+                    }
+                    selected += item.copy(absolutePath = dest.absolutePath)
+                }
+            }
+            return export(dirs, selected.distinctBy { it.absolutePath })
+        } finally {
+            if (stage.isInitialized()) ArchiveExtractor.deleteRecursivelyNoFollow(stage.value)
+        }
+    }
 
     suspend fun importSaves(entity: GameEntryEntity, inputZip: File): Result<SaveArchiveManifest> =
         withContext(Dispatchers.IO) {
             runCatching {
                 fun restore(fastDir: File?): SaveArchiveManifest {
                     val gameDir = fastDir ?: File(entity.gameDirPath).canonicalFile
+                    val target = roots(entity, gameDir)
+                    for ((type, dir) in target.dirs) {
+                        if (type != SaveRootType.GAME_DIR) ArchiveExtractor.assertNoSymlinkAncestors(filesDir, dir)
+                    }
                     return SaveArchiveManager.importZip(
                         inputZip = inputZip,
-                        targetRootDirs = roots(entity, gameDir).dirs,
+                        targetRootDirs = target.dirs,
                         backupDir = File(runtimeManager.getBackupsDir(), entity.id),
-                    )
+                    ).also { manifest ->
+                        if (manifest.entries.any { it.rootType != SaveRootType.GAME_DIR && it.rootType != SaveRootType.WEBVIEW_DATA }) {
+                            recordSavePrefix(target.prefix)
+                        }
+                    }
                 }
                 fastGameStorageManager?.withDirLockAndOptionalSync(entity.gameDirPath) { restore(it) }
                     ?: restore(null)
             }
         }
 
-    internal data class SaveRoots(val driveC: File, val dirs: Map<SaveRootType, File>)
+    internal data class SaveRoots(val prefix: File, val dirs: Map<SaveRootType, File>)
 
     companion object {
         internal fun saveRoots(gameDir: File, prefix: File, webDataDir: File): SaveRoots {
@@ -145,7 +217,7 @@ internal class GameSaveRepository(
                 SaveRootType.SAVED_GAMES to File(user, "Saved Games"),
                 SaveRootType.WEBVIEW_DATA to webDataDir,
             )
-            return SaveRoots(driveC, dirs)
+            return SaveRoots(prefix, dirs)
         }
     }
 }
