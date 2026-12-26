@@ -41,8 +41,7 @@ interface GameEntryDao {
     suspend fun updateRenderer(id: String, renderer: String)
 
     @Query(
-        "UPDATE games SET rendererBackend = :renderer, rendererSource = 'AUTO' " +
-            "WHERE id = :id AND (rendererSource IS NULL OR rendererSource = 'AUTO')"
+        "UPDATE games SET rendererBackend = :renderer WHERE id = :id AND rendererSource = 'AUTO'"
     )
     suspend fun updateRendererIfAuto(id: String, renderer: String)
 
@@ -53,8 +52,7 @@ interface GameEntryDao {
     suspend fun updateWineRuntime(id: String, runtime: String)
 
     @Query(
-        "UPDATE games SET wineRuntimeMode = :runtime, wineRuntimeSource = 'AUTO' " +
-            "WHERE id = :id AND (wineRuntimeSource IS NULL OR wineRuntimeSource = 'AUTO')"
+        "UPDATE games SET wineRuntimeMode = :runtime WHERE id = :id AND wineRuntimeSource = 'AUTO'"
     )
     suspend fun updateWineRuntimeIfAuto(id: String, runtime: String)
 
@@ -68,8 +66,7 @@ interface GameEntryDao {
     suspend fun updateVirtualDesktop(id: String, virtualDesktop: Boolean)
 
     @Query(
-        "UPDATE games SET virtualDesktop = :virtualDesktop, virtualDesktopSource = 'AUTO' " +
-            "WHERE id = :id AND (virtualDesktopSource IS NULL OR virtualDesktopSource = 'AUTO')"
+        "UPDATE games SET virtualDesktop = :virtualDesktop WHERE id = :id AND virtualDesktopSource = 'AUTO'"
     )
     suspend fun updateVirtualDesktopIfAuto(id: String, virtualDesktop: Boolean)
 
@@ -77,8 +74,7 @@ interface GameEntryDao {
     suspend fun updateLaunchTrack(id: String, track: String)
 
     @Query(
-        "UPDATE games SET launchTrack = :track, launchTrackSource = 'AUTO' " +
-            "WHERE id = :id AND (launchTrackSource IS NULL OR launchTrackSource = 'AUTO')"
+        "UPDATE games SET launchTrack = :track WHERE id = :id AND launchTrackSource = 'AUTO'"
     )
     suspend fun updateLaunchTrackIfAuto(id: String, track: String)
 
@@ -196,7 +192,7 @@ interface GameEntryDao {
 }
 
 /** Never write a scanned entity back wholesale. v3 had no provenance for these three fields.
- * Keep divergent legacy values as manual choices, then follow the per-field source from v4 on. */
+ * Matching a recommendation does not prove a legacy value was automatic. */
 internal suspend fun GameEntryDao.mergeScan(current: GameEntryEntity, scan: GameEntryEntity) {
     val id = current.id
     val dirName = File(current.gameDirPath).name
@@ -217,21 +213,21 @@ internal suspend fun GameEntryDao.mergeScan(current: GameEntryEntity, scan: Game
     if (current.rendererSource == null && current.rendererBackend != scan.rendererBackend) {
         updateRenderer(id, current.rendererBackend)
     } else if (current.parsedRendererSource() == ConfigValueSource.AUTO &&
-        (current.rendererSource == null || current.rendererBackend != scan.rendererBackend)
+        current.rendererBackend != scan.rendererBackend
     ) {
         updateRendererIfAuto(id, scan.rendererBackend)
     }
     if (current.wineRuntimeSource == null && current.wineRuntimeMode != scan.wineRuntimeMode) {
         updateWineRuntime(id, current.wineRuntimeMode)
     } else if (current.parsedWineRuntimeSource() == ConfigValueSource.AUTO &&
-        (current.wineRuntimeSource == null || current.wineRuntimeMode != scan.wineRuntimeMode)
+        current.wineRuntimeMode != scan.wineRuntimeMode
     ) {
         updateWineRuntimeIfAuto(id, scan.wineRuntimeMode)
     }
     if (current.virtualDesktopSource == null && current.virtualDesktop != scan.virtualDesktop) {
         updateVirtualDesktop(id, current.virtualDesktop)
     } else if (current.parsedVirtualDesktopSource() == ConfigValueSource.AUTO &&
-        (current.virtualDesktopSource == null || current.virtualDesktop != scan.virtualDesktop)
+        current.virtualDesktop != scan.virtualDesktop
     ) {
         updateVirtualDesktopIfAuto(id, scan.virtualDesktop)
     }

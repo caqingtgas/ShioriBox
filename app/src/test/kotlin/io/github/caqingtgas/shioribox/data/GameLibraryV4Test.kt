@@ -127,6 +127,28 @@ class GameLibraryV4Test {
     }
 
     @Test
+    fun matchingFirstRecommendationNeverOptsLegacyValuesIntoAutomaticUpdates() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+        val first = game.copy(rendererBackend = "WINED3D", wineRuntimeMode = "WOW64_BOX64", virtualDesktop = false)
+        val legacy = first.copy(rendererSource = null, wineRuntimeSource = null, virtualDesktopSource = null)
+        assertEquals(ConfigValueSource.MANUAL, legacy.parsedRendererSource())
+        assertEquals(ConfigValueSource.MANUAL, legacy.parsedWineRuntimeSource())
+        assertEquals(ConfigValueSource.MANUAL, legacy.parsedVirtualDesktopSource())
+        dao.mergeScan(legacy, first)
+        assertTrue(writes.isEmpty())
+        val changed = first.copy(rendererBackend = "DXVK_MODERN", wineRuntimeMode = "ARM64EC_FEX", virtualDesktop = true)
+        dao.mergeScan(legacy, changed)
+        assertEquals(
+            listOf("updateRenderer" to "WINED3D", "updateWineRuntime" to "WOW64_BOX64", "updateVirtualDesktop" to false),
+            writes,
+        )
+        writes.clear()
+        dao.mergeScan(first, changed)
+        assertEquals(listOf("updateRendererIfAuto", "updateWineRuntimeIfAuto", "updateVirtualDesktopIfAuto"),
+            writes.map { it.first })
+    }
+
+    @Test
     fun webOnlyEntriesImportRescanAndServeWithoutWine() = runBlocking {
         for (entry in listOf("index.html", "www/index.html", "resources/app.asar", "jp/www/index.html")) {
             val root = temp.newFolder()
