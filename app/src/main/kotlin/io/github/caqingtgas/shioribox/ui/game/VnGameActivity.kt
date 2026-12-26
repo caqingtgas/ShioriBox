@@ -1,5 +1,7 @@
 package io.github.caqingtgas.shioribox.ui.game
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -8,54 +10,25 @@ import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.MenuOpen
-import androidx.compose.material.icons.rounded.AspectRatio
-import androidx.compose.material.icons.rounded.BugReport
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.FastForward
-import androidx.compose.material.icons.rounded.FitScreen
-import androidx.compose.material.icons.rounded.Keyboard
-import androidx.compose.material.icons.rounded.Mouse
-import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.TouchApp
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -70,9 +43,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
@@ -80,15 +50,19 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import io.github.caqingtgas.shioribox.BuildConfig
+import io.github.caqingtgas.shioribox.MainActivity
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
+import io.github.caqingtgas.shioribox.core.model.LaunchTrack
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
-import io.github.caqingtgas.shioribox.diag.RegistryBaselineSnapshot
 import io.github.caqingtgas.shioribox.diag.ReportPhenomenonTag
+import io.github.caqingtgas.shioribox.diag.SessionTelemetryAnchor
 import io.github.caqingtgas.shioribox.runtime.ActiveVnSession
+import io.github.caqingtgas.shioribox.runtime.CanvasFrameSnapshot
 import io.github.caqingtgas.shioribox.runtime.VnDirectTouchView
 import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
+import io.github.caqingtgas.shioribox.ui.TopDestination
 import io.github.caqingtgas.shioribox.ui.theme.ShioriBoxTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -96,7 +70,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -108,17 +82,24 @@ class VnGameActivity : ComponentActivity() {
     private var touchView: VnDirectTouchView? = null
     private var currentGame: GameEntryEntity? = null
     @Volatile
-    private var sessionRegBaseline: RegistryBaselineSnapshot? = null
+    private var sessionAnchor: SessionTelemetryAnchor? = null
+    @Volatile
+    private var activeOccupancyDir: String? = null
+    @Volatile
+    private var activeOccupancySessionId: String? = null
+    private val bestCoverFrameJpeg = AtomicReference<ByteArray?>(null)
     private val launchInProgress = AtomicBoolean(false)
     private val manualReportInFlight = AtomicBoolean(false)
 
     private val isLaunchingState = mutableStateOf(true)
-    private val launchBannerState = mutableStateOf("正在装配 CJK 字体、区域与兼容环境…")
+    private val launchBannerState = mutableStateOf("正在准备字体与运行环境…")
     private val launchErrorState = mutableStateOf<String?>(null)
     private val crashOutcomeState = mutableStateOf<VnSessionOutcome?>(null)
     private val ctrlLockedState = mutableStateOf(false)
     private val precisionModeState = mutableStateOf(false)
     private val autoFitWindowState = mutableStateOf(true)
+    private val canSwitchToWebState = mutableStateOf(false)
+    private val chineseRelayTextState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -147,6 +128,8 @@ class VnGameActivity : ComponentActivity() {
                     autoFitWindow = autoFitWindowState.value,
                     initialCapsuleExpanded = initialSettings.showCapsuleOnLaunch,
                     telemetryActive = telemetryCfg.isActive,
+                    canSwitchToWeb = canSwitchToWebState.value,
+                    chineseRelayText = chineseRelayTextState.value,
                     crashOutcome = crashOutcomeState.value,
                     gameTitle = currentGame?.title ?: "视觉小说",
                     onTouchViewReady = { view ->
@@ -155,8 +138,15 @@ class VnGameActivity : ComponentActivity() {
                         view.setOnCtrlStateChangedListener { held ->
                             runOnUiThread { ctrlLockedState.value = held }
                         }
+                        view.setOnImeDismissedListener {
+                            runOnUiThread { enterImmersiveMode() }
+                        }
+                        view.setOnNonAsciiTextListener { text ->
+                            runOnUiThread { handleNonAsciiImeText(text) }
+                        }
                         view.setOnFirstWindowMappedListener {
                             runOnUiThread { isLaunchingState.value = false }
+                            scheduleSettledCoverCapture(view)
                         }
                         if (activeSessionRef.get() == null &&
                             crashOutcomeState.value == null &&
@@ -171,6 +161,12 @@ class VnGameActivity : ComponentActivity() {
                         val next = !ctrlLockedState.value
                         ctrlLockedState.value = next
                         touchView?.setCtrlSkipLocked(next)
+                    },
+                    onBacklog = {
+                        val s = activeSessionRef.get()
+                        if (s != null) {
+                            s.sendMouseScroll(up = true)
+                        }
                     },
                     onSendSpace = { touchView?.triggerKeyPress(KeyEvent.KEYCODE_SPACE) },
                     onToggleAutoFit = {
@@ -192,6 +188,20 @@ class VnGameActivity : ComponentActivity() {
                         touchView?.updateGestureConfig(updated)
                     },
                     onToggleSoftKeyboard = { showSoftKeyboard() },
+                    onOpenChineseRelay = { chineseRelayTextState.value = "" },
+                    onCopyChineseRelay = { text ->
+                        copyTextToClipboard(text)
+                        chineseRelayTextState.value = null
+                        enterImmersiveMode()
+                        Toast.makeText(this@VnGameActivity, "已复制到剪贴板，可在作品输入框中粘贴", Toast.LENGTH_SHORT).show()
+                    },
+                    onDismissChineseRelay = {
+                        chineseRelayTextState.value = null
+                        enterImmersiveMode()
+                    },
+                    onSwitchToWebTrack = { switchToWebTrack(gameId) },
+                    onCaptureCover = { captureManualCover(touchView) },
+                    onExportSaves = { exportCurrentSaves() },
                     onSubmitManualReport = { tags, note -> submitManualCapsuleReport(tags, note) },
                     onReportCardClosed = { enterImmersiveMode() },
                     onDismissLaunchBanner = { isLaunchingState.value = false },
@@ -207,15 +217,19 @@ class VnGameActivity : ComponentActivity() {
     private fun launchGameById(gameId: String, view: VnDirectTouchView) {
         if (!launchInProgress.compareAndSet(false, true)) return
         lifecycleScope.launch {
+            var ownedDir: String? = null
+            var ownedSessionId: String? = null
+            var handoffToMonitor = false
             try {
                 isLaunchingState.value = true
                 launchErrorState.value = null
                 crashOutcomeState.value = null
-                launchBannerState.value = "正在校验运行时与 CJK 字体环境…"
+                bestCoverFrameJpeg.set(null)
+                launchBannerState.value = "正在校验运行环境…"
 
                 val game = app.repository.getGame(gameId)
                 if (game == null) {
-                    Toast.makeText(this@VnGameActivity, "未找到游戏记录", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@VnGameActivity, "未找到作品记录", Toast.LENGTH_SHORT).show()
                     finish()
                     return@launch
                 }
@@ -224,45 +238,57 @@ class VnGameActivity : ComponentActivity() {
                 view.setAutoFitActiveWindow(game.autoFitWindow)
                 launchBannerState.value = "正在启动《${game.title}》…"
 
-                val launchRulesVersion = io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder.current()?.rulesVersion
+                val launchRulesVersion = HotfixRulesHolder.current()?.rulesVersion
                 val session = withContext(Dispatchers.IO) {
                     runCatching {
                         if (activityClosed.get()) return@runCatching null
+                        val sessionId = UUID.randomUUID().toString()
+                        val acquired = app.repository.acquireSessionOccupancy(game.gameDirPath, sessionId)
+                        if (!acquired) {
+                            val stateErr = app.fastGameStorageManager.getStateForDir(game.gameDirPath)?.lastSyncErrorZh
+                            error(stateErr ?: "该作品正在同步或存在待处理的存档冲突，请先返回详情页处理")
+                        }
+                        ownedDir = game.gameDirPath
+                        ownedSessionId = sessionId
+                        activeOccupancyDir = game.gameDirPath
+                        activeOccupancySessionId = sessionId
+
+                        val webCapable = runCatching {
+                            app.repository.probeWebGame(game).canRunInNativeWebView
+                        }.getOrDefault(false)
+                        runOnUiThread { canSwitchToWebState.value = webCapable }
+
+                        val frozenAnchor = app.telemetryCoordinator.captureSessionAnchor(game)
+                        sessionAnchor = frozenAnchor
+
                         val verbose = app.preferences.settings.value.verboseDiagnostics
-                        val telemetryActive = app.preferences.telemetryConfig.value.isActive
-                        val request = app.repository.buildLaunchRequest(game, verboseDiagnostics = verbose)
-                        val fastRootPath = runCatching {
-                            app.runtimeManager.getFastGamesDir().canonicalFile.path
-                        }.getOrNull()
-                        val launchedFromFastStorage = fastRootPath != null &&
-                            request.gameDir.canonicalPath.startsWith(fastRootPath + File.separator)
+                        val request = app.repository.buildLaunchRequest(
+                            entity = game,
+                            verboseDiagnostics = verbose,
+                            activeSessionId = sessionId,
+                        )
                         val appRef = app
                         val appCtx = applicationContext
-                        sessionRegBaseline = if (telemetryActive) {
-                            runCatching { app.telemetryCoordinator.captureRegistryBaseline() }.getOrNull()
-                        } else {
-                            null
-                        }
+                        val exitSyncStarted = AtomicBoolean(false)
+
                         val started = app.launchOrchestrator.startSession(
                             request = request,
                             surfaceHost = view,
                             onLogLine = { line ->
                                 val nextStage = when {
                                     line.contains("wineboot", ignoreCase = true) ->
-                                        "正在初始化 Wine 容器…"
+                                        "正在初始化运行容器…"
                                     line.contains("DXVK:", ignoreCase = true) ||
                                         line.contains("winevulkan", ignoreCase = true) ->
-                                        "正在初始化图形驱动（DXVK / Vulkan）…"
+                                        "正在初始化图形渲染层…"
                                     line.contains("UnityMemory", ignoreCase = true) ||
                                         line.contains("UnityPlayer", ignoreCase = true) ->
-                                        "正在加载 Unity 引擎与脚本（首次加载约需 15–25 秒）…"
+                                        "正在加载引擎资源（首次约需 15–25 秒）…"
                                     line.contains("Assembly-CSharp", ignoreCase = true) ->
-                                        "即将进入游戏画面…"
-                                    line.contains("zink", ignoreCase = true) ->
-                                        "正在初始化 Mesa Zink 图形层…"
+                                        "即将进入作品画面…"
                                     line.contains("--type=renderer", ignoreCase = true) ||
                                         line.contains("--type=gpu-process", ignoreCase = true) ->
-                                        "正在拉起前端渲染进程，请稍候…"
+                                        "正在拉起画面渲染进程…"
                                     else -> null
                                 }
                                 if (nextStage != null) {
@@ -277,20 +303,57 @@ class VnGameActivity : ComponentActivity() {
                                 runOnUiThread { launchBannerState.value = stage }
                             },
                             onFinished = { outcome ->
-                                if (launchedFromFastStorage) {
+                                if (exitSyncStarted.compareAndSet(false, true)) {
+                                    appRef.fastGameStorageManager.markSessionPendingSync(game.gameDirPath, sessionId)
+                                    val coverAtExit = outcome.lastCanvasSnapshot
+                                        ?.takeIf(::isUsableCoverFrame)
+                                        ?.jpegBytes
+                                        ?: bestCoverFrameJpeg.get()
+
                                     appRef.appIoScope.launch {
-                                        val syncResult = runCatching {
-                                            appRef.fastGameStorageManager.syncModifiedFilesBackToExternal(game.gameDirPath)
-                                        }.getOrElse { Result.failure(it) }
-                                        syncResult.onFailure { err ->
-                                            val notice = "《${game.title}》内部高速存档回写失败，已保留内部副本：${err.message ?: "请前往详情页重试或导出存档"}"
-                                            appRef.emitFastStorageNotice(notice)
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(appCtx, notice, Toast.LENGTH_LONG).show()
+                                        try {
+                                            if (coverAtExit != null) {
+                                                runCatching {
+                                                    appRef.repository.saveAutoExitCover(game.gameDirPath, coverAtExit)
+                                                }
                                             }
+                                            val syncResult = runCatching {
+                                                appRef.fastGameStorageManager.syncModifiedFilesBackToExternal(
+                                                    externalDirPath = game.gameDirPath,
+                                                    sessionId = sessionId,
+                                                )
+                                            }.getOrElse { Result.failure(it) }
+                                            syncResult.onSuccess { sync ->
+                                                val notice = when {
+                                                    sync.conflicts.isNotEmpty() ->
+                                                        "《${game.title}》检测到 ${sync.conflicts.size} 处双端存档冲突，已保留双份，请前往详情页选择保留版本"
+                                                    sync.skippedLargeFiles.isNotEmpty() ->
+                                                        "《${game.title}》有 ${sync.skippedLargeFiles.size} 个大存档未自动回写，请前往详情页处理"
+                                                    else -> null
+                                                }
+                                                if (notice != null) {
+                                                    appRef.emitFastStorageNotice(notice)
+                                                    withContext(Dispatchers.Main) {
+                                                        Toast.makeText(appCtx, notice, Toast.LENGTH_LONG).show()
+                                                    }
+                                                }
+                                            }.onFailure { err ->
+                                                val notice = "《${game.title}》存档回写失败，已保留高速副本：${err.message ?: "请前往详情页重试"}"
+                                                appRef.emitFastStorageNotice(notice)
+                                                withContext(Dispatchers.Main) {
+                                                    Toast.makeText(appCtx, notice, Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        } finally {
+                                            if (activeOccupancySessionId == sessionId) {
+                                                activeOccupancySessionId = null
+                                                activeOccupancyDir = null
+                                            }
+                                            appRef.repository.releaseSessionOccupancy(game.gameDirPath, sessionId)
                                         }
                                     }
                                 }
+
                                 runOnUiThread {
                                     activeSessionRef.set(null)
                                     view.attachSession(null)
@@ -303,13 +366,11 @@ class VnGameActivity : ComponentActivity() {
                                         exitCode = outcome.exitCode,
                                         diagnosisTitle = outcome.findings.firstOrNull()?.titleZh,
                                     )
-                                    if (app.preferences.telemetryConfig.value.isActive) {
-                                        app.telemetryCoordinator.enqueueSessionExitAsync(
-                                            game = game,
-                                            outcome = outcome,
-                                            regBaseline = sessionRegBaseline,
-                                        )
-                                    }
+                                    app.telemetryCoordinator.enqueueSessionExitAsync(
+                                        game = game,
+                                        outcome = outcome,
+                                        anchor = frozenAnchor,
+                                    )
 
                                     val userStopped = outcome.stopReason != "PROCESS_EXITED"
                                     val abnormal = outcome.exitCode != 0 || outcome.findings.isNotEmpty()
@@ -321,6 +382,7 @@ class VnGameActivity : ComponentActivity() {
                                 }
                             },
                         )
+                        handoffToMonitor = true
                         if (activityClosed.get()) {
                             started.stopGracefully("ACTIVITY_CLOSED_EARLY")
                             return@runCatching null
@@ -336,6 +398,17 @@ class VnGameActivity : ComponentActivity() {
                     }
                 }.getOrElse { err ->
                     runCatching { app.hotfixRulesSyncer.recordGamePrepareCrash(launchRulesVersion) }
+                    if (!handoffToMonitor && ownedDir != null && ownedSessionId != null) {
+                        val releaseDir = ownedDir!!
+                        val releaseId = ownedSessionId!!
+                        withContext(Dispatchers.IO) {
+                            app.repository.releaseSessionOccupancy(releaseDir, releaseId)
+                        }
+                        if (activeOccupancySessionId == releaseId) {
+                            activeOccupancySessionId = null
+                            activeOccupancyDir = null
+                        }
+                    }
                     if (!activityClosed.get()) {
                         isLaunchingState.value = false
                         launchErrorState.value = err.message ?: "启动过程中出现未知异常，请导出诊断包排查"
@@ -344,6 +417,13 @@ class VnGameActivity : ComponentActivity() {
                 }
 
                 if (session == null || activityClosed.get()) {
+                    if (!handoffToMonitor && ownedDir != null && ownedSessionId != null) {
+                        val releaseDir = ownedDir!!
+                        val releaseId = ownedSessionId!!
+                        withContext(Dispatchers.IO) {
+                            app.repository.releaseSessionOccupancy(releaseDir, releaseId)
+                        }
+                    }
                     return@launch
                 }
 
@@ -356,21 +436,106 @@ class VnGameActivity : ComponentActivity() {
         }
     }
 
-    private fun handleRepairAction(gameId: String, action: RepairActionType) {
-        if (action == RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE) {
-            exportDiagnostic(crashOutcomeState.value?.sessionId ?: "repair")
-            return
+    private fun scheduleSettledCoverCapture(view: VnDirectTouchView) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            delay(2_600L)
+            if (activityClosed.get() || activeSessionRef.get() == null) return@launch
+            val snap = runCatching { view.captureCanvasSnapshot(maxDimension = 640, timeoutMs = 260L) }.getOrNull()
+            if (isUsableCoverFrame(snap)) {
+                bestCoverFrameJpeg.set(snap?.jpegBytes)
+            }
         }
-        if (action == RepairActionType.INSTALL_VC_REDIST) {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://aka.ms/vs/17/release/vc_redist.x86.exe"))
-            runCatching { startActivity(intent) }
-            return
+    }
+
+    private fun captureManualCover(view: VnDirectTouchView?) {
+        val game = currentGame ?: return
+        if (view == null) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val snap = runCatching { view.captureCanvasSnapshot(maxDimension = 640, timeoutMs = 400L) }.getOrNull()
+            val bytes = snap?.jpegBytes?.takeIf { it.isNotEmpty() }
+            val ok = if (bytes != null) {
+                runCatching { app.repository.saveCustomCover(game.gameDirPath, bytes) }.getOrDefault(false)
+            } else {
+                false
+            }
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    this@VnGameActivity,
+                    if (ok) "已将当前画面设为作品封面" else "未能截取有效画面，请稍后再试",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
+    }
+
+    private fun exportCurrentSaves() {
+        val game = currentGame ?: return
         lifecycleScope.launch {
-            app.repository.applyRepairAction(gameId, action)
-            val view = touchView ?: return@launch
-            crashOutcomeState.value = null
-            launchGameById(gameId, view)
+            val result = app.repository.exportSaves(game)
+            result.onSuccess { (zipFile, manifest) ->
+                val uri = FileProvider.getUriForFile(this@VnGameActivity, "${packageName}.fileprovider", zipFile)
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                Toast.makeText(this@VnGameActivity, "已打包 ${manifest.entries.size} 个存档文件", Toast.LENGTH_SHORT).show()
+                startActivity(Intent.createChooser(shareIntent, "导出作品存档"))
+            }.onFailure { err ->
+                Toast.makeText(this@VnGameActivity, "导出存档失败：${err.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun switchToWebTrack(gameId: String) {
+        lifecycleScope.launch {
+            app.repository.updateLaunchTrack(gameId, LaunchTrack.NATIVE_WEBVIEW)
+            stopAndFinish(launchAfter = WebVnGameActivity.createIntent(this@VnGameActivity, gameId))
+        }
+    }
+
+    private fun handleRepairAction(gameId: String, action: RepairActionType) {
+        when (action) {
+            RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE -> {
+                exportDiagnostic(crashOutcomeState.value?.sessionId ?: "repair")
+                return
+            }
+            RepairActionType.INSTALL_VC_REDIST -> {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://aka.ms/vs/17/release/vc_redist.x86.exe"))
+                runCatching { startActivity(intent) }
+                return
+            }
+            RepairActionType.OPEN_RUNTIME_DX9,
+            RepairActionType.OPEN_RUNTIME_PREFIX -> {
+                startActivity(MainActivity.createIntent(this, TopDestination.RUNTIME))
+                finish()
+                return
+            }
+            RepairActionType.SWITCH_TRACK_WEBVIEW -> {
+                lifecycleScope.launch {
+                    app.repository.applyRepairAction(gameId, action)
+                    startActivity(WebVnGameActivity.createIntent(this@VnGameActivity, gameId))
+                    finish()
+                }
+                return
+            }
+            RepairActionType.SWITCH_TRACK_WINDOWS,
+            RepairActionType.DISABLE_VIDEO_SAFE_MODE,
+            RepairActionType.ENABLE_VIRTUAL_CDROM,
+            RepairActionType.SWITCH_LOCALE_JP,
+            RepairActionType.SWITCH_LOCALE_ZH_CN,
+            RepairActionType.ENABLE_HOOK_DLLS,
+            RepairActionType.ENABLE_VIDEO_SAFE_MODE,
+            RepairActionType.SWITCH_RENDERER_WINED3D,
+            RepairActionType.SWITCH_DRIVER_SYSTEM,
+            RepairActionType.SWITCH_WINE_WOW64_BOX64 -> {
+                lifecycleScope.launch {
+                    app.repository.applyRepairAction(gameId, action)
+                    val view = touchView ?: return@launch
+                    crashOutcomeState.value = null
+                    launchGameById(gameId, view)
+                }
+            }
         }
     }
 
@@ -391,7 +556,7 @@ class VnGameActivity : ComponentActivity() {
                         putExtra(Intent.EXTRA_STREAM, uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    val shareTitle = if (rawDebug) "分享调试诊断包（完整原始日志）" else "分享脱敏诊断包"
+                    val shareTitle = if (rawDebug) "分享完整调试诊断包" else "分享脱敏诊断包"
                     startActivity(Intent.createChooser(shareIntent, shareTitle))
                 }
                 .onFailure {
@@ -415,7 +580,7 @@ class VnGameActivity : ComponentActivity() {
         val busyFlag = manualReportInFlight
         val gameSnapshot = currentGame
         val sessionSnapshot = activeSessionRef.get()
-        val baselineSnapshot = sessionRegBaseline
+        val anchorSnapshot = sessionAnchor
         val tagsSnapshot = tags.toSet()
         val cleanNote = note.trim()
 
@@ -427,7 +592,7 @@ class VnGameActivity : ComponentActivity() {
                         session = sessionSnapshot,
                         tags = tagsSnapshot,
                         note = cleanNote,
-                        regBaseline = baselineSnapshot,
+                        anchor = anchorSnapshot,
                     )
                 }.fold(
                     onSuccess = { it },
@@ -446,6 +611,18 @@ class VnGameActivity : ComponentActivity() {
         }
     }
 
+    private fun handleNonAsciiImeText(text: String) {
+        if (text.isBlank()) return
+        copyTextToClipboard(text)
+        chineseRelayTextState.value = text
+        Toast.makeText(this, "中文已同步至剪贴板，可在作品输入框中粘贴", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun copyTextToClipboard(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("ShioriBox", text))
+    }
+
     private fun showSoftKeyboard() {
         val v = touchView ?: window.decorView
         v.requestFocus()
@@ -459,15 +636,42 @@ class VnGameActivity : ComponentActivity() {
         }, "shioribox-stop").apply { isDaemon = true }.start()
     }
 
-    private fun stopAndFinish() {
+    private fun stopAndFinish(launchAfter: Intent? = null) {
         activityClosed.set(true)
         val s = activeSessionRef.getAndSet(null)
+        val v = touchView
+        if (v != null && bestCoverFrameJpeg.get() == null) {
+            val snap = runCatching { v.captureCanvasSnapshot(640, 120L) }.getOrNull()
+            if (isUsableCoverFrame(snap)) {
+                bestCoverFrameJpeg.set(snap?.jpegBytes)
+            }
+        }
         if (s != null && app.preferences.settings.value.verboseDiagnostics) {
             runCatching { s.prepareExitCanvasBeforeSurfaceDetach(140L) }
         }
         touchView?.attachSession(null)
-        stopSessionAsync(s, "USER_SAFE_EXIT")
-        finish()
+        if (launchAfter != null) {
+            val appRef = app
+            val dir = activeOccupancyDir
+            val occId = activeOccupancySessionId
+            Thread({
+                runCatching { s?.stopGracefully("SWITCH_TRACK_EXIT") }
+                // Wait briefly for monitor exit job to release directory occupancy before opening WebView pod
+                if (dir != null && occId != null) {
+                    val deadline = System.currentTimeMillis() + 5_000L
+                    while (System.currentTimeMillis() < deadline && appRef.fastGameStorageManager.isBusyForDir(dir)) {
+                        Thread.sleep(60L)
+                    }
+                }
+                runOnUiThread {
+                    runCatching { startActivity(launchAfter) }
+                    finish()
+                }
+            }, "shioribox-switch-track").apply { isDaemon = true }.start()
+        } else {
+            stopSessionAsync(s, "USER_SAFE_EXIT")
+            finish()
+        }
     }
 
     override fun onResume() {
@@ -486,6 +690,8 @@ class VnGameActivity : ComponentActivity() {
         val s = activeSessionRef.getAndSet(null)
         touchView?.setOnCtrlStateChangedListener(null)
         touchView?.setOnFirstWindowMappedListener(null)
+        touchView?.setOnImeDismissedListener(null)
+        touchView?.setOnNonAsciiTextListener(null)
         stopSessionAsync(s, "ACTIVITY_DESTROY")
         super.onDestroy()
     }
@@ -503,6 +709,13 @@ class VnGameActivity : ComponentActivity() {
 
         fun createIntent(context: Context, gameId: String): Intent =
             Intent(context, VnGameActivity::class.java).putExtra(EXTRA_GAME_ID, gameId)
+
+        internal fun isUsableCoverFrame(snap: CanvasFrameSnapshot?): Boolean {
+            if (snap == null || snap.jpegBytes?.isNotEmpty() != true) return false
+            if (snap.blackRatio >= 0f && snap.blackRatio >= 0.85f) return false
+            if (snap.meanLuma >= 0f && snap.meanLuma <= 10f) return false
+            return true
+        }
     }
 }
 
@@ -516,15 +729,24 @@ private fun VnGameScreen(
     autoFitWindow: Boolean,
     initialCapsuleExpanded: Boolean,
     telemetryActive: Boolean,
+    canSwitchToWeb: Boolean,
+    chineseRelayText: String?,
     crashOutcome: VnSessionOutcome?,
     gameTitle: String,
     onTouchViewReady: (VnDirectTouchView) -> Unit,
     onRightClick: () -> Unit,
     onToggleCtrlLock: () -> Unit,
+    onBacklog: () -> Unit,
     onSendSpace: () -> Unit,
     onToggleAutoFit: () -> Unit,
     onTogglePrecision: () -> Unit,
     onToggleSoftKeyboard: () -> Unit,
+    onOpenChineseRelay: () -> Unit,
+    onCopyChineseRelay: (String) -> Unit,
+    onDismissChineseRelay: () -> Unit,
+    onSwitchToWebTrack: () -> Unit,
+    onCaptureCover: () -> Unit,
+    onExportSaves: () -> Unit,
     onSubmitManualReport: (Set<ReportPhenomenonTag>, String) -> Unit,
     onReportCardClosed: () -> Unit,
     onDismissLaunchBanner: () -> Unit,
@@ -534,11 +756,28 @@ private fun VnGameScreen(
     onDismissCrash: () -> Unit,
 ) {
     var capsuleExpanded by remember { mutableStateOf(initialCapsuleExpanded) }
+    var moreMenuExpanded by remember { mutableStateOf(false) }
     var showReportSheet by remember { mutableStateOf(false) }
+    var showExitConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(crashOutcome, launchError) {
         if (crashOutcome != null || launchError != null) {
             showReportSheet = false
+            moreMenuExpanded = false
+            showExitConfirm = false
+        }
+    }
+
+    // 拦截系统侧滑返回，避免误触直接杀掉正在阅读的作品
+    BackHandler(enabled = crashOutcome == null && launchError == null) {
+        when {
+            chineseRelayText != null -> onDismissChineseRelay()
+            showReportSheet -> {
+                showReportSheet = false
+                onReportCardClosed()
+            }
+            moreMenuExpanded -> moreMenuExpanded = false
+            else -> showExitConfirm = true
         }
     }
 
@@ -594,7 +833,7 @@ private fun VnGameScreen(
                         )
                         if (elapsedSec >= 2) {
                             Text(
-                                text = "仍在后台加载中 · 已耗时 ${elapsedSec}s（点此可隐藏提示）",
+                                text = "后台加载中 · 已耗时 ${elapsedSec}s（点此可隐藏）",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color(0xFFA9A39A),
                             )
@@ -604,108 +843,56 @@ private fun VnGameScreen(
             }
         }
 
-        // 右上侧低干扰半透明可折叠悬浮胶囊
-        Box(
+        // 共享贴边「栞」悬浮控制条
+        GameControlOverlay(
+            expanded = capsuleExpanded,
+            onExpandedChange = { capsuleExpanded = it },
+            moreMenuExpanded = moreMenuExpanded,
+            onMoreMenuExpandedChange = { moreMenuExpanded = it },
+            ctrlLocked = ctrlLocked,
+            isWebTrack = false,
+            autoFitWindow = autoFitWindow,
+            precisionMode = precisionMode,
+            telemetryActive = telemetryActive,
+            showReportSheet = showReportSheet,
+            switchTrackLabel = if (canSwitchToWeb) "切轻运行舱" else null,
+            onToggleCtrlLock = onToggleCtrlLock,
+            onBacklog = onBacklog,
+            onToggleSoftKeyboard = onToggleSoftKeyboard,
+            onRightClick = onRightClick,
+            onSendSpace = onSendSpace,
+            onToggleAutoFit = onToggleAutoFit,
+            onTogglePrecision = onTogglePrecision,
+            onOpenChineseRelay = onOpenChineseRelay,
+            onSwitchTrack = onSwitchToWebTrack,
+            onCaptureCover = onCaptureCover,
+            onExportSaves = onExportSaves,
+            onToggleReportSheet = {
+                val next = !showReportSheet
+                showReportSheet = next
+                if (!next) onReportCardClosed()
+            },
+            onRequestExit = { showExitConfirm = true },
+        )
+
+        // 中文输入中转条（顶部居中，不遮挡底部对话框）
+        AnimatedVisibility(
+            visible = chineseRelayText != null,
+            enter = fadeIn(),
+            exit = fadeOut(),
             modifier = Modifier
-                .align(Alignment.TopEnd)
+                .align(Alignment.TopCenter)
                 .safeDrawingPadding()
-                .padding(12.dp),
+                .padding(top = 64.dp, start = 16.dp, end = 16.dp),
         ) {
-            if (!capsuleExpanded) {
-                Surface(
-                    onClick = { capsuleExpanded = true },
-                    color = Color(0x881A1C24),
-                    shape = CircleShape,
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = "展开快捷胶囊",
-                        tint = Color(0xFFE5A96D),
-                        modifier = Modifier.padding(10.dp).size(20.dp),
-                    )
-                }
-            } else {
-                Surface(
-                    color = Color(0xC8181A22),
-                    shape = RoundedCornerShape(24.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        CapsuleAction(
-                            icon = Icons.AutoMirrored.Rounded.MenuOpen,
-                            label = "菜单",
-                            highlighted = false,
-                            onClick = onRightClick,
-                        )
-                        CapsuleAction(
-                            icon = Icons.Rounded.FastForward,
-                            label = "快进",
-                            highlighted = ctrlLocked,
-                            onClick = onToggleCtrlLock,
-                        )
-                        CapsuleAction(
-                            icon = Icons.Rounded.PlayArrow,
-                            label = "推进",
-                            highlighted = false,
-                            onClick = onSendSpace,
-                        )
-                        CapsuleAction(
-                            icon = if (autoFitWindow) Icons.Rounded.FitScreen else Icons.Rounded.AspectRatio,
-                            label = if (autoFitWindow) "满屏" else "原窗",
-                            highlighted = autoFitWindow,
-                            onClick = onToggleAutoFit,
-                        )
-                        CapsuleAction(
-                            icon = if (precisionMode) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                            label = if (precisionMode) "触控板" else "直触",
-                            highlighted = precisionMode,
-                            onClick = onTogglePrecision,
-                        )
-                        CapsuleAction(
-                            icon = Icons.Rounded.Keyboard,
-                            label = "键盘",
-                            highlighted = false,
-                            onClick = onToggleSoftKeyboard,
-                        )
-                        if (telemetryActive) {
-                            CapsuleAction(
-                                icon = Icons.Rounded.BugReport,
-                                label = "上报",
-                                highlighted = showReportSheet,
-                                onClick = {
-                                    val next = !showReportSheet
-                                    showReportSheet = next
-                                    if (!next) onReportCardClosed()
-                                },
-                            )
-                        }
-                        IconButton(onClick = { capsuleExpanded = false }) {
-                            Icon(
-                                Icons.Rounded.Tune,
-                                contentDescription = "收起胶囊",
-                                tint = Color(0xFFA9A39A),
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        IconButton(onClick = onSafeExit) {
-                            Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = "安全退出",
-                                tint = Color(0xFFF28B82),
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                }
-            }
+            ChineseTextRelayCard(
+                initialText = chineseRelayText.orEmpty(),
+                onCopyAndSend = onCopyChineseRelay,
+                onDismiss = onDismissChineseRelay,
+            )
         }
 
-        // 悬浮胶囊快捷现象上报浮卡（靠上居中，不遮挡底部字幕区，仅已配对并启用回传时可用）
+        // 悬浮胶囊快捷现象上报浮卡
         if (telemetryActive) {
             AnimatedVisibility(
                 visible = showReportSheet,
@@ -733,7 +920,19 @@ private fun VnGameScreen(
             }
         }
 
-        // 启动前异常明确弹窗
+        // 退出二次确认弹窗
+        if (showExitConfirm) {
+            GameExitConfirmDialog(
+                gameTitle = gameTitle,
+                onConfirmExit = {
+                    showExitConfirm = false
+                    onSafeExit()
+                },
+                onDismiss = { showExitConfirm = false },
+            )
+        }
+
+        // 启动前异常提示弹窗
         if (launchError != null) {
             AlertDialog(
                 onDismissRequest = onDismissCrash,
@@ -752,7 +951,7 @@ private fun VnGameScreen(
             )
         }
 
-        // 闪退自动诊断弹窗
+        // 闪退自动诊断弹窗（横屏自适应双栏）
         if (crashOutcome != null && crashOutcome.findings.isNotEmpty()) {
             CrashDoctorDialog(
                 gameTitle = gameTitle,
@@ -762,179 +961,6 @@ private fun VnGameScreen(
                 onExportDiagnostic = onExportDiagnostic,
                 onDismiss = onDismissCrash,
             )
-        }
-    }
-}
-
-@Composable
-private fun CapsuleAction(
-    icon: ImageVector,
-    label: String,
-    highlighted: Boolean,
-    onClick: () -> Unit,
-) {
-    Surface(
-        onClick = onClick,
-        color = if (highlighted) Color(0x66E5A96D) else Color.Transparent,
-        shape = RoundedCornerShape(16.dp),
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = if (highlighted) Color(0xFFFFDFC0) else Color(0xFFF1EDE6),
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (highlighted) Color(0xFFFFDFC0) else Color(0xFFC8C2B8),
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun QuickReportCard(
-    onDismiss: () -> Unit,
-    onSubmit: (Set<ReportPhenomenonTag>, String) -> Unit,
-) {
-    var selectedTags by remember { mutableStateOf(emptySet<ReportPhenomenonTag>()) }
-    var note by remember { mutableStateOf("") }
-
-    Surface(
-        color = Color(0xEB181A22),
-        shape = RoundedCornerShape(18.dp),
-        border = BorderStroke(1.dp, Color(0x44E5A96D)),
-        shadowElevation = 8.dp,
-        modifier = Modifier
-            .widthIn(max = 460.dp)
-            .fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "上报当前现场",
-                style = MaterialTheme.typography.titleMedium,
-                color = Color(0xFFF1EDE6),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                ReportPhenomenonTag.entries.forEach { tag ->
-                    val selected = tag in selectedTags
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            selectedTags = if (selected) selectedTags - tag else selectedTags + tag
-                        },
-                        label = {
-                            Text(
-                                text = tag.labelZh,
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = Color(0xFF242733),
-                            labelColor = Color(0xFFD8D3CA),
-                            selectedContainerColor = Color(0x66E5A96D),
-                            selectedLabelColor = Color(0xFFFFDFC0),
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = selected,
-                            borderColor = Color(0xFF3A3E4E),
-                            selectedBorderColor = Color(0xFFE5A96D),
-                        ),
-                    )
-                }
-            }
-            OutlinedTextField(
-                value = note,
-                onValueChange = { if (it.length <= 160) note = it },
-                placeholder = {
-                    Text(
-                        text = "可选：简短补充现象",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color(0xFF8F8A82),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFFF1EDE6)),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Color(0xFFE5A96D),
-                    unfocusedBorderColor = Color(0xFF3F4352),
-                    cursorColor = Color(0xFFE5A96D),
-                    focusedContainerColor = Color(0xFF1F222C),
-                    unfocusedContainerColor = Color(0xFF1F222C),
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    onClick = {
-                        selectedTags = emptySet()
-                        note = ""
-                        onDismiss()
-                    },
-                ) {
-                    Text(
-                        text = "取消",
-                        color = Color(0xFFC8C2B8),
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Button(
-                    onClick = {
-                        val submittedTags = selectedTags
-                        val submittedNote = note
-                        selectedTags = emptySet()
-                        note = ""
-                        onSubmit(submittedTags, submittedNote)
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color(0xFFE5A96D),
-                        contentColor = Color(0xFF28190A),
-                    ),
-                ) {
-                    Text(
-                        text = "立即上报",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
         }
     }
 }

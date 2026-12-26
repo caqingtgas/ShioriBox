@@ -4,23 +4,34 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
-import io.github.caqingtgas.shioribox.core.rules.HotfixRulesState
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
+import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesState
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
+import io.github.caqingtgas.shioribox.core.web.WebGameDetector
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.data.UserSettings
-import io.github.caqingtgas.shioribox.diag.*
+import io.github.caqingtgas.shioribox.diag.HealthCheckResult
+import io.github.caqingtgas.shioribox.diag.PairingParseResult
+import io.github.caqingtgas.shioribox.diag.TelemetryConfig
+import io.github.caqingtgas.shioribox.diag.TelemetryPairingParser
+import io.github.caqingtgas.shioribox.diag.TelemetryPairingPayload
+import io.github.caqingtgas.shioribox.diag.TelemetryQueueStatus
+import io.github.caqingtgas.shioribox.diag.normalizeHttpsEndpointUrl
+import io.github.caqingtgas.shioribox.diag.validateBearerTokenError
+import io.github.caqingtgas.shioribox.diag.validateEndpointUrlError
 import io.github.caqingtgas.shioribox.rules.RulesSyncOutcome
+import io.github.caqingtgas.shioribox.runtime.FastGameCopyPhase
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageState
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
@@ -28,7 +39,6 @@ import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
 import io.github.caqingtgas.shioribox.runtime.WarmServerResetResult
 import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
-import io.github.caqingtgas.shioribox.update.AppUpdateDownloader
 import io.github.caqingtgas.shioribox.update.ReleaseManifest
 import io.github.caqingtgas.shioribox.update.UpdateCheckResult
 import io.github.caqingtgas.shioribox.update.UpdateDownloadProgress
@@ -68,6 +78,17 @@ data class SaveDialogState(
     val game: GameEntryEntity,
     val locations: List<SaveLocationSummary>,
     val isBusy: Boolean = false,
+)
+
+data class RuntimeBatchProgress(
+    val stageZh: String,
+    val currentComponentName: String,
+    val completedCount: Int,
+    val totalCount: Int,
+    val downloadedBytes: Long,
+    val totalBytes: Long,
+    val overallPercent: Int,
+    val canCancel: Boolean = true,
 )
 
 data class DownloadedUpdateArtifact(
@@ -111,9 +132,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val preferences = app.preferences
 
     private val runtimeTaskBusy = AtomicBoolean(false)
+    private var runtimeTaskJob: Job? = null
     private val telemetryTestBusy = AtomicBoolean(false)
     private val telemetryFlushBusy = AtomicBoolean(false)
     private val saveDialogTokenCounter = AtomicLong(0L)
+    private val webProbeTokenCounter = AtomicLong(0L)
     private val _pendingPrimaryByDir = MutableStateFlow<Map<String, String>>(emptyMap())
 
     val games: StateFlow<List<GameEntryEntity>> = repository.observeGames()
@@ -190,11 +213,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedGroupDirPath = MutableStateFlow<String?>(null)
     val selectedGroupDirPath: StateFlow<String?> = _selectedGroupDirPath.asStateFlow()
 
+    private val _selectedGroupWebProbe = MutableStateFlow(WebGameProbeResult())
+    val selectedGroupWebProbe: StateFlow<WebGameProbeResult> = _selectedGroupWebProbe.asStateFlow()
+
     private val _runtimeStatus = MutableStateFlow(runtimeManager.getStatus())
     val runtimeStatus: StateFlow<RuntimeInstallStatus> = _runtimeStatus.asStateFlow()
 
     private val _runtimeProgress = MutableStateFlow<RuntimeProgress?>(null)
     val runtimeProgress: StateFlow<RuntimeProgress?> = _runtimeProgress.asStateFlow()
+
+    private val _runtimeBatchProgress = MutableStateFlow<RuntimeBatchProgress?>(null)
+    val runtimeBatchProgress: StateFlow<RuntimeBatchProgress?> = _runtimeBatchProgress.asStateFlow()
 
     private val _isMaintenanceBusy = MutableStateFlow(false)
     val isMaintenanceBusy: StateFlow<Boolean> = _isMaintenanceBusy.asStateFlow()
@@ -252,6 +281,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshWebProbeFor(entity: GameEntryEntity?) {
+        val token = webProbeTokenCounter.incrementAndGet()
+        if (entity == null) {
+            _selectedGroupWebProbe.value = WebGameProbeResult()
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching { repository.probeWebGame(entity) }.getOrDefault(WebGameProbeResult())
+            if (webProbeTokenCounter.get() == token) {
+                _selectedGroupWebProbe.value = result
+            }
+        }
+    }
+
     fun refreshRuntimeStatus() {
         viewModelScope.launch(Dispatchers.IO) {
             _runtimeStatus.value = runtimeManager.getStatus()
@@ -271,12 +314,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importGameToFastStorage(group: GameWorkGroup) {
         if (app.launchOrchestrator.isSessionActive()) {
-            _messages.tryEmit("当前有游戏正在运行，请先退出后再导入内部高速空间")
+            _messages.tryEmit("当前有作品正在运行，请先退出后再导入高速空间")
             return
         }
         val normDir = FastGameStorageManager.normalizeExternalPath(group.gameDirPath)
         if (fastImportJobs[normDir]?.isActive == true || app.fastGameStorageManager.isBusyForDir(normDir)) {
-            _messages.tryEmit("《${group.title}》正在处理高速存储，请稍候")
+            _messages.tryEmit("《${group.title}》正在处理高速空间，请稍候")
             return
         }
         val job = viewModelScope.launch(Dispatchers.IO) {
@@ -287,13 +330,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 res.onSuccess { st ->
                     _messages.tryEmit(
-                        "《${group.title}》已导入内部高速空间（${FastGameStorageManager.formatByteSizeZh(st.totalBytes)}），下次启动自动加速",
+                        "《${group.title}》已导入高速空间（${FastGameStorageManager.formatByteSizeZh(st.totalBytes)}），下次启动自动加速",
                     )
                 }.onFailure { err ->
                     _messages.tryEmit("导入失败：${err.message ?: "请检查可用空间与目录权限"}")
                 }
             } catch (_: CancellationException) {
-                _messages.tryEmit("已取消导入《${group.title}》内部高速空间")
+                _messages.tryEmit("已取消导入《${group.title}》高速空间")
             } finally {
                 fastImportJobs.remove(normDir)
             }
@@ -308,7 +351,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun releaseFastStorage(group: GameWorkGroup) {
         if (app.launchOrchestrator.isSessionActive()) {
-            _messages.tryEmit("当前有游戏正在运行，请先退出后再释放内部空间")
+            _messages.tryEmit("当前有作品正在运行，请先退出后再释放空间")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -323,35 +366,123 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             res.onSuccess { sync ->
                 val detail = if (sync.syncedFileCount > 0) {
-                    "已回写 ${sync.syncedFileCount} 个变动文件并释放内部高速空间"
+                    "已回写 ${sync.syncedFileCount} 个变动文件并释放高速空间"
                 } else {
-                    "已释放《${group.title}》内部高速空间，原外部目录完好保留"
+                    "已释放《${group.title}》高速空间，原目录文件完好保留"
                 }
                 _messages.tryEmit(detail)
             }.onFailure { err ->
-                _messages.tryEmit(err.message ?: "释放内部空间失败，已保留内部副本")
+                _messages.tryEmit(err.message ?: "释放空间失败，已保留高速副本")
             }
         }
     }
 
-    fun retrySyncFastStorageSaves(group: GameWorkGroup) {
+    fun retrySyncFastStorageSaves(group: GameWorkGroup, includeLargeFiles: Boolean = false) {
         if (app.launchOrchestrator.isSessionActive()) {
-            _messages.tryEmit("当前有游戏正在运行，请先退出后再同步存档")
+            _messages.tryEmit("当前有作品正在运行，请先退出后再同步存档")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val res = app.fastGameStorageManager.syncModifiedFilesBackToExternal(group.gameDirPath)
+            val res = app.fastGameStorageManager.syncModifiedFilesBackToExternal(
+                externalDirPath = group.gameDirPath,
+                includeLargeFiles = includeLargeFiles,
+            )
             res.onSuccess { sync ->
-                if (sync.skippedLargeFiles.isNotEmpty()) {
-                    val preview = sync.skippedLargeFiles.take(3).joinToString("、")
-                    _messages.tryEmit("仍有超过 32 MiB 的变动文件未自动回写（$preview），请先手动导出或备份")
-                } else if (sync.syncedFileCount > 0) {
-                    _messages.tryEmit("已回写 ${sync.syncedFileCount} 个变动文件至原外部目录")
-                } else {
-                    _messages.tryEmit("内部存档与原外部目录已是同步状态")
+                when {
+                    sync.conflicts.isNotEmpty() ->
+                        _messages.tryEmit("检测到 ${sync.conflicts.size} 个双端存档冲突，请在详情页选择保留版本")
+                    sync.skippedLargeFiles.isNotEmpty() -> {
+                        val preview = sync.skippedLargeFiles.take(3).joinToString("、")
+                        _messages.tryEmit("有超过 32 MB 的变动文件未自动回写（$preview），可选择流式回写或导出释放")
+                    }
+                    sync.syncedFileCount > 0 ->
+                        _messages.tryEmit("已回写 ${sync.syncedFileCount} 个变动文件至原目录")
+                    else ->
+                        _messages.tryEmit("高速空间与原目录存档已保持一致")
                 }
             }.onFailure { err ->
-                _messages.tryEmit("存档同步失败：${err.message ?: "请检查外部目录权限或手动导出存档"}")
+                _messages.tryEmit("存档同步失败：${err.message ?: "请检查目录权限或手动导出存档"}")
+            }
+        }
+    }
+
+    fun resolveFastStorageConflict(group: GameWorkGroup, relPath: String, keepInternal: Boolean) {
+        if (app.launchOrchestrator.isSessionActive()) {
+            _messages.tryEmit("当前有作品正在运行，请先退出后再处理冲突")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.fastGameStorageManager.resolveConflict(
+                externalDirPath = group.gameDirPath,
+                relPath = relPath,
+                keepInternal = keepInternal,
+            )
+            res.onSuccess { sync ->
+                val chosen = if (keepInternal) "高速空间版本" else "原目录版本"
+                val extra = if (sync.conflicts.isNotEmpty()) "，还剩 ${sync.conflicts.size} 处冲突待确认" else ""
+                _messages.tryEmit("已保留「$relPath」的$chosen$extra")
+            }.onFailure { err ->
+                _messages.tryEmit("冲突处理失败：${err.message ?: "请重新同步后确认"}")
+            }
+        }
+    }
+
+    fun exportLargeSavesAndRelease(group: GameWorkGroup) {
+        if (app.launchOrchestrator.isSessionActive()) {
+            _messages.tryEmit("当前有作品正在运行，请先退出后再导出释放")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val exportsDir = File(app.filesDir, "exports").apply { mkdirs() }
+            val safeName = group.title.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "_").take(32)
+            val exportZip = File(exportsDir, "${safeName}_large_saves_${System.currentTimeMillis()}.zip")
+            val res = app.fastGameStorageManager.exportLargeSavesAndRelease(
+                externalDirPath = group.gameDirPath,
+                exportZip = exportZip,
+                sessionActiveCheck = { app.launchOrchestrator.isSessionActive() },
+                deleteRunner = { deleteAction ->
+                    app.launchOrchestrator.withMaintenanceLock("FAST_STORAGE_EXPORT_RELEASE") {
+                        deleteAction()
+                    }
+                },
+            )
+            res.onSuccess { sync ->
+                _messages.tryEmit("已导出 ${sync.exportedLargeFiles.size} 个大存档并释放高速空间")
+                _shareFileEvents.tryEmit(exportZip to "application/zip")
+            }.onFailure { err ->
+                runCatching { exportZip.delete() }
+                _messages.tryEmit("导出释放失败：${err.message ?: "高速副本已保留"}")
+            }
+        }
+    }
+
+    fun recoverCorruptFastSaves(group: GameWorkGroup) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val exportsDir = File(app.filesDir, "exports").apply { mkdirs() }
+            val safeName = group.title.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "_").take(32)
+            val exportZip = File(exportsDir, "${safeName}_rescue_${System.currentTimeMillis()}.zip")
+            val res = app.fastGameStorageManager.recoverFastSaves(group.gameDirPath, exportZip)
+            res.onSuccess { count ->
+                _messages.tryEmit("已打包救援副本共 $count 个文件")
+                _shareFileEvents.tryEmit(exportZip to "application/zip")
+            }.onFailure { err ->
+                runCatching { exportZip.delete() }
+                _messages.tryEmit("救援导出失败：${err.message ?: "未找到可救援文件"}")
+            }
+        }
+    }
+
+    fun discardCorruptFastCopy(group: GameWorkGroup) {
+        if (app.launchOrchestrator.isSessionActive()) {
+            _messages.tryEmit("当前有作品正在运行，请先退出后再清理异常副本")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.fastGameStorageManager.discardCorruptCopy(group.gameDirPath)
+            res.onSuccess {
+                _messages.tryEmit("已清理《${group.title}》损坏的高速副本，原目录文件不受影响")
+            }.onFailure { err ->
+                _messages.tryEmit("清理失败：${err.message ?: "请稍后重试"}")
             }
         }
     }
@@ -380,11 +511,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 when (result) {
                     WarmServerResetResult.ResetOk ->
-                        _messages.tryEmit("已释放温热 Wine 后台进程，下次启动将全新冷启容器")
+                        _messages.tryEmit("已释放温热后台容器，下次启动将全新初始化")
                     WarmServerResetResult.DeferredSessionActive ->
-                        _messages.tryEmit("当前有游戏会话正在收尾，已标记在退出后自动释放温热容器")
+                        _messages.tryEmit("当前有作品正在退出收尾，将在结束后自动释放")
                     is WarmServerResetResult.CleanupFailed ->
-                        _messages.tryEmit("温热容器释放未完全确认：${result.detail}")
+                        _messages.tryEmit("释放未完全确认：${result.detail}")
                 }
             } finally {
                 _isResettingWarm.value = false
@@ -415,28 +546,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val canonDir = withContext(Dispatchers.IO) { dir.canonicalFile }
-            val allExes = repository.discoverExecutables(canonDir)
-            if (allExes.isEmpty()) {
-                _messages.tryEmit("该目录内未找到 Windows 可执行文件（.exe）")
+            val allEntries = repository.discoverExecutables(canonDir)
+            if (allEntries.isEmpty()) {
+                // 二次兜底探测纯网页目录（明文 HTML5 / Tyrano / RPG Maker / Electron app.asar）
+                val webProbe = withContext(Dispatchers.IO) { WebGameDetector.probe(canonDir) }
+                val webRel = webProbe.asarRelativePath ?: webProbe.entryRelativePath
+                if (webProbe.canRunInNativeWebView && !webRel.isNullOrBlank()) {
+                    finalizeImport(canonDir, File(canonDir, webRel))
+                    return@launch
+                }
+                _messages.tryEmit("该目录内未找到可运行的游戏程序或网页入口")
                 return@launch
             }
-            val primaryExes = repository.discoverPrimaryExecutables(canonDir)
-            if (allExes.size == 1) {
-                finalizeImport(canonDir, allExes.first())
+            val primaryEntries = repository.discoverPrimaryExecutables(canonDir)
+            if (allEntries.size == 1) {
+                finalizeImport(canonDir, allEntries.first())
                 return@launch
             }
-            val primaryCandidates = primaryExes.map { exe ->
+            val primaryCandidates = primaryEntries.map { entry ->
                 ExecutableCandidate(
-                    file = exe,
-                    relativePath = runCatching { exe.relativeTo(canonDir).invariantSeparatorsPath }.getOrElse { exe.name },
-                    labelZh = repository.classifyExecutableLabel(exe, canonDir),
+                    file = entry,
+                    relativePath = runCatching { entry.relativeTo(canonDir).invariantSeparatorsPath }.getOrElse { entry.name },
+                    labelZh = repository.classifyExecutableLabel(entry, canonDir),
                 )
             }
-            val allCandidates = allExes.map { exe ->
+            val allCandidates = allEntries.map { entry ->
                 ExecutableCandidate(
-                    file = exe,
-                    relativePath = runCatching { exe.relativeTo(canonDir).invariantSeparatorsPath }.getOrElse { exe.name },
-                    labelZh = repository.classifyExecutableLabel(exe, canonDir),
+                    file = entry,
+                    relativePath = runCatching { entry.relativeTo(canonDir).invariantSeparatorsPath }.getOrElse { entry.name },
+                    labelZh = repository.classifyExecutableLabel(entry, canonDir),
                 )
             }
             _pendingImport.value = PendingImportChoice(
@@ -459,12 +597,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { imported ->
                     _pendingPrimaryByDir.value = _pendingPrimaryByDir.value - imported.gameDirPath
                     _selectedGroupDirPath.value = imported.gameDirPath
-                    val dllCount = imported.parsedHookDlls().count { it.safeToAutoOverride }
-                    val extra = if (dllCount > 0) "，已自动挂载 $dllCount 个外挂补丁" else ""
-                    _messages.tryEmit("已收录《${imported.title}》（${imported.displayVariantTitle()}$extra）")
+                    refreshWebProbeFor(imported)
+                    val extra = when {
+                        imported.isWebEntry() -> "，将使用内置轻运行舱启动"
+                        else -> {
+                            val dllCount = imported.parsedHookDlls().count { it.safeToAutoOverride }
+                            if (dllCount > 0) "，已自动启用 $dllCount 个外挂补丁" else ""
+                        }
+                    }
+                    _messages.tryEmit("已收录《${imported.title}》$extra")
                 }
                 .onFailure { err ->
-                    _messages.tryEmit("导入失败：${err.message ?: "无法读取游戏目录"}")
+                    _messages.tryEmit("导入失败：${err.message ?: "无法读取作品目录"}")
                 }
         }
     }
@@ -477,16 +621,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onSuccess { list ->
                     val first = list.firstOrNull() ?: return@onSuccess
                     _selectedGroupDirPath.value = first.gameDirPath
-                    _messages.tryEmit("已收录《${first.title}》共 ${list.size} 个启动项并合并为同一张卡片")
+                    refreshWebProbeFor(first)
+                    _messages.tryEmit("已收录《${first.title}》共 ${list.size} 个启动项")
                 }
                 .onFailure { err ->
-                    _messages.tryEmit("批量导入失败：${err.message ?: "无法读取游戏目录"}")
+                    _messages.tryEmit("批量导入失败：${err.message ?: "无法读取作品目录"}")
                 }
         }
     }
 
     fun updateGameLocale(gameId: String, locale: GameLocale) {
         viewModelScope.launch { repository.updateLocale(gameId, locale) }
+    }
+
+    fun updateGameLaunchTrack(gameId: String, track: LaunchTrack) {
+        viewModelScope.launch { repository.updateLaunchTrack(gameId, track) }
     }
 
     fun updateGameVideoSafeMode(gameId: String, enabled: Boolean) {
@@ -533,9 +682,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val updated = repository.rescanGame(entity)
             if (updated != null) {
-                _messages.tryEmit("已完成重新体检：${updated.engineDisplayName}（${updated.displayVariantTitle()}）")
+                refreshWebProbeFor(updated)
+                _messages.tryEmit("已重新识别《${updated.title}》")
             } else {
-                _messages.tryEmit("原目录或主程序不存在，无法重新扫描")
+                _messages.tryEmit("原目录或启动文件不存在，无法重新扫描")
             }
         }
     }
@@ -550,14 +700,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (siblingCount <= 1 && _selectedGroupDirPath.value == entity.gameDirPath) {
                 _selectedGroupDirPath.value = null
             }
-            _messages.tryEmit("已移除启动项「${entity.displayVariantTitle()}」（本地文件未被删除）")
+            _messages.tryEmit("已移除启动项「${entity.displayVariantTitle()}」（本地文件未删除）")
         }
     }
 
     fun deleteWorkGroup(group: GameWorkGroup, alsoReleaseFastCopy: Boolean = false) {
         viewModelScope.launch {
             if (app.fastGameStorageManager.isBusyForDir(group.gameDirPath)) {
-                _messages.tryEmit("该作品正在处理高速存储，请先等待或取消后再移除")
+                _messages.tryEmit("该作品正在处理高速空间，请先等待或取消后再移除")
+                return@launch
+            }
+            val fastState = app.fastGameStorageManager.getStateForDir(group.gameDirPath)
+            if (fastState?.phase == FastGameCopyPhase.CORRUPT) {
+                _messages.tryEmit("存在异常高速副本，请先导出救援存档或丢弃副本后再移除作品")
                 return@launch
             }
             val hasFastDirOnDisk = withContext(Dispatchers.IO) {
@@ -569,7 +724,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (alsoReleaseFastCopy || hasFastDirOnDisk) {
                 if (app.launchOrchestrator.isSessionActive()) {
-                    _messages.tryEmit("当前有游戏正在运行，请先退出后再移除并释放内部高速空间")
+                    _messages.tryEmit("当前有作品正在运行，请先退出后再移除并释放高速空间")
                     return@launch
                 }
                 val releaseRes = withContext(Dispatchers.IO) {
@@ -585,7 +740,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (releaseRes.isFailure) {
                     _messages.tryEmit(
-                        "未能安全回写并清理内部高速副本，已保留作品记录：${releaseRes.exceptionOrNull()?.message ?: "请先导出存档"}",
+                        "未能安全回写并释放高速副本，已保留作品记录：${releaseRes.exceptionOrNull()?.message ?: "请先处理存档"}",
                     )
                     return@launch
                 }
@@ -596,50 +751,110 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _selectedGroupDirPath.value = null
             }
             val msg = if (alsoReleaseFastCopy || hasFastDirOnDisk) {
-                "已移除《${group.title}》并回写释放内部高速空间（原外部文件未删除）"
+                "已移除《${group.title}》并释放高速空间（原目录文件未删除）"
             } else {
-                "已从书架移除《${group.title}》（本地游戏文件未被删除）"
+                "已从书架移除《${group.title}》（本地文件未删除）"
             }
             _messages.tryEmit(msg)
         }
     }
 
     fun installRequiredComponentsOnline() {
+        installEngineStackOnline(WineRuntimeMode.ARM64EC_FEX)
+    }
+
+    fun installBackupWow64StackOnline() {
+        installEngineStackOnline(WineRuntimeMode.WOW64_BOX64)
+    }
+
+    private fun installEngineStackOnline(targetEngine: WineRuntimeMode) {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
         _isMaintenanceBusy.value = true
-        viewModelScope.launch {
+        runtimeTaskJob = viewModelScope.launch {
             try {
+                val specs = withContext(Dispatchers.IO) {
+                    runtimeManager.missingComponentsFor(targetEngine)
+                }
+                val totalBytes = specs.sumOf { it.approxSizeBytes.coerceAtLeast(1L) }.coerceAtLeast(1L)
+                var completedBytes = 0L
+
                 runCatching {
                     app.launchOrchestrator.withMaintenanceLock("COMPONENT_INSTALL") {
-                        val currentStatus = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
-                        val missing = catalog.value.filter { it.requiredForMvp && it.id !in currentStatus.installedIds }
-                        for (spec in missing) {
+                        specs.forEachIndexed { idx, spec ->
+                            val specBytes = spec.approxSizeBytes.coerceAtLeast(1L)
                             val res = runtimeManager.installComponentOnline(spec) { p ->
                                 _runtimeProgress.value = p
+                                val dlFrac = (p.percent.coerceIn(0, 70) / 70.0)
+                                val currentDone = (completedBytes + (specBytes * dlFrac).toLong()).coerceAtMost(totalBytes)
+                                val overallPct = (((idx + (p.percent.coerceIn(0, 100) / 100.0)) / specs.size.coerceAtLeast(1)) * 92.0)
+                                    .toInt().coerceIn(0, 95)
+                                _runtimeBatchProgress.value = RuntimeBatchProgress(
+                                    stageZh = p.stageZh,
+                                    currentComponentName = spec.displayNameZh,
+                                    completedCount = idx,
+                                    totalCount = specs.size,
+                                    downloadedBytes = currentDone,
+                                    totalBytes = totalBytes,
+                                    overallPercent = overallPct,
+                                    canCancel = p.percent < 75,
+                                )
                             }
                             if (res.isFailure) {
+                                val err = res.exceptionOrNull()
+                                if (err is CancellationException) throw err
                                 _messages.tryEmit(
-                                    "${spec.displayNameZh} 安装失败：${res.exceptionOrNull()?.message ?: "网络或校验错误"}",
+                                    "${spec.displayNameZh} 安装失败：${err?.message ?: "网络或校验错误"}",
                                 )
                                 return@withMaintenanceLock
                             }
+                            completedBytes += specBytes
                         }
-                        val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
+
+                        _runtimeBatchProgress.value = RuntimeBatchProgress(
+                            stageZh = "正在初始化运行模板与解码环境…",
+                            currentComponentName = "环境初始化",
+                            completedCount = specs.size,
+                            totalCount = specs.size.coerceAtLeast(1),
+                            downloadedBytes = totalBytes,
+                            totalBytes = totalBytes,
+                            overallPercent = 96,
+                            canCancel = false,
+                        )
+                        val prefixRes = runtimeManager.initializePrefixIfNeeded { p ->
+                            _runtimeProgress.value = p
+                            _runtimeBatchProgress.value = RuntimeBatchProgress(
+                                stageZh = p.stageZh,
+                                currentComponentName = "环境初始化",
+                                completedCount = specs.size,
+                                totalCount = specs.size.coerceAtLeast(1),
+                                downloadedBytes = totalBytes,
+                                totalBytes = totalBytes,
+                                overallPercent = (95 + (p.percent / 20)).coerceIn(95, 100),
+                                canCancel = false,
+                            )
+                        }
                         val updated = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
                         _runtimeStatus.value = updated
                         if (prefixRes.isFailure) {
-                            _messages.tryEmit("容器初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}")
+                            _messages.tryEmit("环境初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}")
                         } else if (updated.isReadyToLaunch) {
-                            _messages.tryEmit("AVG 黄金底座已全部就绪")
+                            val label = if (targetEngine == WineRuntimeMode.ARM64EC_FEX) "主力运行环境" else "备用兼容引擎"
+                            _messages.tryEmit("${label}已全部就绪")
                         } else {
-                            _messages.tryEmit("安装已完成，但仍缺少：${updated.missingRequiredIds.joinToString(", ")}")
+                            _messages.tryEmit("安装已完成，但仍有组件未就位")
                         }
                     }
                 }.onFailure { err ->
-                    _messages.tryEmit("无法开始底座维护：${err.message ?: "请先退出运行中的游戏"}")
+                    if (err is CancellationException) {
+                        _messages.tryEmit("已取消运行环境下载")
+                    } else {
+                        _messages.tryEmit("无法开始底座维护：${err.message ?: "请先退出运行中的作品"}")
+                    }
                 }
             } finally {
+                runtimeTaskJob = null
                 _runtimeProgress.value = null
+                _runtimeBatchProgress.value = null
                 _isMaintenanceBusy.value = false
                 refreshRuntimeStatus()
                 runtimeTaskBusy.set(false)
@@ -647,18 +862,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelRuntimeTask() {
+        runtimeTaskJob?.cancel()
+    }
+
     fun installSingleComponentOnline(spec: RuntimeComponentSpec) {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
         _isMaintenanceBusy.value = true
-        viewModelScope.launch {
+        runtimeTaskJob = viewModelScope.launch {
+            val totalBytes = spec.approxSizeBytes.coerceAtLeast(1L)
             try {
                 runCatching {
                     app.launchOrchestrator.withMaintenanceLock("COMPONENT_INSTALL") {
                         val res = runtimeManager.installComponentOnline(spec) { p ->
                             _runtimeProgress.value = p
+                            val dlBytes = (totalBytes * (p.percent.coerceIn(0, 70) / 70.0)).toLong().coerceAtMost(totalBytes)
+                            _runtimeBatchProgress.value = RuntimeBatchProgress(
+                                stageZh = p.stageZh,
+                                currentComponentName = spec.displayNameZh,
+                                completedCount = 0,
+                                totalCount = 1,
+                                downloadedBytes = dlBytes,
+                                totalBytes = totalBytes,
+                                overallPercent = p.percent.coerceIn(0, 100),
+                                canCancel = p.percent < 75,
+                            )
                         }
                         if (res.isFailure) {
-                            _messages.tryEmit("安装失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                            val err = res.exceptionOrNull()
+                            if (err is CancellationException) throw err
+                            _messages.tryEmit("安装失败：${err?.message ?: "未知错误"}")
                             return@withMaintenanceLock
                         }
                         val afterInstall = withContext(Dispatchers.IO) { runtimeManager.getStatus() }
@@ -666,7 +899,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
                             if (prefixRes.isFailure) {
                                 _messages.tryEmit(
-                                    "已安装 ${spec.displayNameZh}，但容器初始化失败：${prefixRes.exceptionOrNull()?.message}",
+                                    "已安装 ${spec.displayNameZh}，但环境初始化失败：${prefixRes.exceptionOrNull()?.message}",
                                 )
                                 return@withMaintenanceLock
                             }
@@ -676,14 +909,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 "已完成安装：${spec.displayNameZh}（${afterInstall.userDirectX9Dlls.size} 种组件 / ${afterInstall.userDirectX9FileCount} 个文件）",
                             )
                         } else {
-                            _messages.tryEmit("已完成安装/修复：${spec.displayNameZh}")
+                            _messages.tryEmit("已完成安装：${spec.displayNameZh}")
                         }
                     }
                 }.onFailure { err ->
-                    _messages.tryEmit("无法开始组件安装：${err.message ?: "请先退出运行中的游戏"}")
+                    if (err is CancellationException) {
+                        _messages.tryEmit("已取消下载 ${spec.displayNameZh}")
+                    } else {
+                        _messages.tryEmit("无法开始组件安装：${err.message ?: "请先退出运行中的作品"}")
+                    }
                 }
             } finally {
+                runtimeTaskJob = null
                 _runtimeProgress.value = null
+                _runtimeBatchProgress.value = null
                 _isMaintenanceBusy.value = false
                 refreshRuntimeStatus()
                 runtimeTaskBusy.set(false)
@@ -694,12 +933,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun importLocalRuntimePackage(uri: Uri) {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
         _isMaintenanceBusy.value = true
-        viewModelScope.launch {
+        runtimeTaskJob = viewModelScope.launch {
             try {
                 runCatching {
                     app.launchOrchestrator.withMaintenanceLock("COMPONENT_IMPORT") {
                         val res = runtimeManager.importLocalPackage(uri) { p ->
                             _runtimeProgress.value = p
+                            _runtimeBatchProgress.value = RuntimeBatchProgress(
+                                stageZh = p.stageZh,
+                                currentComponentName = "本地离线包",
+                                completedCount = 0,
+                                totalCount = 1,
+                                downloadedBytes = 0L,
+                                totalBytes = 0L,
+                                overallPercent = p.percent.coerceIn(0, 100),
+                                canCancel = false,
+                            )
                         }
                         if (res.isFailure) {
                             _messages.tryEmit("离线包导入失败：${res.exceptionOrNull()?.message ?: "格式或校验异常"}")
@@ -708,17 +957,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val prefixRes = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
                         if (prefixRes.isFailure) {
                             _messages.tryEmit(
-                                "离线包已解包，但容器初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}",
+                                "离线包已解包，但环境初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}",
                             )
                         } else {
                             _messages.tryEmit("离线包导入成功：${res.getOrNull()}")
                         }
                     }
                 }.onFailure { err ->
-                    _messages.tryEmit("无法开始离线包导入：${err.message ?: "请先退出运行中的游戏"}")
+                    _messages.tryEmit("无法开始离线包导入：${err.message ?: "请先退出运行中的作品"}")
                 }
             } finally {
+                runtimeTaskJob = null
                 _runtimeProgress.value = null
+                _runtimeBatchProgress.value = null
                 _isMaintenanceBusy.value = false
                 refreshRuntimeStatus()
                 runtimeTaskBusy.set(false)
@@ -729,22 +980,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun reinitializePrefix() {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
         _isMaintenanceBusy.value = true
-        viewModelScope.launch {
+        runtimeTaskJob = viewModelScope.launch {
             try {
                 runCatching {
                     app.launchOrchestrator.withMaintenanceLock("PREFIX_REINIT") {
-                        val res = runtimeManager.initializePrefixIfNeeded { p -> _runtimeProgress.value = p }
+                        val res = runtimeManager.initializePrefixIfNeeded { p ->
+                            _runtimeProgress.value = p
+                            _runtimeBatchProgress.value = RuntimeBatchProgress(
+                                stageZh = p.stageZh,
+                                currentComponentName = "初始化运行环境",
+                                completedCount = 0,
+                                totalCount = 1,
+                                downloadedBytes = 0L,
+                                totalBytes = 0L,
+                                overallPercent = p.percent.coerceIn(0, 100),
+                                canCancel = false,
+                            )
+                        }
                         if (res.isSuccess) {
-                            _messages.tryEmit("Wine 容器与 CJK 字体映射已初始化")
+                            _messages.tryEmit("运行环境与多字体映射已初始化")
                         } else {
-                            _messages.tryEmit("容器初始化失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
+                            _messages.tryEmit("环境初始化失败：${res.exceptionOrNull()?.message ?: "未知错误"}")
                         }
                     }
                 }.onFailure { err ->
-                    _messages.tryEmit("无法开始容器初始化：${err.message ?: "请先退出运行中的游戏"}")
+                    _messages.tryEmit("无法开始环境初始化：${err.message ?: "请先退出运行中的作品"}")
                 }
             } finally {
+                runtimeTaskJob = null
                 _runtimeProgress.value = null
+                _runtimeBatchProgress.value = null
                 _isMaintenanceBusy.value = false
                 refreshRuntimeStatus()
                 runtimeTaskBusy.set(false)
@@ -764,16 +1029,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         res.onSuccess { removed ->
                             if (removed > 0) {
-                                _messages.tryEmit("已清除 $removed 个用户导入的 DirectX 9.0c 文件，已恢复 Wine 内置库")
+                                _messages.tryEmit("已清除 $removed 个外部 DirectX 9.0c 文件，已恢复内置库")
                             } else {
-                                _messages.tryEmit("当前未导入自定义 DirectX 9.0c 组件")
+                                _messages.tryEmit("当前未安装外部 DirectX 9.0c 组件")
                             }
                         }.onFailure { err ->
-                            _messages.tryEmit("恢复 Wine 内置库失败：${err.message ?: "未知错误"}")
+                            _messages.tryEmit("恢复内置库失败：${err.message ?: "未知错误"}")
                         }
                     }
                 }.onFailure { err ->
-                    _messages.tryEmit("无法开始 DirectX 9.0c 清理：${err.message ?: "请先退出运行中的游戏"}")
+                    _messages.tryEmit("无法清理 DirectX 9.0c：${err.message ?: "请先退出运行中的作品"}")
                 }
             } finally {
                 _runtimeProgress.value = null
@@ -844,10 +1109,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val syncErr = app.fastGameStorageManager.getStateForDir(state.game.gameDirPath)?.lastSyncErrorZh
                 if (syncErr != null) {
                     _messages.tryEmit(
-                        "已导入 ${manifest.entries.size} 个存档至内部高速副本，但回写外部目录失败：$syncErr",
+                        "已导入 ${manifest.entries.size} 个存档至高速副本，但回写原目录失败：$syncErr",
                     )
                 } else {
-                    _messages.tryEmit("已安全导入 ${manifest.entries.size} 个存档文件（被覆盖的原进度已自动备份）")
+                    _messages.tryEmit("已安全导入 ${manifest.entries.size} 个存档文件（原进度已自动备份）")
                 }
             }.onFailure { err ->
                 _messages.tryEmit("存档导入失败：${err.message}")
@@ -1071,10 +1336,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingInstallAfterPermission != null
     }
 
-    /**
-     * Atomically consumes any pending install request waiting on the Unknown Sources permission
-     * screen (surviving Activity rotation/recreation) so installation triggers at most once.
-     */
     fun consumePendingInstallAfterPermission(permissionGranted: Boolean): PendingApkInstallRequest? {
         val pending = synchronized(pendingInstallLock) {
             val current = pendingInstallAfterPermission
@@ -1099,7 +1360,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             app.hotfixRulesSyncer.resetToBuiltin(clearBlockedVersions = false)
             _runtimeStatus.value = runtimeManager.getStatus()
-            _messages.tryEmit("已恢复 APK 内置兼容规则")
+            _messages.tryEmit("已恢复内置兼容规则")
         }
     }
 
@@ -1184,8 +1445,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _messages.tryEmit("请先完成远程诊断通道配对")
             return
         }
-        preferences.setTelemetryEnabled(enabled)
-        app.telemetryCoordinator.onAutoUploadPreferenceChanged()
+        runCatching {
+            app.telemetryCoordinator.setTelemetryEnabled(enabled)
+        }.onFailure { err ->
+            _messages.tryEmit(err.message ?: "无法保存诊断回传状态")
+        }
     }
 
     fun unpairTelemetryAndClear() {

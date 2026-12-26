@@ -2,6 +2,8 @@ package io.github.caqingtgas.shioribox.ui.settings
 
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,6 +29,8 @@ import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Gavel
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.NetworkCheck
@@ -35,16 +40,19 @@ import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -75,9 +83,12 @@ import io.github.caqingtgas.shioribox.diag.TelemetryQueueStatus
 import io.github.caqingtgas.shioribox.diag.validateBearerTokenError
 import io.github.caqingtgas.shioribox.diag.validateEndpointUrlError
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
+import io.github.caqingtgas.shioribox.ui.library.InfoBadge
+import io.github.caqingtgas.shioribox.ui.theme.ShioriTheme
 import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
 import io.github.caqingtgas.shioribox.update.ReleaseManifest
 import io.github.caqingtgas.shioribox.update.UpdateDownloadProgress
+import kotlin.math.roundToLong
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -117,6 +128,8 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val semantic = ShioriTheme.semanticColors
+    var diagnosticsExpanded by remember { mutableStateOf(false) }
     var showLicensesDialog by remember { mutableStateOf(false) }
     var showManualPairingDialog by remember { mutableStateOf(false) }
     var showUnpairConfirmDialog by remember { mutableStateOf(false) }
@@ -134,38 +147,49 @@ fun SettingsScreen(
         }
     }
 
+    val cardModifier = Modifier
+        .widthIn(max = 760.dp)
+        .fillMaxWidth()
+
     LazyColumn(
-        contentPadding = PaddingValues(20.dp),
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier.fillMaxSize(),
     ) {
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                modifier = cardModifier,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
                 Text(
                     text = "设置",
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
-                    text = "外观主题、触控习惯、应用更新与故障诊断",
+                    text = "外观主题、阅读触控手感与应用更新",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
 
-        // 外观主题
+        // 1. 外观主题
         item {
-            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+            ElevatedCard(shape = MaterialTheme.shapes.large, modifier = cardModifier) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("界面主题", style = MaterialTheme.typography.titleMedium)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("外观主题", style = MaterialTheme.typography.titleMedium)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
                         listOf(
                             ThemeMode.DARK to "暗色藏书阁",
-                            ThemeMode.LIGHT to "素笺浅色",
+                            ThemeMode.LIGHT to "素笺书房",
                             ThemeMode.SYSTEM to "跟随系统",
                         ).forEach { (mode, label) ->
                             FilterChip(
@@ -179,50 +203,117 @@ fun SettingsScreen(
             }
         }
 
-        // 视觉小说触控与手势
+        // 2. 阅读与触控手感（同步 v0.4 默认值与精细滑块）
         item {
             val g = settings.gestureConfig
-            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+            ElevatedCard(shape = MaterialTheme.shapes.large, modifier = cardModifier) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("视觉小说触控与画面", style = MaterialTheme.typography.titleMedium)
+                    Text("阅读与触控手感", style = MaterialTheme.typography.titleMedium)
+
                     SettingSwitchRow(
-                        title = "新游戏默认小窗自动等比满屏",
-                        subtitle = "按原始宽高比居中放大 640×480 等经典老游戏小窗，不拉伸变形，可在游玩悬浮胶囊随时切换原窗",
+                        title = "新作品默认小窗自动满屏",
+                        subtitle = "按原始比例居中放大经典小窗作品，游玩中可随时切换",
                         checked = g.autoFitActiveWindow,
                         onCheckedChange = { onGestureConfigChange(g.copy(autoFitActiveWindow = it)) },
                     )
                     SettingSwitchRow(
-                        title = "直接触控（指哪点哪）",
-                        subtitle = "单指点击画面内位置即触发左键推进（黑边区域自动忽略），平板外接键鼠与触控笔同步原生可用",
-                        checked = g.directTouchEnabled,
+                        title = "触控板指针模式",
+                        subtitle = "关闭时指哪点哪；开启后单指滑动移动光标、轻点左键",
+                        checked = g.precisionTrackpadMode,
                         onCheckedChange = {
-                            onGestureConfigChange(g.copy(directTouchEnabled = it, precisionTrackpadMode = !it))
+                            onGestureConfigChange(g.copy(directTouchEnabled = !it, precisionTrackpadMode = it))
                         },
                     )
                     SettingSwitchRow(
-                        title = "双指轻点呼出菜单（右键）",
-                        subtitle = "快速呼出视觉小说系统菜单或隐藏文本框（三指系统手势不误触发）",
+                        title = "滑块直拖调节",
+                        subtitle = "单指按住音量或透明度滑块可直接拖动调节",
+                        checked = g.enableSliderDrag,
+                        onCheckedChange = { onGestureConfigChange(g.copy(enableSliderDrag = it)) },
+                    )
+                    SettingSwitchRow(
+                        title = "双指轻点呼出菜单",
+                        subtitle = "快速打开作品系统菜单或隐藏对话框",
                         checked = g.twoFingerTapRightClick,
                         onCheckedChange = { onGestureConfigChange(g.copy(twoFingerTapRightClick = it)) },
                     )
                     SettingSwitchRow(
-                        title = "双指上下滑动翻回想（滚轮）",
-                        subtitle = "向上滑打开历史对话记录（Backlog），向下滑返回正文",
+                        title = "双指上下滑动翻回想",
+                        subtitle = "向上滑翻看历史对话，向下滑回到正文",
                         checked = g.twoFingerVerticalScroll,
                         onCheckedChange = { onGestureConfigChange(g.copy(twoFingerVerticalScroll = it)) },
                     )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // 防连跳点击间隔滑块（默认 140ms）
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("防连跳点击间隔", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = if (g.tapDebounceMs <= 0L) "已关闭" else "${g.tapDebounceMs} ms",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Text(
+                            text = "避免低帧场景下连点跳过多句对话",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Slider(
+                            value = g.tapDebounceMs.coerceIn(0L, 300L).toFloat(),
+                            onValueChange = { raw ->
+                                val snapped = ((raw / 10f).roundToLong() * 10L).coerceIn(0L, 300L)
+                                onGestureConfigChange(g.copy(tapDebounceMs = snapped))
+                            },
+                            valueRange = 0f..300f,
+                        )
+                    }
+
+                    // 长按快进开关（v0.4 默认关闭）与触发时长滑块（默认 600ms）
                     SettingSwitchRow(
-                        title = "长按画面快进（按住 Ctrl）",
-                        subtitle = "长按 0.45 秒自动按住 Ctrl 快进，松手或切换应用自动释放",
+                        title = "长按画面快进",
+                        subtitle = "默认关闭以防误触，推荐使用悬浮控制条的快进按钮",
                         checked = g.longPressCtrlSkip,
                         onCheckedChange = { onGestureConfigChange(g.copy(longPressCtrlSkip = it)) },
                     )
+                    AnimatedVisibility(visible = g.longPressCtrlSkip) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("长按快进触发时长", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    text = "${g.longPressThresholdMs} ms",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            Slider(
+                                value = g.longPressThresholdMs.coerceIn(300L, 1200L).toFloat(),
+                                onValueChange = { raw ->
+                                    val snapped = ((raw / 50f).roundToLong() * 50L).coerceIn(300L, 1200L)
+                                    onGestureConfigChange(g.copy(longPressThresholdMs = snapped))
+                                },
+                                valueRange = 300f..1200f,
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
                     SettingSwitchRow(
-                        title = "进入游戏显示低干扰侧边胶囊",
-                        subtitle = "可随时折叠收起，不遮挡底部字幕框",
+                        title = "进入作品显示悬浮控制条",
+                        subtitle = "默认贴边显示，可随时收起为「栞」书签按钮",
                         checked = settings.showCapsuleOnLaunch,
                         onCheckedChange = onShowCapsuleChange,
                     )
@@ -230,11 +321,10 @@ fun SettingsScreen(
             }
         }
 
-        // 应用与规则更新（双轨：GitHub Releases APK + 云端 ECDSA 验签兼容规则）
+        // 3. 应用更新（简洁前台）
         item {
-            AppAndRulesUpdateCard(
+            AppUpdateCard(
                 autoCheckUpdates = settings.autoCheckUpdates,
-                hotfixRulesState = hotfixRulesState,
                 availableUpdate = availableUpdate,
                 isCheckingUpdates = isCheckingUpdates,
                 updateDownloadProgress = updateDownloadProgress,
@@ -243,137 +333,233 @@ fun SettingsScreen(
                 onCheckNow = onCheckUpdatesNow,
                 onStartUpdate = onStartAppUpdate,
                 onCancelUpdate = onCancelAppUpdate,
-                onResetRules = onResetHotfixRules,
+                modifier = cardModifier,
             )
         }
 
-        // 高级 / 诊断 · 常驻显式远程诊断回传入口（未配对严格三零，配对一次永久保留）
+        // 4. 折叠「排障与远程诊断」区（100% 保留 D7 全部能力）
         item {
-            RemoteTelemetryCard(
-                config = telemetryConfig,
-                queueStatus = telemetryQueueStatus,
-                isTesting = isTestingTelemetry,
-                isFlushing = isFlushingTelemetry,
-                onEnabledChange = onTelemetryEnabledChange,
-                onPastePairing = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }
-                        ?.getItemAt(0)?.coerceToText(context)?.toString()
-                    onPastePairingString(text)
-                },
-                onOpenManualConfig = { showManualPairingDialog = true },
-                onRequestUnpair = { showUnpairConfirmDialog = true },
-                onTestConnection = { onTestTelemetryConnection(telemetryConfig.endpointUrl) },
-                onFlushQueue = onFlushTelemetryQueue,
-                onClearQueue = onClearTelemetryQueue,
-            )
-        }
-
-        // 本地故障诊断与开源许可
-        item {
-            ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Text("故障诊断与开源合规", style = MaterialTheme.typography.titleMedium)
-                    SettingSwitchRow(
-                        title = "完整调试诊断模式（推荐排障开启）",
-                        subtitle = "记录详细 Wine/Box64/Vulkan/X11/GL 轨迹与本进程 logcat，保留完整路径与环境变量用于精准排错",
-                        checked = settings.verboseDiagnostics,
-                        onCheckedChange = onVerboseDiagnosticsChange,
-                    )
-                    Text(
-                        text = if (logFileCount > 0) {
-                            val sizeLabel = if (logTotalBytes >= 1024L * 1024L) {
-                                "%.1f MB".format(logTotalBytes / 1048576.0)
-                            } else {
-                                "%.1f KB".format(logTotalBytes / 1024.0)
+            val hasAuthError = telemetryQueueStatus.authenticationErrorCode != null
+            ElevatedCard(shape = MaterialTheme.shapes.large, modifier = cardModifier) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 54.dp)
+                            .clickable { diagnosticsExpanded = !diagnosticsExpanded }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("排障与远程诊断", style = MaterialTheme.typography.titleMedium)
+                                if (hasAuthError) {
+                                    InfoBadge(
+                                        text = "认证失效",
+                                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                    )
+                                } else if (telemetryConfig.isActive) {
+                                    InfoBadge(
+                                        text = "回传已开",
+                                        containerColor = semantic.successContainer,
+                                        contentColor = semantic.onSuccessContainer,
+                                    )
+                                }
                             }
-                            "历史日志区：$logFileCount 个文件 · $sizeLabel（滚动保留近 7 天 / 32 MB）"
-                        } else {
-                            "历史日志区为空"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Button(
-                            onClick = onExportDiagnosticBundle,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "导出诊断包",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
+                                text = "远程诊断通道配对、日志导出、温热容器与云端规则",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        OutlinedButton(
-                            onClick = onClearDiagnosticLogs,
-                            enabled = logFileCount > 0,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        Icon(
+                            imageVector = if (diagnosticsExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (diagnosticsExpanded) "收起" else "展开",
+                        )
+                    }
+
+                    AnimatedVisibility(visible = diagnosticsExpanded) {
+                        Column(
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
-                            Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "清空日志",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
+                            HorizontalDivider()
+
+                            // D7 远程诊断回传完整模块
+                            RemoteTelemetrySection(
+                                config = telemetryConfig,
+                                queueStatus = telemetryQueueStatus,
+                                isTesting = isTestingTelemetry,
+                                isFlushing = isFlushingTelemetry,
+                                onEnabledChange = onTelemetryEnabledChange,
+                                onPastePairing = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                                        ?.getItemAt(0)?.coerceToText(context)?.toString()
+                                    onPastePairingString(text)
+                                },
+                                onOpenManualConfig = { showManualPairingDialog = true },
+                                onRequestUnpair = { showUnpairConfirmDialog = true },
+                                onTestConnection = { onTestTelemetryConnection(telemetryConfig.endpointUrl) },
+                                onFlushQueue = onFlushTelemetryQueue,
+                                onClearQueue = onClearTelemetryQueue,
                             )
+
+                            HorizontalDivider()
+
+                            // 本地排障工具与调试日志
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("本地诊断与容器维护", style = MaterialTheme.typography.titleSmall)
+                                SettingSwitchRow(
+                                    title = "完整调试日志",
+                                    subtitle = "记录详细运行轨迹与本进程日志用于精准排错",
+                                    checked = settings.verboseDiagnostics,
+                                    onCheckedChange = onVerboseDiagnosticsChange,
+                                )
+                                Text(
+                                    text = if (logFileCount > 0) {
+                                        "历史日志：$logFileCount 个文件 · ${formatTelemetryBytes(logTotalBytes)}"
+                                    } else {
+                                        "历史日志区为空"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Button(
+                                        onClick = onExportDiagnosticBundle,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                        shape = MaterialTheme.shapes.medium,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("导出诊断包", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    OutlinedButton(
+                                        onClick = onClearDiagnosticLogs,
+                                        enabled = logFileCount > 0,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp),
+                                        shape = MaterialTheme.shapes.medium,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("清理日志", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onResetWarmContainer,
+                                    enabled = !isResettingWarm,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    shape = MaterialTheme.shapes.medium,
+                                ) {
+                                    Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isResettingWarm) "正在释放温热容器…" else "释放温热容器",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+
+                            HorizontalDivider()
+
+                            // 云端热更规则状态与重置
+                            val activeRules = hotfixRulesState.activeBundle
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("云端热更规则", style = MaterialTheme.typography.titleSmall)
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    shape = MaterialTheme.shapes.medium,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        SummaryKeyValueRow(
+                                            label = "当前规则",
+                                            value = if (activeRules != null) "云端 #${activeRules.rulesVersion}" else "内置基线",
+                                            muted = activeRules == null,
+                                        )
+                                        if (hotfixRulesState.quarantinedVersion != null) {
+                                            SummaryKeyValueRow(
+                                                label = "熔断隔离",
+                                                value = "已回滚规则 #${hotfixRulesState.quarantinedVersion}",
+                                                muted = false,
+                                            )
+                                        }
+                                        if (!hotfixRulesState.lastErrorZh.isNullOrBlank()) {
+                                            SummaryKeyValueRow(
+                                                label = "最近状态",
+                                                value = hotfixRulesState.lastErrorZh!!,
+                                                muted = true,
+                                            )
+                                        }
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onResetHotfixRules,
+                                    enabled = activeRules != null && !isCheckingUpdates,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp),
+                                    shape = MaterialTheme.shapes.medium,
+                                ) {
+                                    Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("恢复内置规则", maxLines = 1, softWrap = false)
+                                }
+                            }
                         }
                     }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = onResetWarmContainer,
-                            enabled = !isResettingWarm,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = if (isResettingWarm) "正在释放…" else "重置温热容器",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = { showLicensesDialog = true },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        ) {
-                            Icon(Icons.Rounded.Gavel, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "开源声明",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+                }
+            }
+        }
+
+        // 5. 关于与开源许可
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                shape = MaterialTheme.shapes.large,
+                modifier = cardModifier,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        text = "栞匣 ShioriBox v${BuildConfig.VERSION_NAME} · MIT License",
+                        text = "栞匣 ShioriBox v${BuildConfig.VERSION_NAME}",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    TextButton(
+                        onClick = { showLicensesDialog = true },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Icon(Icons.Rounded.Gavel, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("开源声明", maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }
@@ -422,7 +608,7 @@ fun SettingsScreen(
             onDismissRequest = { showUnpairConfirmDialog = false },
             title = { Text("解除远程诊断配对") },
             text = {
-                Text("将清除本地保存的诊断接收地址、访问令牌及所有待传队列，恢复默认零联网状态。需要时可随时重新配对。")
+                Text("将清除本地保存的诊断接收地址、访问令牌及所有待传队列，恢复默认关闭状态。需要时可随时重新配对。")
             },
             confirmButton = {
                 Button(
@@ -430,7 +616,7 @@ fun SettingsScreen(
                         showUnpairConfirmDialog = false
                         onUnpairTelemetry()
                     },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.small,
                 ) {
                     Text("确认解除", maxLines = 1, softWrap = false)
                 }
@@ -445,9 +631,8 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun AppAndRulesUpdateCard(
+private fun AppUpdateCard(
     autoCheckUpdates: Boolean,
-    hotfixRulesState: HotfixRulesState,
     availableUpdate: ReleaseManifest?,
     isCheckingUpdates: Boolean,
     updateDownloadProgress: UpdateDownloadProgress?,
@@ -456,12 +641,9 @@ private fun AppAndRulesUpdateCard(
     onCheckNow: () -> Unit,
     onStartUpdate: () -> Unit,
     onCancelUpdate: () -> Unit,
-    onResetRules: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val activeRules = hotfixRulesState.activeBundle
-    val rulesLabel = if (activeRules != null) "云端 #${activeRules.rulesVersion}" else "内置基线"
-
-    ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+    ElevatedCard(shape = MaterialTheme.shapes.large, modifier = modifier) {
         Column(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -472,84 +654,43 @@ private fun AppAndRulesUpdateCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "应用与规则更新",
+                    text = "应用更新",
                     style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).padding(end = 8.dp),
                 )
-                Surface(
-                    color = if (availableUpdate != null) {
+                InfoBadge(
+                    text = availableUpdate?.tagName?.let { "新版 $it" } ?: "v${BuildConfig.VERSION_NAME}",
+                    containerColor = if (availableUpdate != null) {
                         MaterialTheme.colorScheme.primaryContainer
                     } else {
-                        MaterialTheme.colorScheme.surfaceContainerHighest
+                        ShioriTheme.semanticColors.badgeSurface
                     },
-                    shape = RoundedCornerShape(999.dp),
-                ) {
-                    Text(
-                        text = availableUpdate?.tagName?.let { "有新版 $it" } ?: "v${BuildConfig.VERSION_NAME}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (availableUpdate != null) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    )
-                }
+                    contentColor = if (availableUpdate != null) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        ShioriTheme.semanticColors.onBadgeSurface
+                    },
+                )
             }
 
             SettingSwitchRow(
-                title = "启动时静默检查更新",
-                subtitle = "直连 GitHub 检查正式版 APK 与兼容规则更新（6 小时冷却）",
+                title = "启动时自动检查更新",
+                subtitle = "检查新版本与兼容规则更新",
                 checked = autoCheckUpdates,
                 onCheckedChange = onAutoCheckChange,
             )
-
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    TelemetrySummaryRow(
-                        label = "应用版本",
-                        value = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                        muted = false,
-                    )
-                    TelemetrySummaryRow(
-                        label = "兼容规则",
-                        value = rulesLabel,
-                        muted = activeRules == null,
-                    )
-                    if (hotfixRulesState.quarantinedVersion != null) {
-                        TelemetrySummaryRow(
-                            label = "熔断回滚",
-                            value = "已隔离异常规则 #${hotfixRulesState.quarantinedVersion}",
-                            muted = false,
-                        )
-                    }
-                    if (!hotfixRulesState.lastErrorZh.isNullOrBlank()) {
-                        TelemetrySummaryRow(
-                            label = "最近提示",
-                            value = hotfixRulesState.lastErrorZh!!,
-                            muted = true,
-                        )
-                    }
-                }
-            }
 
             if (availableUpdate != null) {
                 if (updateDownloadProgress != null) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         LinearProgressIndicator(
                             progress = { (updateDownloadProgress.percent / 100f).coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(999.dp)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -569,9 +710,10 @@ private fun AppAndRulesUpdateCard(
                 } else {
                     Button(
                         onClick = onStartUpdate,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp),
+                        shape = MaterialTheme.shapes.medium,
                     ) {
                         Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -589,49 +731,28 @@ private fun AppAndRulesUpdateCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            OutlinedButton(
+                onClick = onCheckNow,
+                enabled = !isCheckingUpdates && updateDownloadProgress == null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shape = MaterialTheme.shapes.medium,
             ) {
-                OutlinedButton(
-                    onClick = onCheckNow,
-                    enabled = !isCheckingUpdates && updateDownloadProgress == null,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = if (isCheckingUpdates) "检查中…" else "检查更新",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                OutlinedButton(
-                    onClick = onResetRules,
-                    enabled = activeRules != null && !isCheckingUpdates,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                ) {
-                    Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "恢复内置规则",
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (isCheckingUpdates) "正在检查更新…" else "立即检查更新",
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun RemoteTelemetryCard(
+private fun RemoteTelemetrySection(
     config: TelemetryConfig,
     queueStatus: TelemetryQueueStatus,
     isTesting: Boolean,
@@ -644,24 +765,31 @@ private fun RemoteTelemetryCard(
     onFlushQueue: () -> Unit,
     onClearQueue: () -> Unit,
 ) {
+    val semantic = ShioriTheme.semanticColors
+    val authErrCode = queueStatus.authenticationErrorCode
     val statusLabel: String
     val statusContainerColor: Color
     val statusContentColor: Color
     when {
         !config.isConfigured -> {
             statusLabel = "未配对"
-            statusContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest
-            statusContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+            statusContainerColor = semantic.badgeSurface
+            statusContentColor = semantic.onBadgeSurface
+        }
+        authErrCode != null -> {
+            statusLabel = "认证失效 ($authErrCode)"
+            statusContainerColor = MaterialTheme.colorScheme.errorContainer
+            statusContentColor = MaterialTheme.colorScheme.onErrorContainer
         }
         config.enabled -> {
             statusLabel = "已开启"
-            statusContainerColor = MaterialTheme.colorScheme.primaryContainer
-            statusContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+            statusContainerColor = semantic.successContainer
+            statusContentColor = semantic.onSuccessContainer
         }
         else -> {
             statusLabel = "已暂停"
-            statusContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest
-            statusContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+            statusContainerColor = semantic.badgeSurface
+            statusContentColor = semantic.onBadgeSurface
         }
     }
 
@@ -673,211 +801,204 @@ private fun RemoteTelemetryCard(
         else -> "无待补传"
     }
 
-    ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            Text(
+                text = "远程诊断回传",
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(end = 8.dp),
+            )
+            InfoBadge(
+                text = statusLabel,
+                containerColor = statusContainerColor,
+                contentColor = statusContentColor,
+            )
+        }
+
+        if (!config.isConfigured) {
+            Text(
+                text = "默认关闭。如需将排障诊断包自动发往自建收件端，可从剪贴板粘贴配对串或手动填写地址与令牌，验证连通后保存。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = "远程诊断回传",
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(end = 8.dp),
-                )
-                Surface(
-                    color = statusContainerColor,
-                    shape = RoundedCornerShape(999.dp),
+                Button(
+                    onClick = onPastePairing,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("粘贴配对串", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = onOpenManualConfig,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("手动配置", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        } else {
+            SettingSwitchRow(
+                title = "退出与闪退后自动回传",
+                subtitle = "仅向当前已配对地址发送增量诊断包",
+                checked = config.enabled,
+                onCheckedChange = onEnabledChange,
+            )
+
+            if (authErrCode != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(
+                            Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "收件端返回 HTTP $authErrCode 认证失败，自动上传已暂停。请点击「更换配对」或手动更新访问令牌。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SummaryKeyValueRow(label = "地址", value = config.endpointUrl, muted = false)
+                    SummaryKeyValueRow(label = "令牌", value = config.maskedToken(), muted = false)
+                    SummaryKeyValueRow(
+                        label = "队列",
+                        value = queueSummary,
+                        muted = queueStatus.pendingCount == 0 && !uploadingNow,
+                    )
+                    val lastStatus = queueStatus.lastUploadStatus?.trim()
+                    if (!lastStatus.isNullOrEmpty()) {
+                        SummaryKeyValueRow(label = "最近", value = lastStatus, muted = false)
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onTestConnection,
+                    enabled = !isTesting,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
                     Text(
-                        text = statusLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = statusContentColor,
+                        text = if (isTesting) "测试中…" else "测试连接",
                         maxLines = 1,
                         softWrap = false,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Button(
+                    onClick = onFlushQueue,
+                    enabled = !uploadingNow,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                ) {
+                    Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = if (uploadingNow) "补传中…" else "立即补传",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            if (!config.isConfigured) {
-                Text(
-                    text = "默认完全关闭且零后台联网。如需将排障日志回传至自建收件端，可从剪贴板粘贴配对串或手动配置，配对一次后覆盖更新永久保留。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onPastePairing,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
-                    Button(
-                        onClick = onPastePairing,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    ) {
-                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "粘贴配对串",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onOpenManualConfig,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    ) {
-                        Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "手动配置",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("更换配对", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                OutlinedButton(
+                    onClick = onRequestUnpair,
+                    enabled = !uploadingNow,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.medium,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
                 ) {
-                    Text(
-                        text = "退出与闪退后自动上传增量诊断包",
-                        style = MaterialTheme.typography.bodyLarge,
-                        modifier = Modifier.weight(1f).padding(end = 12.dp),
-                    )
-                    Switch(
-                        checked = config.enabled,
-                        onCheckedChange = onEnabledChange,
-                    )
+                    Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("解除配对", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
+            }
 
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth(),
+            if (queueStatus.pendingCount > 0) {
+                OutlinedButton(
+                    onClick = onClearQueue,
+                    enabled = !uploadingNow,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.medium,
                 ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        TelemetrySummaryRow(label = "地址", value = config.endpointUrl, muted = false)
-                        TelemetrySummaryRow(label = "令牌", value = config.maskedToken(), muted = false)
-                        TelemetrySummaryRow(
-                            label = "队列",
-                            value = queueSummary,
-                            muted = queueStatus.pendingCount == 0 && !uploadingNow,
-                        )
-                        val lastStatus = queueStatus.lastUploadStatus?.trim()
-                        if (!lastStatus.isNullOrEmpty()) {
-                            TelemetrySummaryRow(label = "最近", value = lastStatus, muted = false)
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onTestConnection,
-                        enabled = !isTesting,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    ) {
-                        Icon(Icons.Rounded.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (isTesting) "测试中…" else "测试连接",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Button(
-                        onClick = onFlushQueue,
-                        enabled = !uploadingNow,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    ) {
-                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (uploadingNow) "补传中…" else "立即补传",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = onPastePairing,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    ) {
-                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "更换配对",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onRequestUnpair,
-                        enabled = !uploadingNow,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-                    ) {
-                        Icon(Icons.Rounded.LinkOff, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "解除配对",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                if (queueStatus.pendingCount > 0) {
-                    OutlinedButton(
-                        onClick = onClearQueue,
-                        enabled = !uploadingNow,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    ) {
-                        Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "清空待补传队列（${queueStatus.pendingCount} 份）",
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("清空待补传队列（${queueStatus.pendingCount} 份）", maxLines = 1, softWrap = false)
                 }
             }
         }
@@ -885,7 +1006,7 @@ private fun RemoteTelemetryCard(
 }
 
 @Composable
-private fun TelemetrySummaryRow(
+private fun SummaryKeyValueRow(
     label: String,
     value: String,
     muted: Boolean,
@@ -962,7 +1083,7 @@ private fun ManualTelemetryPairingDialog(
                 OutlinedTextField(
                     value = tokenInput,
                     onValueChange = { tokenInput = it },
-                    label = { Text("Bearer Token") },
+                    label = { Text("访问令牌") },
                     singleLine = true,
                     isError = trimmedToken.isNotEmpty() && tokenErrorMsg != null,
                     supportingText = tokenErrorMsg?.let { msg -> { Text(msg) } },
@@ -999,7 +1120,7 @@ private fun ManualTelemetryPairingDialog(
                     }
                 },
                 enabled = formValid,
-                shape = RoundedCornerShape(12.dp),
+                shape = MaterialTheme.shapes.small,
             ) {
                 Text("下一步验证", maxLines = 1, softWrap = false)
             }
@@ -1026,7 +1147,9 @@ private fun SettingSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1034,7 +1157,7 @@ private fun SettingSwitchRow(
             Text(title, style = MaterialTheme.typography.bodyLarge)
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }

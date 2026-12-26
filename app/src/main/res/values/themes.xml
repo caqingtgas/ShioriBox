@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 日间素笺书房窗底，消除浅色模式冷启黑闪 -->
     <style name="Theme.ShioriBox" parent="Theme.AppCompat.DayNight.NoActionBar">
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
-        <item name="android:windowBackground">#111217</item>
+        <item name="android:windowBackground">#F6F2EA</item>
     </style>
 
     <style name="Theme.ShioriBox.Fullscreen" parent="Theme.AppCompat.NoActionBar">
