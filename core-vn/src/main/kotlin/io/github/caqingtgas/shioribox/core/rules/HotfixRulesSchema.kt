@@ -13,8 +13,11 @@ import kotlinx.serialization.Serializable
 
 object HotfixRulesConstants {
     const val SUPPORTED_SCHEMA_VERSION = 1
-    const val BUILTIN_RULES_VERSION = 2026122501L
+    const val BUILTIN_RULES_VERSION = 2026122602L
     const val MAX_BUNDLE_BYTES = 512 * 1024
+    val TRUSTED_COMPONENT_HOSTS: Set<String> = setOf(
+        "raw.githubusercontent.com", "github.com", "objects.githubusercontent.com", "downloads.gamenative.app",
+    )
     const val PINNED_P256_PUBLIC_KEY_SPKI_B64 =
         "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEMi27ly7a3Y69Hc3SCU5QBHBEe3b1XdfDUkh+2D4ZskKYvCIEag61S69xRD6EUKR9iflQ0fMJGIjrVoZO6LwRIg=="
 
@@ -44,6 +47,7 @@ object HotfixRulesConstants {
         "WINEDLLOVERRIDES",
         "WINE_NO_DUPLICATE_EXPLORER",
         "WRAPPER_DISABLE_PLACED",
+        "WRAPPER_LOG_FILE",
         "BOX64_NODYNAREC_DELAY",
         "TMPDIR",
         "HOME",
@@ -128,7 +132,20 @@ data class HotfixLaunchEnvPolicy(
     val gpuGenerations: List<AdrenoGeneration> = emptyList(),
     val setEnv: Map<String, String> = emptyMap(),
     val unsetEnv: List<String> = emptyList(),
-)
+    val peArchitectures: List<PeArchitecture> = emptyList(),
+    val minAppVersionCode: Int? = null,
+    val maxAppVersionCode: Int? = null,
+) {
+    internal fun matchesAppVersion(appVersionCode: Int): Boolean =
+        (minAppVersionCode == null || appVersionCode >= minAppVersionCode) &&
+            (maxAppVersionCode == null || appVersionCode <= maxAppVersionCode)
+
+    fun matchesPeArchitecture(peArchitecture: PeArchitecture): Boolean =
+        peArchitectures.isEmpty() || peArchitecture in peArchitectures
+
+    fun matchesTarget(peArchitecture: PeArchitecture, appVersionCode: Int): Boolean =
+        matchesPeArchitecture(peArchitecture) && matchesAppVersion(appVersionCode)
+}
 
 @Serializable
 data class HotfixCrashDoctorRule(

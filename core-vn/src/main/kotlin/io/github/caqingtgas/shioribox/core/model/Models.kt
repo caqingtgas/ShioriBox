@@ -23,6 +23,31 @@ enum class GameLocale(
 enum class PeArchitecture { X86_32, X86_64, ARM64, UNKNOWN }
 
 @Serializable
+enum class LaunchTrack(val id: String, val displayNameZh: String) {
+    AUTO("auto", "自动选择"),
+    WINDOWS_WINE("windows-wine", "Windows 兼容层"),
+    NATIVE_WEBVIEW("native-webview", "内置轻运行舱"),
+}
+
+@Serializable
+enum class WebGameKind { NONE, HTML5, TYRANO, RPG_MAKER_MV, RPG_MAKER_MZ, ELECTRON_ASAR }
+
+@Serializable
+enum class ConfigValueSource { AUTO, MANUAL }
+
+/** Entry and web root are relative to the game directory, or to the ASAR root when present. */
+@Serializable
+data class WebGameProbeResult(
+    val kind: WebGameKind = WebGameKind.NONE,
+    val entryRelativePath: String? = null,
+    val asarRelativePath: String? = null,
+    val webRootRelativePath: String? = null,
+    val canRunInNativeWebView: Boolean = false,
+    val requiresWindowsFallback: Boolean = false,
+    val fallbackReasonZh: String? = null,
+)
+
+@Serializable
 enum class RendererBackend(val id: String, val displayNameZh: String) {
     CNC_DDRAW("cnc-ddraw", "cnc-ddraw（经典 2D 兼容）"),
     WINED3D("wined3d", "WineD3D（稳态默认）"),
@@ -73,6 +98,7 @@ data class PeInspectionResult(
     val errorMessage: String? = null,
     val isPacked: Boolean = false,
     val entryPointVa: Long? = null,
+    val delayImportedDlls: List<String> = emptyList(),
 )
 
 @Serializable
@@ -81,7 +107,8 @@ data class HookDllCandidate(
     val dllBaseName: String,
     val safeToAutoOverride: Boolean,
     val blockedAsCoreSystem: Boolean = false,
-    val reasonZh: String
+    val reasonZh: String,
+    val peArchitecture: PeArchitecture = PeArchitecture.UNKNOWN,
 )
 
 @Serializable
@@ -103,7 +130,8 @@ data class LaunchPreset(
     val recommendedLocale: GameLocale,
     val virtualDesktop: Boolean = false,
     val resolution: String = "1280x720",
-    val notesZh: List<String> = emptyList()
+    val notesZh: List<String> = emptyList(),
+    val launchTrack: LaunchTrack = LaunchTrack.WINDOWS_WINE,
 )
 
 @Serializable
@@ -115,5 +143,6 @@ data class GameInspectionReport(
     val hookDlls: List<HookDllCandidate>,
     val recommendedPreset: LaunchPreset,
     val detectedCoverRelativePath: String? = null,
-    val detectedSaveSubdirs: List<String> = emptyList()
+    val detectedSaveSubdirs: List<String> = emptyList(),
+    val webProbe: WebGameProbeResult = WebGameProbeResult(),
 )

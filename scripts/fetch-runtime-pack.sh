@@ -1,128 +1,145 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ShioriBox（栞匣）离线黄金底座包下载与打包脚本（v2）
-# 仅从公开开源仓库拉取可自由分发的运行组件并强制核对固定 SHA-256（不含任何微软专有文件或版权游戏资产）。
-
+# v3: fetch-runtime-pack.sh [cache-dir] [pack-file] [both|arm64ec|wow64]
+# Set SHIORI_WITH_GRAPHICS=1 to include optional renderers and Turnip.
+# Uses GNU tar, zstd (reference encoder 1.5.5), curl, sha256sum and Python 3.
+# Only the cleaned image is cached. The verified upstream image is temporary.
 OUT_DIR="${1:-./out/runtime-pack}"
-PACK_FILE="${2:-./out/shioribox-golden-runtime-v2.shioripack}"
+PACK_FILE="${2:-./out/shioribox-golden-runtime-v3.shioripack}"
+STACKS="${3:-both}"
+GRAPHICS="${SHIORI_WITH_GRAPHICS:-0}"
+case "$STACKS" in both|arm64ec|wow64) ;; *) echo "Choose both, arm64ec or wow64" >&2; exit 2 ;; esac
+case "$GRAPHICS" in 0|1) ;; *) echo "SHIORI_WITH_GRAPHICS must be 0 or 1" >&2; exit 2 ;; esac
 mkdir -p "$OUT_DIR" "$(dirname "$PACK_FILE")"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+WORK="$(mktemp -d "$OUT_DIR/.pack-XXXXXXXX")"
+PACK_TMP=""
+trap 'rm -rf "$WORK"; if [[ -n "${PACK_TMP:-}" ]]; then rm -f "$PACK_TMP"; fi' EXIT
+PACK_TMP="$(mktemp "$PACK_FILE.XXXXXXXX")"
 
-# Resolve absolute output path BEFORE changing working directory
-OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd)"
-PACK_DIR_ABS="$(cd "$(dirname "$PACK_FILE")" && pwd)"
-PACK_ABS="$PACK_DIR_ABS/$(basename "$PACK_FILE")"
-PACK_TMP="${PACK_ABS}.tmp.$$"
+# SHA-256 of the filtered tar stream is independent of the zstd encoder version.
+CLEAN_TAR_SHA256=50abeca3957ba2a10767812065d39fd355561b7f97066885bd3ec92f16b34e63
+CLEAN_IMAGEFS_SHA256=e8f4bcdbd357cfb4b75c4afbd9d43510ea23c945bf521f45149db7c9af832439
 
-# Pinned official SHA-256 digests matching RuntimeCatalog.kt
-SHA_IMAGEFS="7838756e6a05c91afff68f4bf12aa2780f815877753f8dd354e203e99b9caf8a"
-SHA_PROTON="36a21542e053cf035b5d87aeeef4fb27a207a850d49001ea29e74ea41da97a1b"
-SHA_BOX64="2114616740833aebe8cf36a8406a3086db973b2fd389a25102f6ff5c4281d653"
-SHA_NOTO="b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a"
-SHA_LAV="489fa876fd160f7ebaf7f0f3d776bac37e510ca8db1a051ce604eea08b2cebae"
-SHA_WRAPPER="2005169d30ab7558b0c404ff8a3d781cddfde2f012531e097ccc95c423a706a5"
-SHA_ZINK_GL="e27859423f4f151ef48bb2f076043cda45fd46de1df5eea2ceed30bcf0ebd38a"
-
-verify_sha256() {
-  local file="$1"
-  local expected="$2"
-  local actual
-  actual="$(sha256sum "$file" | awk '{print $1}')"
-  if [ "$actual" != "$expected" ]; then
-    echo "[ShioriBox] ERROR: SHA-256 mismatch for $file" >&2
-    echo "  expected: $expected" >&2
-    echo "  actual:   $actual" >&2
-    return 1
-  fi
+digest() {
+    sha256sum < "$1" | cut -d' ' -f1
 }
 
-download_verified() {
-  local name="$1"
-  local url="$2"
-  local expected_sha="$3"
-  local dest="$OUT_DIR_ABS/$name"
-  if [ -f "$dest" ] && verify_sha256 "$dest" "$expected_sha" 2>/dev/null; then
-    echo "[ShioriBox] Reusing verified $name"
-    return 0
-  fi
-  rm -f "$dest" "$dest.part"
-  echo "[ShioriBox] Downloading $name ..."
-  curl -fL --retry 3 "$url" -o "$dest.part"
-  verify_sha256 "$dest.part" "$expected_sha"
-  mv -f "$dest.part" "$dest"
+clean_imagefs() {
+    local source="$1" target="$2" temp="$WORK/imagefs-clean.tar.zst"
+    # Stream the verified tar through GNU tar. Never unpack upstream links or files on the host.
+    zstd -dc "$source" | tar --delete --file=- usr/share/fonts/truetype/ms/ |
+        zstd -q -16 --single-thread -c > "$temp"
+    local tar_sha
+    tar_sha="$(zstd -dc "$temp" | sha256sum | cut -d' ' -f1)"
+    if [[ "$tar_sha" != "$CLEAN_TAR_SHA256" ]]; then
+        echo "Filtered imagefs failed the clean tar digest check" >&2
+        return 1
+    fi
+    tar --zstd -tf "$temp" > "$WORK/imagefs-files"
+    if grep -Eiq '(^|/)usr/share/fonts/truetype/ms(/|$)' "$WORK/imagefs-files"; then
+        echo "Microsoft font directory remains in filtered imagefs" >&2
+        return 1
+    fi
+    if [[ "$(digest "$temp")" != "$CLEAN_IMAGEFS_SHA256" ]]; then
+        echo "Unexpected zstd output. Use the reference encoder zstd 1.5.5 for the pinned v3 archive." >&2
+        return 1
+    fi
+    mv -f "$temp" "$target"
 }
 
-# 1. Bionic imagefs (split parts reassembled + full digest verified)
-if [ ! -f "$OUT_DIR_ABS/imagefs.tar.zst" ] || ! verify_sha256 "$OUT_DIR_ABS/imagefs.tar.zst" "$SHA_IMAGEFS" 2>/dev/null; then
-  rm -f "$OUT_DIR_ABS/imagefs.tar.zst" "$OUT_DIR_ABS/imagefs.tar.zst.00" "$OUT_DIR_ABS/imagefs.tar.zst.01" "$OUT_DIR_ABS/imagefs.tar.zst.part"
-  echo "[ShioriBox] Downloading imagefs.tar.zst split parts ..."
-  curl -fL --retry 3 "https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/main/imagefs.tar.zst.00" -o "$OUT_DIR_ABS/imagefs.tar.zst.00"
-  curl -fL --retry 3 "https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/main/imagefs.tar.zst.01" -o "$OUT_DIR_ABS/imagefs.tar.zst.01"
-  cat "$OUT_DIR_ABS/imagefs.tar.zst.00" "$OUT_DIR_ABS/imagefs.tar.zst.01" > "$OUT_DIR_ABS/imagefs.tar.zst.part"
-  rm -f "$OUT_DIR_ABS/imagefs.tar.zst.00" "$OUT_DIR_ABS/imagefs.tar.zst.01"
-  verify_sha256 "$OUT_DIR_ABS/imagefs.tar.zst.part" "$SHA_IMAGEFS"
-  mv -f "$OUT_DIR_ABS/imagefs.tar.zst.part" "$OUT_DIR_ABS/imagefs.tar.zst"
-else
-  echo "[ShioriBox] Reusing verified imagefs.tar.zst"
-fi
+fetch_component() {
+    local id="$1" group="$2" name="$3" sha="$4" url
+    shift 4
+    case "$group" in
+        arm64ec|wow64) [[ "$STACKS" == both || "$STACKS" == "$group" ]] || return 0 ;;
+        graphics) [[ "$GRAPHICS" == 1 ]] || return 0 ;;
+        base) ;;
+        *) return 1 ;;
+    esac
+    local dest="$OUT_DIR/$name" source_sha="$sha" clean_name=imagefs-clean.tar.zst
+    if [[ "$id" == bionic-imagefs && -f "$OUT_DIR/$clean_name" && "$(digest "$OUT_DIR/$clean_name")" == "$CLEAN_IMAGEFS_SHA256" ]]; then
+        printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$group" "$clean_name" "$CLEAN_IMAGEFS_SHA256" "$source_sha" >> "$WORK/components.tsv"
+        return 0
+    fi
+    if [[ ! -f "$dest" || "$(digest "$dest")" != "$sha" ]]; then
+        echo "[ShioriBox] Downloading $name"
+        : > "$WORK/$name"
+        for url in "$@"; do
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$url" -o "$WORK/download.part"
+            cat "$WORK/download.part" >> "$WORK/$name"
+        done
+        if [[ "$(digest "$WORK/$name")" != "$sha" ]]; then
+            echo "SHA-256 mismatch for $name" >&2
+            return 1
+        fi
+        if [[ "$id" == bionic-imagefs ]]; then
+            dest="$WORK/$name"
+        else
+            mv -f "$WORK/$name" "$dest"
+        fi
+    fi
+    if [[ "$id" == bionic-imagefs ]]; then
+        name="$clean_name"
+        clean_imagefs "$dest" "$OUT_DIR/$name"
+        sha="$CLEAN_IMAGEFS_SHA256"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$group" "$name" "$sha" "$source_sha" >> "$WORK/components.tsv"
+}
 
-# 2. Proton 10.0-4 x86_64 WoW64 (includes prefixPack.txz + Wine builtin DLLs)
-download_verified "proton-10.0-4-x86_64.wcp" "https://downloads.gamenative.app/proton-10.0-4-x86_64.wcp" "$SHA_PROTON"
+# Commit/tag and release files pinned to RuntimeCatalog.defaultComponents().
+fetch_component bionic-imagefs base imagefs.tar.zst 7838756e6a05c91afff68f4bf12aa2780f815877753f8dd354e203e99b9caf8a https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/6a08be6ea2d142c7739707a1aa5bbe1fac2c4c75/imagefs.tar.zst.00 https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/6a08be6ea2d142c7739707a1aa5bbe1fac2c4c75/imagefs.tar.zst.01
+fetch_component proton-wine-11.0-7-arm64ec arm64ec proton-11.0-7-arm64ec.tar.zst 0f53fcbc0517a106b37c243eae68648c292932b5c540611ac02dcc0fff4673fb https://github.com/stevenmx2/winlator-imagefs-v2/releases/download/proton11-zstd22-58ce04c/proton-11.0-7-arm64ec.tar.zst
+fetch_component fexcore-2605 arm64ec fexcore-2605.tzst 2de0a0502190bfc96e62f1f9a252dec9cd81b59c3fbda763dfc5bea812afd437 https://raw.githubusercontent.com/utkarshdalal/GameNative/2ff40e1829e9002b90af8fc2a211ec580a62446d/app/src/main/assets/fexcore/fexcore-2605.tzst
+fetch_component proton-10.0-4-x86_64 wow64 proton-10.0-4-x86_64.wcp 36a21542e053cf035b5d87aeeef4fb27a207a850d49001ea29e74ea41da97a1b https://downloads.gamenative.app/proton-10.0-4-x86_64.wcp
+fetch_component box64-0.4.4 wow64 box64-0.4.4.wcp 2114616740833aebe8cf36a8406a3086db973b2fd389a25102f6ff5c4281d653 https://downloads.gamenative.app/box64-0.4.4.wcp
+fetch_component noto-sans-cjk base NotoSansCJK-Regular.ttc b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a https://raw.githubusercontent.com/notofonts/noto-cjk/165c01b46ea533872e002e0785ff17e44f6d97d8/Sans/OTC/NotoSansCJK-Regular.ttc
+fetch_component noto-serif-cjk base NotoSerifCJK-Regular.ttc 5d9c31a059600193c9d7968a998bde886ccdc77e934006ad243b41794c496a7d https://raw.githubusercontent.com/notofonts/noto-cjk/9b0f1436e455d902de067a2501422e5dc71ad16b/Serif/OTC/NotoSerifCJK-Regular.ttc
+fetch_component biz-ud-gothic base BIZUDGothic-Regular.ttf 7d2b48d84ef4e65c9f85bcf65fb1fb41c92b134be641fab6a7141d597c9a92b0 https://raw.githubusercontent.com/googlefonts/morisawa-biz-ud-gothic/965d8bbf9bc04dbac008adce48ba801ec09c8ecb/fonts/ttf/BIZUDGothic-Regular.ttf
+fetch_component biz-udp-gothic base BIZUDPGothic-Regular.ttf 258d7156c165f2ff774b6efee637c22c3b950de0d8a10e501137061bc8085d01 https://raw.githubusercontent.com/googlefonts/morisawa-biz-ud-gothic/965d8bbf9bc04dbac008adce48ba801ec09c8ecb/fonts/ttf/BIZUDPGothic-Regular.ttf
+fetch_component biz-ud-mincho base BIZUDMincho-Regular.ttf 468ee6d9b149ca144809e03841bf18740ecf014e055a00da6ecaf1aaf4165af2 https://raw.githubusercontent.com/googlefonts/morisawa-biz-ud-mincho/6d243f7e38a37e8fe5c44edda192b380fb43c8f5/fonts/ttf/BIZUDMincho-Regular.ttf
+fetch_component biz-udp-mincho base BIZUDPMincho-Regular.ttf dbcea04578ac1e9d3484525e870ce491bd04361768f4d2ba4b827d96e20f891d https://raw.githubusercontent.com/googlefonts/morisawa-biz-ud-mincho/6d243f7e38a37e8fe5c44edda192b380fb43c8f5/fonts/ttf/BIZUDPMincho-Regular.ttf
+fetch_component lavfilters-0.79.2-x86 base LAVFilters-0.79.2-x86.zip 489fa876fd160f7ebaf7f0f3d776bac37e510ca8db1a051ce604eea08b2cebae https://github.com/Nevcairiel/LAVFilters/releases/download/0.79.2/LAVFilters-0.79.2-x86.zip
+fetch_component vulkan-wrapper base wrapper-gamenative-20261212.tzst a6fb9e2948d4133cb603a9138ea2e422a6c462f834ef384a2a4fd2ab571e2557 https://downloads.gamenative.app/graphics_driver/wrapper-gamenative-20261212.tzst
+fetch_component mesa-zink-gl base extra_libs.tzst e27859423f4f151ef48bb2f076043cda45fd46de1df5eea2ceed30bcf0ebd38a https://raw.githubusercontent.com/Stredohori/Winlator-CMOD/26f65e9f82cc314a4c1f2656f2c76786c59bf68f/app/src/main/assets/graphics_driver/extra_libs.tzst
+fetch_component cnc-ddraw graphics cnc-ddraw.zip 0b13ab89a64c9918189b1dadd449ef6ed3cb3b7b19cabd96d8adbd95505bb908 https://github.com/FunkyFr3sh/cnc-ddraw/releases/download/v7.1.0.0/cnc-ddraw.zip
+fetch_component dxvk-1.11.1-sarek graphics dxvk-1.11.1-sarek.tzst ce37f7d779e1f9ec51bc01997a7bedc31ad5e5c16f96c26840f9389f034fe3f2 https://raw.githubusercontent.com/utkarshdalal/GameNative/387824d30400261484c32c4266729e0d40fc32fd/app/src/main/assets/dxwrapper/dxvk-1.11.1-sarek.tzst
+fetch_component dxvk-2.4.1 graphics dxvk-2.4.1.tar.gz 7b23db4e1386b5d9a3ec0d83daa8b06096b758639185c11a673373a5ae478d54 https://github.com/doitsujin/dxvk/releases/download/v2.4.1/dxvk-2.4.1.tar.gz
+fetch_component turnip graphics adrenotools-turnip26.0.0_R8.tzst a79e67a397f94e8e809676c7753580db77b390b7f7631368256af33d0654cd11 https://downloads.gamenative.app/graphics_driver/adrenotools-turnip26.0.0_R8.tzst
 
-# 3. Box64 0.4.4 Bionic
-download_verified "box64-0.4.4.wcp" "https://downloads.gamenative.app/box64-0.4.4.wcp" "$SHA_BOX64"
-
-# 4. Noto Sans CJK OTC (SIL OFL 1.1, SC/TC/JP/KR full glyphs)
-download_verified "NotoSansCJK-Regular.ttc" "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTC/NotoSansCJK-Regular.ttc" "$SHA_NOTO"
-
-# 5. LAV Filters 0.79.2 x86 (GPL-2.0, FFmpeg-based DirectShow OP video decoder)
-download_verified "LAVFilters-0.79.2-x86.zip" "https://github.com/Nevcairiel/LAVFilters/releases/download/0.79.2/LAVFilters-0.79.2-x86.zip" "$SHA_LAV"
-
-# 6. Adreno Vulkan Wrapper + Mesa Zink OpenGL libraries (MIT, pinned Winlator-CMOD commit 26f65e9)
-download_verified "wrapper.tzst" "https://raw.githubusercontent.com/Stredohori/Winlator-CMOD/26f65e9f82cc314a4c1f2656f2c76786c59bf68f/app/src/main/assets/graphics_driver/wrapper.tzst" "$SHA_WRAPPER"
-download_verified "extra_libs.tzst" "https://raw.githubusercontent.com/Stredohori/Winlator-CMOD/26f65e9f82cc314a4c1f2656f2c76786c59bf68f/app/src/main/assets/graphics_driver/extra_libs.tzst" "$SHA_ZINK_GL"
-
-# 7 & 8. Verify pinned SHA-256 checksums, write shioripack.json, and atomically build uncompressed ZIP (.shioripack)
-trap 'rm -f "$PACK_TMP"' EXIT
-python3 - "$OUT_DIR_ABS" "$PACK_TMP" "$SHA_IMAGEFS" "$SHA_PROTON" "$SHA_BOX64" "$SHA_NOTO" "$SHA_LAV" "$SHA_WRAPPER" "$SHA_ZINK_GL" <<'PY'
+# Hash the actual bytes written to the ZIP. Only the explicit list above can enter the bundle.
+python3 - "$OUT_DIR" "$WORK" "$PACK_TMP" <<'PY'
 import hashlib, json, pathlib, sys, zipfile
-out = pathlib.Path(sys.argv[1])
-pack_tmp = pathlib.Path(sys.argv[2])
-pinned = [
-    ("bionic-imagefs", "imagefs.tar.zst", sys.argv[3]),
-    ("proton-10.0-4-x86_64", "proton-10.0-4-x86_64.wcp", sys.argv[4]),
-    ("box64-0.4.4", "box64-0.4.4.wcp", sys.argv[5]),
-    ("noto-sans-cjk", "NotoSansCJK-Regular.ttc", sys.argv[6]),
-    ("lavfilters-0.79.2-x86", "LAVFilters-0.79.2-x86.zip", sys.argv[7]),
-    ("vulkan-wrapper", "wrapper.tzst", sys.argv[8]),
-    ("mesa-zink-gl", "extra_libs.tzst", sys.argv[9]),
-]
-entries = []
-for cid, fname, expected in pinned:
-    p = out / fname
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    digest = h.hexdigest()
-    assert digest == expected, f"Digest mismatch for {fname}: {digest} != {expected}"
-    entries.append({
-        "id": cid,
-        "fileName": fname,
-        "sizeBytes": p.stat().st_size,
-        "sha256": digest,
-    })
-manifest = {"schemaVersion": 1, "packName": "shioribox-golden-runtime-v2", "entries": entries}
-manifest_path = out / "shioripack.json"
-manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-print("[ShioriBox] Verified manifest entries:", len(entries))
 
-with zipfile.ZipFile(pack_tmp, "w", compression=zipfile.ZIP_STORED) as zf:
-    zf.write(manifest_path, arcname="shioripack.json")
-    for _, fname, _ in pinned:
-        zf.write(out / fname, arcname=fname)
+out, work, pack_tmp = map(pathlib.Path, sys.argv[1:])
+entries, stacks = [], {}
+with zipfile.ZipFile(pack_tmp, "w", compression=zipfile.ZIP_STORED) as archive:
+    for line in (work / "components.tsv").read_text().splitlines():
+        cid, group, filename, expected, source = line.split("\t")
+        if group in ("arm64ec", "wow64"):
+            stacks.setdefault(group, []).append(cid)
+        h = hashlib.sha256()
+        size = 0
+        with (out / filename).open("rb") as infile, archive.open(filename, "w") as dest:
+            for data in iter(lambda: infile.read(1024 * 1024), b""):
+                dest.write(data)
+                h.update(data)
+                size += len(data)
+        if h.hexdigest() != expected:
+            raise SystemExit("Digest mismatch during packaging: " + filename)
+        entry = dict(id=cid, fileName=filename, sizeBytes=size, sha256=expected)
+        if expected != source:
+            entry["sourceSha256"] = source
+        entries.append(entry)
+    manifest = dict(schemaVersion=1, packName="shioribox-golden-runtime-v3", engineStacks=stacks, entries=entries)
+    payload = json.dumps(manifest, indent=2).encode("utf-8")
+    # Use the same stable ZIP timestamp as the component entries.
+    with archive.open("shioripack.json", "w") as dest:
+        dest.write(payload)
+    (work / "shioripack.json").write_bytes(payload)
+print("[ShioriBox] Verified manifest entries:", len(entries))
 PY
-mv -f "$PACK_TMP" "$PACK_ABS"
-trap - EXIT
-ls -lh "$PACK_ABS"
-echo "[ShioriBox] Offline runtime pack ready: $PACK_ABS"
+mv -f "$WORK/shioripack.json" "$OUT_DIR/shioripack.json"
+mv -f "$PACK_TMP" "$PACK_FILE"
+echo "[ShioriBox] Offline runtime pack ready: $PACK_FILE"

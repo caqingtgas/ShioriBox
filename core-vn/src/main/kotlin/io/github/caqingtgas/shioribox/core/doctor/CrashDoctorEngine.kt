@@ -1,6 +1,7 @@
 package io.github.caqingtgas.shioribox.core.doctor
 
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
@@ -39,12 +40,25 @@ object CrashDoctorEngine {
     private val d3dCompilerError = Regex("""(?i)\bd3dcompiler:D3DCompile2\b[^\r\n]{0,160}\bFailed to compile shader\b""")
     private val vk32BitPointerOverflow = Regex("""(?i)\b(?:wine_vkMapMemory2KHR|vkMapMemory2(?:KHR)?)\b[^\r\n]{0,160}\bdoes not fit 32-bit pointer\b""")
     private val dxvkMappingOom = Regex("""(?i)\bDxvkMemoryAllocator:\s*Mapping memory failed with VK_ERROR_OUT_OF_HOST_MEMORY\b""")
+    private val dxvkAllocationFailed = Regex("""(?i)\bDxvkMemoryAllocator:\s*Memory allocation failed\b""")
+    private val mediaChainFailure = Regex("""(?i)DelayLoadFailureHook|winegstreamer_create_wm_sync_reader|\b0x80000100\b""")
 
     @JvmOverloads
     fun diagnose(
         logText: String,
         context: CrashContext,
         hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
+    ): List<DiagnosticFinding> {
+        // Strip launcher headers once, before both line scans and cross-line correlations.
+        val evidence = if ('#' !in logText) logText else logText.lineSequence()
+            .filterNot { it.trimStart().startsWith("# ") }.joinToString("\n")
+        return diagnoseEvidence(evidence, context, hotfixRules)
+    }
+
+    private fun diagnoseEvidence(
+        logText: String,
+        context: CrashContext,
+        hotfixRules: HotfixRulesBundle?,
     ): List<DiagnosticFinding> {
         // Match against bounded text, but redact the original line before clipping displayed evidence.
         fun firstEvidence(matches: (String) -> Boolean): String? = logText.lineSequence().firstOrNull {
@@ -95,10 +109,30 @@ object CrashDoctorEngine {
             val evidence = abbreviateMiddle(scrubSensitivePaths(line), 400)
             findings.add(DiagnosticFinding(id, severity, title, explanation, label, action, evidence))
         }
+        if (context.launchTrack == LaunchTrack.NATIVE_WEBVIEW) {
+            if (context.exitCode == 0) return emptyList()
+            val line = firstEvidence { failure.containsMatchIn(it) || it.contains("net::ERR_") }
+                ?: context.webProbe.fallbackReasonZh ?: "exitCode=${context.exitCode}"
+            if (context.hasWindowsExecutable) {
+                find("webview-runtime", DiagnosisSeverity.HIGH, "内置轻运行舱无法运行此作品",
+                    context.webProbe.fallbackReasonZh ?: "网页运行中断，可以使用作品自带的 Windows 程序重试。",
+                    "切换到 Windows 兼容层", RepairActionType.SWITCH_TRACK_WINDOWS, line)
+            } else {
+                find("webview-runtime", DiagnosisSeverity.HIGH, "网页运行中断",
+                    "请检查网页入口及资源文件是否完整。", "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+            }
+            return findings
+        }
+        val mediaFailure = if (context.exitCode != 0) firstEvidence(mediaChainFailure::containsMatchIn) else null
+        if (context.videoSafeMode && mediaFailure != null) {
+            find("video-safe-mode-media-chain", DiagnosisSeverity.HIGH, "视频安全模式中断了媒体组件加载",
+                "作品需要完整的媒体组件。关闭视频安全模式恢复完整媒体链，再启动作品。",
+                "关闭视频安全模式", RepairActionType.DISABLE_VIDEO_SAFE_MODE, mediaFailure)
+        }
         firstEvidence { prefixCoreMissing.containsMatchIn(it) }?.let { line ->
             find("wine-prefix-incomplete", DiagnosisSeverity.HIGH, "Wine 容器系统目录尚未完整初始化",
                 "缺少核心系统 DLL（如 kernel32 / wow64）。请回到「底座」页点击初始化容器或重装 Proton 引擎后再试。",
-                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+                "打开底座初始化", RepairActionType.OPEN_RUNTIME_PREFIX, line)
         }
         if (context.exitCode != 0 &&
             logText.contains("ZwExtendSection", ignoreCase = true) &&
@@ -121,8 +155,8 @@ object CrashDoctorEngine {
         firstEvidence { dx9.containsMatchIn(it) && missing.containsMatchIn(it) }?.let { line ->
             val dll = dx9.find(abbreviateMiddle(line, LINE_SCAN_LIMIT))?.value.orEmpty()
             find("missing-d3dx9", DiagnosisSeverity.HIGH, "缺少旧版 DirectX 9 组件",
-                "程序找不到 $dll。切换渲染后端不会补齐该文件，请用游戏自带或官方 DirectX 安装程序补装；也可导出日志定位。",
-                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+                "程序找不到 $dll。可在底座页选择微软官方 DirectX 9 组件，按需安装后重试。",
+                "查看 DirectX 9 组件", RepairActionType.OPEN_RUNTIME_DX9, line)
         }
         if (context.detectedDisabledHookDlls.isNotEmpty() && context.exitCode != 0) {
             val safeNames = context.detectedDisabledHookDlls.mapNotNull { name ->
@@ -132,7 +166,7 @@ object CrashDoctorEngine {
                 "如这款游戏依赖汉化或兼容补丁，可以启用已识别的同目录代理库后重试。",
                 "启用外挂 DLL", RepairActionType.ENABLE_HOOK_DLLS, safeNames.joinToString("、"))
         }
-        if (!context.videoSafeMode && earlyAbort) firstEvidence {
+        if (!context.videoSafeMode && mediaFailure == null && earlyAbort) firstEvidence {
             !it.trimStart().startsWith("#") && video.containsMatchIn(it) && failure.containsMatchIn(it)
         }?.let { line ->
             find("op-video-decode", DiagnosisSeverity.HIGH, "片头过场视频解码异常",
@@ -170,7 +204,7 @@ object CrashDoctorEngine {
             val zinkLost = markerLine("ZINK: vkQueueSubmit failed", "zink_screen_check_last_finished")
                 ?: if (logText.contains("zink", ignoreCase = true)) markerLine("VK_ERROR_DEVICE_LOST") else null
             zinkLost?.let { line ->
-                if (!context.videoSafeMode && findings.none { it.ruleId == "op-video-decode" } &&
+                if (!context.videoSafeMode && mediaFailure == null && findings.none { it.ruleId == "op-video-decode" } &&
                     firstEvidence {
                         !it.trimStart().startsWith("#") &&
                             (video.containsMatchIn(it) || it.contains("GLXPixmap", ignoreCase = true))
@@ -201,7 +235,7 @@ object CrashDoctorEngine {
                     vk32BitMapLine,
                 )
             } else {
-                firstEvidence { !it.trimStart().startsWith("#") && dxvkMappingOom.containsMatchIn(it) }?.let { line ->
+                firstEvidence(dxvkMappingOom::containsMatchIn)?.let { line ->
                     find(
                         "dxvk-memory-map-oom",
                         DiagnosisSeverity.HIGH,
@@ -211,6 +245,10 @@ object CrashDoctorEngine {
                         RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE,
                         line,
                     )
+                } ?: firstEvidence(dxvkAllocationFailed::containsMatchIn)?.let { line ->
+                    find("dxvk-memory-alloc-failed", DiagnosisSeverity.HIGH, "DXVK 显存分配失败",
+                        "渲染器申请显存失败。可以降低分辨率或切换到 WineD3D 后重试。",
+                        "切换到 WineD3D", RepairActionType.SWITCH_RENDERER_WINED3D, line)
                 }
             }
         }
@@ -253,27 +291,28 @@ object CrashDoctorEngine {
         } else null
         if (nullPNext != null) {
             find("vulkan-null-pnext", DiagnosisSeverity.HIGH, "Vulkan 扩展链协商失败，游戏未能出画",
-                "驱动拒绝了 DXVK 请求的 Vulkan 扩展链。请在游戏详情页改用 DXVK 1.11.1 Sarek 或 WineD3D；可先在「底座」页下载 DXVK 1.11.1 Sarek。",
+                "驱动拒绝了 DXVK 请求的 Vulkan 扩展链。可切换到 WineD3D，或在底座页安装 DXVK 1.11.0 Sarek 后重试。",
                 "切换到 WineD3D", RepairActionType.SWITCH_RENDERER_WINED3D, nullPNext)
         } else if (usingDxvk && frameFailure != null &&
             firstEvidence { it.contains("Unity", ignoreCase = true) } != null
         ) {
             find("unity-dxvk-blackscreen", DiagnosisSeverity.HIGH, "Unity 游戏在 DXVK 下未能出画",
-                "Unity 的窗口或交换链未正常出画。请在游戏详情页改用 DXVK 1.11.1 Sarek 或 WineD3D；Sarek 可在「底座」页下载。",
+                "Unity 的窗口或交换链未正常出画。请在游戏详情页改用 DXVK 1.11.0 Sarek 或 WineD3D。",
                 "切换到 WineD3D", RepairActionType.SWITCH_RENDERER_WINED3D, frameFailure)
         }
-        firstEvidence(missingCdRom::containsMatchIn)?.let { line ->
+        if (!context.mountVirtualCdRom) firstEvidence(missingCdRom::containsMatchIn)?.let { line ->
             val severity = if (context.exitCode == 0) DiagnosisSeverity.INFO else DiagnosisSeverity.HIGH
             find("cdrom-missing", severity, "游戏没有检测到光驱",
                 "在游戏详情页开启「映射为虚拟光驱（E:）」后重新启动，Wine 会以标准虚拟光驱挂载所选游戏目录。",
-                "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, line)
+                "启用虚拟光驱", RepairActionType.ENABLE_VIRTUAL_CDROM, line)
         }
         if (context.exitCode != 0 && findings.none {
                 it.ruleId == "vulkan-null-pnext" ||
                     it.ruleId == "unity-dxvk-blackscreen" ||
                     it.ruleId == "zink-device-lost" ||
                     it.ruleId == "vk-32bit-map-overflow" ||
-                    it.ruleId == "dxvk-memory-map-oom"
+                    it.ruleId == "dxvk-memory-map-oom" ||
+                    it.ruleId == "dxvk-memory-alloc-failed"
             }
         ) firstEvidence {
             graphics.containsMatchIn(it) && failure.containsMatchIn(it) && !isRecoverableWglFallback(it)
@@ -310,6 +349,12 @@ object CrashDoctorEngine {
                 .map { raw -> raw to abbreviateMiddle(raw, LINE_SCAN_LIMIT) }
                 .toList()
             for (rule in extraDoctorRules) {
+                if (rule.ruleId == "dxvk-memory-alloc-failed" &&
+                    findings.any { it.ruleId == "vk-32bit-map-overflow" || it.ruleId == "dxvk-memory-map-oom" }
+                ) continue
+                if (rule.actionType == RepairActionType.ENABLE_VIDEO_SAFE_MODE &&
+                    (context.videoSafeMode || mediaFailure != null)
+                ) continue
                 if (rule.exitCodeNonZeroOnly && context.exitCode == 0) continue
                 if (rule.ruleId.isBlank() || rule.titleZh.isBlank() ||
                     rule.explanationZh.isBlank() || rule.actionLabelZh.isBlank()
@@ -355,6 +400,14 @@ object CrashDoctorEngine {
                 }
             }
         }
+        if (context.exitCode != 0 && context.webProbe.canRunInNativeWebView && !context.webProbe.requiresWindowsFallback &&
+            !context.isRegistryHelper && findings.none { it.actionType == RepairActionType.SWITCH_TRACK_WEBVIEW }
+        ) {
+            find("webview-available", DiagnosisSeverity.MEDIUM, "可改用内置轻运行舱",
+                "已找到可直接运行的网页入口，可以切换后重试。",
+                "切换到内置轻运行舱", RepairActionType.SWITCH_TRACK_WEBVIEW,
+                context.webProbe.entryRelativePath ?: "index.html")
+        }
         if (findings.isEmpty() && (earlyAbort || (regToolFailed && context.exitCode != 0))) {
             if (regToolCleanRun) {
                 return emptyList()
@@ -391,8 +444,8 @@ object CrashDoctorEngine {
         severity = DiagnosisSeverity.MEDIUM,
         titleZh = "内置着色器编译器无法解析游戏 HLSL 特效",
         explanationZh = "Wine 内置 d3dcompiler 编译游戏特效着色器失败，可能导致画面空白、贴图异常或退出。请前往「底座」组件清单下载安装「Microsoft DirectX 9.0c (D3DX9)」后重试，或在游戏详情页尝试切换渲染后端、在游戏自带配置工具中调整渲染/兼容模式；也可导出诊断包进一步排查。",
-        actionLabelZh = "导出诊断包",
-        actionType = RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE,
+        actionLabelZh = "查看 DirectX 9 组件",
+        actionType = RepairActionType.OPEN_RUNTIME_DX9,
         matchedEvidence = abbreviateMiddle(scrubSensitivePaths(line), 400),
     )
 

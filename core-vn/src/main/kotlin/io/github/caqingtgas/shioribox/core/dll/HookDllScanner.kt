@@ -1,6 +1,8 @@
 package io.github.caqingtgas.shioribox.core.dll
 
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
+import io.github.caqingtgas.shioribox.core.model.PeArchitecture
+import io.github.caqingtgas.shioribox.core.pe.PeInspector
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -20,20 +22,27 @@ object HookDllScanner {
         "rpcrt4", "sechost", "gdi32full", "win32u"
     ))
 
-    fun scanDirectory(gameDir: File): List<HookDllCandidate> = gameDir.listFiles().orEmpty()
+    @JvmOverloads
+    fun scanDirectory(gameDir: File, peArchitecture: PeArchitecture = PeArchitecture.UNKNOWN): List<HookDllCandidate> =
+        gameDir.listFiles().orEmpty()
         .asSequence()
         .filter { it.extension.equals("dll", ignoreCase = true) && Files.isRegularFile(it.toPath(), LinkOption.NOFOLLOW_LINKS) }
         .map { dll ->
             val name = normalize(dll.name)
             val blocked = isCore(name)
-            val safe = !blocked && name in SAFE_PROXY_WHITELIST
+            val dllArchitecture = PeInspector.inspect(dll).architecture
+            val mismatch = peArchitecture != PeArchitecture.UNKNOWN && peArchitecture != dllArchitecture
+            val safe = !blocked && !mismatch && name in SAFE_PROXY_WHITELIST
             HookDllCandidate(
                 dll.name, name, safe, blocked,
                 when {
                     blocked -> "与 Windows 核心系统库同名，已拦截覆盖。"
+                    mismatch && dllArchitecture == PeArchitecture.UNKNOWN -> "无法核对代理库架构，已停用自动覆盖。"
+                    mismatch -> "与主程序架构不匹配（$dllArchitecture / $peArchitecture），已停用自动覆盖。"
                     safe -> "命中常见代理 DLL 白名单，可启用同目录覆盖。"
                     else -> "不是已知代理 DLL，不自动覆盖。"
-                }
+                },
+                peArchitecture = dllArchitecture,
             )
         }
         .sortedWith(compareBy({ it.dllBaseName }, { it.fileName }))
@@ -56,8 +65,9 @@ object HookDllScanner {
             val name = normalize(key)
             val unstarred = name.removePrefix("*")
             val mode = input.split(',').joinToString(",") { it.trim().lowercase(Locale.ROOT) }
+            val managedDisable = mode == "d" && key.trim().lowercase(Locale.ROOT) in MANAGED_HELPERS
             if (DLL_NAME.matches(unstarred) && !isCore(name) && baseName(name) !in disabled &&
-                (mode.isEmpty() || MODE.matches(mode))
+                (mode.isEmpty() || MODE.matches(mode) || managedDisable)
             ) overrides[name] = mode
         }
         return overrides.entries.joinToString(";") { (name, value) -> "$name=$value" }
@@ -69,6 +79,7 @@ object HookDllScanner {
     }
 
     private fun baseName(name: String) = name.trimStart('*')
+    private val MANAGED_HELPERS = setOf("winedbg.exe", "winemenubuilder.exe", "conhost.exe")
     private fun normalize(name: String) = name.trim().lowercase(Locale.ROOT).removeSuffix(".dll")
     private val DLL_NAME = Regex("[a-z0-9_][a-z0-9_.+-]*")
     private val MODE = Regex("(?:n|native|b|builtin)(?:,(?:n|native|b|builtin))?")

@@ -65,6 +65,20 @@ object HotfixRulesVerifier {
         builtinBaselineVersion: Long = HotfixRulesConstants.BUILTIN_RULES_VERSION,
         publicKeySpkiBase64: String = HotfixRulesConstants.PINNED_P256_PUBLIC_KEY_SPKI_B64,
     ): RulesVerifyResult {
+        val signed = decodeSignedBundle(rawJsonBytes, signatureBase64, publicKeySpkiBase64)
+        if (signed !is RulesVerifyResult.Valid) return signed
+        val error = validateBundleSemantics(
+            signed.bundle, appVersionCode, currentActiveRulesVersion, blockedVersions, builtinBaselineVersion,
+        )
+        return if (error == null) signed else RulesVerifyResult.Rejected(error)
+    }
+
+    // The store needs the authenticated version even for retired or incompatible bundles.
+    internal fun decodeSignedBundle(
+        rawJsonBytes: ByteArray,
+        signatureBase64: String,
+        publicKeySpkiBase64: String,
+    ): RulesVerifyResult {
         if (rawJsonBytes.isEmpty() || rawJsonBytes.size > HotfixRulesConstants.MAX_BUNDLE_BYTES) {
             return RulesVerifyResult.Rejected(
                 "规则包大小超出允许范围（${rawJsonBytes.size} B，允许 1..${HotfixRulesConstants.MAX_BUNDLE_BYTES} B）",
@@ -78,18 +92,7 @@ object HotfixRulesVerifier {
         } catch (e: Exception) {
             return RulesVerifyResult.Rejected("规则包 JSON 解析失败：${e.message ?: e::class.simpleName}")
         }
-        val semanticError = validateBundleSemantics(
-            bundle = bundle,
-            appVersionCode = appVersionCode,
-            currentActiveRulesVersion = currentActiveRulesVersion,
-            blockedVersions = blockedVersions,
-            builtinBaselineVersion = builtinBaselineVersion,
-        )
-        return if (semanticError != null) {
-            RulesVerifyResult.Rejected(semanticError)
-        } else {
-            RulesVerifyResult.Valid(bundle)
-        }
+        return RulesVerifyResult.Valid(bundle)
     }
 
     fun validateBundleSemantics(
@@ -168,6 +171,13 @@ object HotfixRulesVerifier {
             if (policy.engineIds.any { it.isBlank() || hasControlChar(it) }) {
                 return "launchEnvPolicies[${policy.policyId}] engineIds 包含非法条目"
             }
+            val minVersion = policy.minAppVersionCode ?: 1
+            if (minVersion < 1 || (policy.maxAppVersionCode ?: Int.MAX_VALUE) < minVersion) {
+                return "launchEnvPolicies[${policy.policyId}] 应用版本区间无效"
+            }
+            if (policy.unsetEnv.any { it in policy.setEnv }) {
+                return "launchEnvPolicies[${policy.policyId}] 同一变量不能同时写入和清除"
+            }
             for ((key, value) in policy.setEnv) {
                 if (!isAllowedHotfixEnvMutation(key, value)) {
                     return "launchEnvPolicies[${policy.policyId}] 包含不允许的环境变量写入：$key"
@@ -235,13 +245,15 @@ object HotfixRulesVerifier {
             }
         if (!keyAllowed) return false
 
-        if (value == null) return true
+        if (value == null) return key != "WRAPPER_LOG_LEVEL"
         if (value.length > MAX_ENV_VALUE_LENGTH) return false
         if (hasControlChar(value)) return false
 
         if (key == "WRAPPER_LOG_LEVEL") {
             val tokens = value.split(',')
-            if (tokens.isEmpty() || tokens.any { it !in HotfixRulesConstants.VALID_WRAPPER_LOG_LEVEL_TOKENS }) {
+            if ("info" !in tokens || "error" !in tokens ||
+                tokens.any { it !in HotfixRulesConstants.VALID_WRAPPER_LOG_LEVEL_TOKENS }
+            ) {
                 return false
             }
         }
@@ -302,8 +314,23 @@ object HotfixRulesVerifier {
 
         val existingIsDx9 = existing?.type == RuntimeComponentType.DIRECTX9
         val overrideIsDx9 = override.type == RuntimeComponentType.DIRECTX9
-        if (existing != null && override.type != null && existingIsDx9 != overrideIsDx9) {
-            return "组件 ${override.id} 禁止在 DIRECTX9 与开源组件类型之间互相切换"
+        if (existing != null) {
+            if (override.type != null && override.type != existing.type) return "内置组件 ${override.id} 禁止修改类型"
+            if (override.requiredForMvp != null && override.requiredForMvp != existing.requiredForMvp) {
+                return "内置组件 ${override.id} 禁止修改必装属性"
+            }
+            if (existingIsDx9 && ((override.licenseSpdx != null && override.licenseSpdx != existing.licenseSpdx) ||
+                    (override.archiveFormat != null && override.archiveFormat != existing.archiveFormat))
+            ) {
+                return "DIRECTX9 组件禁止更改专有许可或封装类型"
+            }
+        } else if (overrideIsDx9) {
+            return "禁止新增专有 DIRECTX9 组件"
+        }
+        if (!existingIsDx9 && (override.licenseSpdx?.contains("proprietary", ignoreCase = true) == true ||
+                override.archiveFormat == "dx9-redist-exe")
+        ) {
+            return "开源组件 ${override.id} 禁止改为专有组件"
         }
         val isDirectX9 = existingIsDx9 || overrideIsDx9
 
@@ -324,10 +351,8 @@ object HotfixRulesVerifier {
                     ) {
                         return "DIRECTX9 组件 ${override.id} 的 URL 必须位于 $DIRECTX9_REQUIRED_URL_PREFIX"
                     }
-                } else {
-                    if ("microsoft.com" in url.lowercase(Locale.ROOT)) {
-                        return "非 DIRECTX9 组件 ${override.id} 禁止指向 microsoft.com：$url"
-                    }
+                } else if (uri.host.lowercase(Locale.ROOT) !in HotfixRulesConstants.TRUSTED_COMPONENT_HOSTS) {
+                    return "组件 ${override.id} 下载域名不在受信任清单中：${uri.host}"
                 }
             }
         }
@@ -400,6 +425,7 @@ object HotfixRulesVerifier {
         if (url.any { it.isWhitespace() || Character.isISOControl(it) }) return null
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) return null
+        if (uri.port !in listOf(-1, 443) || uri.rawFragment != null) return null
         return uri
     }
 

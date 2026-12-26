@@ -4,19 +4,19 @@ import io.github.caqingtgas.shioribox.core.model.AdrenoGeneration
 import io.github.caqingtgas.shioribox.core.model.EngineMatch
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.LaunchPreset
+import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
+import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
-import java.util.Locale
 
 object AdrenoPresetRouter {
     private val gpuModel = Regex("""\bAdreno\s*(?:(?:\(\s*TM\s*\)|™)\s*)?[- ]?([678]\d{2})(?=\D|$)""", RegexOption.IGNORE_CASE)
-    private val CHROMIUM_ENGINE_IDS = setOf("tyrano", "rpg-maker-mv", "rpg-maker-mz")
 
     fun detectAdrenoGeneration(gpuRenderer: String?): AdrenoGeneration {
         val model = gpuRenderer?.let { gpuModel.find(it)?.groupValues?.get(1)?.toIntOrNull() }
@@ -37,10 +37,10 @@ object AdrenoPresetRouter {
         gpuRenderer: String?,
         localeOverride: GameLocale? = null,
         hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
+        webProbe: WebGameProbeResult = WebGameProbeResult(),
     ): LaunchPreset {
         val gpu = detectAdrenoGeneration(gpuRenderer)
-        val isChromiumEngine = engine.engineId.lowercase(Locale.ROOT) in CHROMIUM_ENGINE_IDS ||
-            hotfixRules?.chromiumEngineIds.orEmpty().any { it.trim().equals(engine.engineId, ignoreCase = true) }
+        val isChromiumEngine = EngineFingerprinter.isChromiumEngineId(engine.engineId, hotfixRules)
         val modern64 = pe.architecture in setOf(PeArchitecture.X86_64, PeArchitecture.ARM64) &&
             engine.engineId in setOf("unity", "unreal")
         val usesDirect3d = pe.usesDirect3d9 || pe.usesDirect3d11 || pe.requiresD3dx9 ||
@@ -52,8 +52,9 @@ object AdrenoPresetRouter {
             gpu == AdrenoGeneration.ADRENO_6XX ||
                 (pe.architecture == PeArchitecture.X86_32 && !pe.usesDirect3d11)
             )
+        val hasD3d9 = pe.usesDirect3d9 || pe.requiresD3dx9
         val renderer = when {
-            preferDxvkSarek && gpu != AdrenoGeneration.OTHER_GPU -> RendererBackend.DXVK_SAREK
+            preferDxvkSarek && (hasD3d9 || gpu != AdrenoGeneration.OTHER_GPU) -> RendererBackend.DXVK_SAREK
             preferDxvk && gpu != AdrenoGeneration.OTHER_GPU -> RendererBackend.DXVK_MODERN
             legacyDraw -> RendererBackend.CNC_DDRAW
             else -> RendererBackend.WINED3D
@@ -68,6 +69,7 @@ object AdrenoPresetRouter {
             WineRuntimeMode.WOW64_BOX64
         }
         var preset = LaunchPreset(
+            launchTrack = if (webProbe.canRunInNativeWebView) LaunchTrack.NATIVE_WEBVIEW else LaunchTrack.WINDOWS_WINE,
             wineRuntime = wineRuntime,
             renderer = renderer,
             vulkanDriver = driver,
@@ -78,11 +80,11 @@ object AdrenoPresetRouter {
             virtualDesktop = engine.engineId.equals("unity", ignoreCase = true) ||
                 wineRuntime == WineRuntimeMode.ARM64EC_FEX,
             notesZh = buildList {
+                webProbe.fallbackReasonZh?.let(::add)
                 if (gpu == AdrenoGeneration.ADRENO_710_720_732) add("此型号默认使用设备原生 Vulkan 驱动。")
-                if (preferDxvk && gpu == AdrenoGeneration.OTHER_GPU) add("未识别到支持的 Adreno 型号，默认使用 WineD3D。")
+                if (preferDxvk && renderer == RendererBackend.WINED3D) add("未识别到支持的 Adreno 型号，默认使用 WineD3D。")
             }
         )
-        val hasD3d9 = pe.usesDirect3d9 || pe.requiresD3dx9
         for (rule in hotfixRules?.presetRules.orEmpty()) {
             val engineMatches = rule.engineIds.isEmpty() ||
                 rule.engineIds.any { it.equals(engine.engineId, ignoreCase = true) }

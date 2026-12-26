@@ -163,6 +163,8 @@ object PeInspector {
             }
 
             val imports = directory(1)?.let { readImports(source, map, it) }.orEmpty()
+            val delayed = directory(13)?.let { readImports(source, map, it, delayImageBase = imageBase) }.orEmpty()
+            val dependencies = imports + delayed
             val isDotNet = directory(14)?.let { clr ->
                 checkPe(clr.size >= CLR_HEADER_SIZE, "truncated CLR header")
                 val cb = source.read(clr.offset, 4).u32(0)
@@ -174,11 +176,12 @@ object PeInspector {
                 architecture = arch,
                 isDotNet = isDotNet,
                 importedDlls = imports,
-                requiresVcRedist = imports.any { it.startsWith("msvcp") || it.startsWith("vcruntime") || it.startsWith("msvcr") },
-                requiresD3dx9 = imports.any { it.startsWith("d3dx9_") },
-                usesDirectDraw = "ddraw.dll" in imports,
-                usesDirect3d9 = "d3d9.dll" in imports,
-                usesDirect3d11 = "d3d11.dll" in imports,
+                delayImportedDlls = delayed,
+                requiresVcRedist = dependencies.any { it.startsWith("msvcp") || it.startsWith("vcruntime") || it.startsWith("msvcr") },
+                requiresD3dx9 = dependencies.any { it.startsWith("d3dx9_") },
+                usesDirectDraw = "ddraw.dll" in dependencies,
+                usesDirect3d9 = "d3d9.dll" in dependencies,
+                usesDirect3d11 = "d3d11.dll" in dependencies,
                 isPacked = detectedPacked,
                 entryPointVa = verifiedEntryPointVa,
             )
@@ -187,17 +190,31 @@ object PeInspector {
         }
     }
 
-    private fun readImports(source: Source, map: RvaMap, table: Directory): List<String> {
+    private fun readImports(source: Source, map: RvaMap, table: Directory, delayImageBase: Long? = null): List<String> {
         val names = linkedSetOf<String>()
         val byRva = mutableMapOf<Long, String>()
-        val descriptorCount = minOf(table.size / 20, MAX_IMPORTS.toLong() + 1).toInt()
+        val stride = if (delayImageBase == null) 20 else 32
+        val descriptorCount = minOf(table.size / stride, MAX_IMPORTS.toLong() + 1).toInt()
         // One bounded read even for a malformed Directory.Size advertising gigabytes.
-        val descriptors = source.read(table.offset, descriptorCount * 20)
+        val descriptors = source.read(table.offset, descriptorCount * stride)
         for (i in 0 until descriptorCount) {
-            val p = i * 20
-            if ((0 until 5).all { descriptors.u32(p + it * 4) == 0L }) return names.toList()
+            val p = i * stride
+            if ((0 until stride step 4).all { descriptors.u32(p + it) == 0L }) return names.toList()
             checkPe(i < MAX_IMPORTS, "import descriptor limit exceeded")
-            val nameRva = descriptors.u32(p + 12)
+            val nameRva = if (delayImageBase == null) {
+                descriptors.u32(p + 12)
+            } else {
+                // ImgDelayDescr uses DWORDs even in PE32+. Old descriptors contain a VA.
+                val name = descriptors.u32(p + 4)
+                when (descriptors.u32(p)) {
+                    1L -> name
+                    0L -> {
+                        checkPe(delayImageBase in 0 until name, "invalid delay import name VA")
+                        name - delayImageBase
+                    }
+                    else -> malformed("unsupported delay import attributes")
+                }
+            }
             checkPe(nameRva != 0L, "import descriptor has no DLL name")
             names.add(byRva.getOrPut(nameRva) {
                 val span = map.span(nameRva)

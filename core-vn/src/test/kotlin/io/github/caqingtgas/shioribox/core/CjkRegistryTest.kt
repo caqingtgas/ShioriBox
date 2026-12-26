@@ -103,14 +103,18 @@ class CjkRegistryTest {
             val working = CjkProfileGenerator.buildUserRegPatches(locale)
             val system = CjkProfileGenerator.buildSystemRegPatches(locale)
             assertTrue(CjkProfileGenerator.buildFontReplacements(locale).size >= 38)
-            for (alias in listOf("ＭＳ Ｐゴシック", "MS UI Gothic", "UD Digi KyoKasho N-R", "Microsoft YaHei UI", "PMingLiU", "微軟正黑體")) {
-                assertEquals(locale.notoFamily, CjkProfileGenerator.buildFontReplacements(locale)[alias])
-            }
+            val replacements = CjkProfileGenerator.buildFontReplacements(locale)
+            assertEquals(locale.notoFamily, replacements["MS Shell Dlg"])
+            assertEquals("BIZ UDPGothic", replacements["ＭＳ Ｐゴシック"])
+            assertEquals("BIZ UDPGothic", replacements["MS UI Gothic"])
+            assertEquals("Noto Sans CJK SC", replacements["Microsoft YaHei UI"])
+            assertEquals("Noto Serif CJK TC", replacements["PMingLiU"])
+            assertEquals("Noto Sans CJK TC", replacements["微軟正黑體"])
             userReg = WineRegistryPatcher.patchContent(userReg, working)
             systemReg = WineRegistryPatcher.patchContent(systemReg, system)
             assertTrue(keep in userReg)
             assertTrue("\"Codepages\"=\"${locale.codePage},${locale.oemCodePage}\"" in userReg)
-            assertTrue("\"Meiryo\"=\"${locale.notoFamily}\"" in userReg)
+            assertTrue("\"Meiryo\"=\"Noto Sans CJK JP\"" in userReg)
             assertTrue("\"Noto Sans CJK JP (TrueType)\"=\"NotoSansCJK-Regular.ttc\"" in systemReg)
             val link = systemReg.lineSequence().single { it.startsWith("\"Tahoma\"=hex(7):") }.substringAfter(':')
             val decoded = link.split(',').map { it.toInt(16).toByte() }.toByteArray().toString(Charsets.UTF_16LE)
@@ -122,6 +126,59 @@ class CjkRegistryTest {
         assertEquals(GameLocale.JA_JP, CjkProfileGenerator.resolveEffectiveLocale(GameLocale.AUTO, GameLocale.JA_JP))
         assertEquals(GameLocale.ZH_CN, CjkProfileGenerator.resolveEffectiveLocale(GameLocale.AUTO))
         assertEquals(setOf("ja_JP.UTF-8"), CjkProfileGenerator.buildLocaleEnvVars(GameLocale.JA_JP).values.toSet())
+    }
+
+    @Test
+    fun registersNineteenFacesWithIndependentWindowsAndCharsetAliases() {
+        val system = CjkProfileGenerator.buildSystemRegPatches(GameLocale.ZH_CN)
+        val fonts = system.filter { it.section.endsWith("\\Fonts") }.associate { it.name to it.value }
+        assertEquals(19, fonts.size)
+        assertEquals(CjkProfileGenerator.OPEN_SOURCE_FONT_FILES.values.toSet(), fonts.values.toSet())
+        for (region in listOf("SC", "TC", "JP", "HK", "KR")) {
+            assertEquals("NotoSansCJK-Regular.ttc", fonts["Noto Sans CJK $region (TrueType)"])
+            assertEquals("NotoSansCJK-Regular.ttc", fonts["Noto Sans Mono CJK $region (TrueType)"])
+            assertEquals("NotoSerifCJK-Regular.ttc", fonts["Noto Serif CJK $region (TrueType)"])
+        }
+        val substitutes = system.filter { it.section.endsWith("\\FontSubstitutes") }.associate { it.name to it.value }
+        assertEquals("BIZ UDGothic,128", substitutes["MS Gothic,128"])
+        assertEquals("BIZ UDPGothic", substitutes["MS PGothic"])
+        assertEquals("BIZ UDMincho", substitutes["MS Mincho"])
+        assertEquals("BIZ UDPMincho", substitutes["MS PMincho"])
+        assertEquals("Noto Sans Mono CJK SC,134", substitutes["MS Gothic,134"])
+        assertEquals("Noto Serif CJK SC,134", substitutes["SimSun,134"])
+        assertEquals("Noto Serif CJK TC,136", substitutes["MingLiU,136"])
+        assertEquals("Noto Sans CJK TC,136", substitutes["Microsoft JhengHei,136"])
+        assertTrue(system.any { it.name == "BIZ UDGothic" && it.type == RegValueType.MULTI_SZ &&
+            it.value.contains("Noto Sans Mono CJK SC") })
+        assertTrue(CjkProfileGenerator.isForbiddenProprietaryFont("./USR/share/fonts/truetype/ms/Other.TTF"))
+        assertTrue(CjkProfileGenerator.isForbiddenProprietaryFont("windows\\Fonts\\SimSun.ttc"))
+        for (name in fonts.values) assertFalse(CjkProfileGenerator.isForbiddenProprietaryFont(name))
+    }
+
+    @Test
+    fun binaryRegistryValuesRoundTripAndRejectMalformedBytes() {
+        fun patch(value: String) = listOf(WineRegistryEntry("Software\\Test", "Blob", value, RegValueType.BINARY))
+        val first = WineRegistryPatcher.patchContent("", patch("hex:00,AF, ff"))
+        assertTrue("\"Blob\"=hex:00,af,ff" in first)
+        assertEquals(first, WineRegistryPatcher.patchContent(first, patch("00afff")))
+        for (bad in listOf("GG", "0", "ff,,00", "ff\n\"Key\"=dword:0")) {
+            assertThrows(IllegalArgumentException::class.java) { WineRegistryPatcher.patchContent(first, patch(bad)) }
+        }
+    }
+
+    @Test
+    fun fontconfigSeparatesSerifMonoAndExplicitWindowsNames() {
+        val text = FontConfigGenerator.generateFontsConf("/fonts", listOf("/system/fonts/", "/system/fonts/extra"),
+            "/cache", GameLocale.ZH_TW)
+        assertFalse("/system/fonts" in text)
+        fun firstFamily(alias: String) = text.substringAfter("<family>$alias</family>")
+            .substringAfter("<prefer>").substringAfter("<family>").substringBefore("</family>")
+        assertEquals("Noto Sans CJK TC", firstFamily("sans-serif"))
+        assertEquals("Noto Serif CJK TC", firstFamily("serif"))
+        assertEquals("Noto Sans Mono CJK TC", firstFamily("monospace"))
+        assertEquals("BIZ UDGothic", firstFamily("MS Gothic"))
+        assertEquals("BIZ UDPMincho", firstFamily("MS PMincho"))
+        assertEquals("Noto Sans CJK SC", firstFamily("Microsoft YaHei"))
     }
 
     @Test
