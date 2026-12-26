@@ -158,6 +158,7 @@ data class VnSessionOutcome(
     val effectivePrefixDir: File? = null,
     val presentationMetricsSummary: String? = null,
     val audioMetricsSummary: String? = null,
+    val userStopped: Boolean = false,
 )
 
 data class TouchGestureConfig(
