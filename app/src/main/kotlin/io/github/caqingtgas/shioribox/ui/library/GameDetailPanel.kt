@@ -49,6 +49,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
@@ -110,11 +111,20 @@ fun GameDetailPanel(
     val hasWindowsExe = remember(game.executableName) {
         game.executableName.endsWith(".exe", ignoreCase = true)
     }
-    val usesWebTrack = remember(game.launchTrack, game.executableName, webProbe.canRunInNativeWebView) {
-        when (game.parsedLaunchTrack()) {
-            LaunchTrack.NATIVE_WEBVIEW -> true
-            LaunchTrack.WINDOWS_WINE -> false
-            LaunchTrack.AUTO -> game.isWebEntry() || webProbe.canRunInNativeWebView
+    val usesWebTrack = remember(
+        game.launchTrack,
+        game.launchTrackSource,
+        game.executableName,
+        webProbe.canRunInNativeWebView,
+    ) {
+        if (game.parsedLaunchTrackSource() == ConfigValueSource.AUTO || game.parsedLaunchTrack() == LaunchTrack.AUTO) {
+            webProbe.canRunInNativeWebView || (!hasWindowsExe && game.isWebEntry() && webProbe.fallbackReasonZh == null)
+        } else {
+            when (game.parsedLaunchTrack()) {
+                LaunchTrack.NATIVE_WEBVIEW -> webProbe.canRunInNativeWebView || (!hasWindowsExe && webProbe.fallbackReasonZh == null)
+                LaunchTrack.WINDOWS_WINE -> false
+                LaunchTrack.AUTO -> webProbe.canRunInNativeWebView
+            }
         }
     }
     val canLaunchNow = usesWebTrack || runtimeStatus.isReadyToLaunch

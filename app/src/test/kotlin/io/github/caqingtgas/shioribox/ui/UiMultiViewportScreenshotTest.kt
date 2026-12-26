@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -437,6 +438,164 @@ class UiMultiViewportScreenshotTest {
     }
 
     // -------------------------------------------------------------------------
+    // 13–18: Wave E-FIX-2 补齐关键多视口真图（总计 18 张全覆盖）
+    // -------------------------------------------------------------------------
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-xxhdpi")
+    fun capture13_phone360dp_runtimeLight() {
+        composeRule.setContent {
+            PhoneShell(themeMode = ThemeMode.LIGHT, currentTab = TopDestination.RUNTIME) {
+                RuntimeScreen(
+                    status = sampleRuntimeStatus(outdatedIds = setOf("vulkan-wrapper")),
+                    progress = null,
+                    batchProgress = null,
+                    catalog = RuntimeCatalog.defaultComponents(),
+                    gpuRenderer = "Adreno (TM) 740",
+                    onInstallPrimaryEngine = {},
+                    onInstallBackupWow64 = {},
+                    onUpgradeOutdated = {},
+                    onCancelDownload = {},
+                    onInstallSingleOnline = {},
+                    onReinitializePrefix = {},
+                    onImportLocalPack = {},
+                    onOpenOfficialVcRedist = {},
+                    onClearUserDirectX9 = {},
+                    isBusy = false,
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        assertZeroFrontScreenJargon()
+        saveScreenshot("13_phone_360dp_runtime_light.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-xxhdpi")
+    fun capture14_phone360dp_settingsLightDiagExpanded() {
+        val groups = sampleWorkGroups()
+        composeRule.setContent {
+            PhoneShell(themeMode = ThemeMode.LIGHT, currentTab = TopDestination.SETTINGS) {
+                SampleSettingsScreen(
+                    themeMode = ThemeMode.LIGHT,
+                    workGroups = groups,
+                    linkedSelectedWorkTitle = groups.first().title,
+                    telemetryConfig = samplePairedTelemetryConfig(),
+                    telemetryQueueStatus = sampleTelemetryQueueStatus(),
+                    initialDiagnosticsExpanded = true,
+                    listState = LazyListState(firstVisibleItemIndex = 4),
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        assertZeroFrontScreenJargon()
+        saveScreenshot("14_phone_360dp_settings_light_diag_expanded.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-xxhdpi")
+    fun capture15_phone360dp_settingsDarkDiagExpanded() {
+        val groups = sampleWorkGroups()
+        composeRule.setContent {
+            PhoneShell(themeMode = ThemeMode.DARK, currentTab = TopDestination.SETTINGS) {
+                SampleSettingsScreen(
+                    themeMode = ThemeMode.DARK,
+                    workGroups = groups,
+                    linkedSelectedWorkTitle = null,
+                    telemetryConfig = samplePairedTelemetryConfig(),
+                    telemetryQueueStatus = sampleTelemetryQueueStatus(),
+                    initialDiagnosticsExpanded = true,
+                    listState = LazyListState(firstVisibleItemIndex = 4),
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        assertZeroFrontScreenJargon()
+        saveScreenshot("15_phone_360dp_settings_dark_diag_expanded.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w800dp-h1280dp-xhdpi")
+    fun capture16_tabletPortrait800x1280_libraryLight() {
+        val groups = sampleWorkGroups()
+        composeRule.setContent {
+            TabletShell(themeMode = ThemeMode.LIGHT, currentTab = TopDestination.LIBRARY) {
+                LibraryScreen(
+                    workGroups = groups,
+                    selectedGroupDirPath = null,
+                    fastStorageStates = sampleFastStates(groups),
+                    runtimeReady = true,
+                    isExpandedWidth = false,
+                    isMediumWidth = true,
+                    availableUpdate = sampleUpdateManifest(),
+                    onSelectGroup = {},
+                    onLaunchGame = {},
+                    onImportDirectory = {},
+                    onGoToRuntime = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        assertZeroFrontScreenJargon()
+        saveScreenshot("16_tablet_portrait_800x1280_library_light.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w800dp-h1280dp-xhdpi")
+    fun capture17_tabletPortrait800x1280_drawerDark() {
+        val groups = sampleWorkGroups()
+        val fastStates = sampleFastStates(groups)
+        val selected = groups.first()
+        composeRule.setContent {
+            Box(modifier = Modifier.fillMaxSize()) {
+                TabletShell(themeMode = ThemeMode.DARK, currentTab = TopDestination.LIBRARY) {
+                    LibraryScreen(
+                        workGroups = groups,
+                        selectedGroupDirPath = selected.gameDirPath,
+                        fastStorageStates = fastStates,
+                        runtimeReady = true,
+                        isExpandedWidth = false,
+                        isMediumWidth = true,
+                        onSelectGroup = {},
+                        onLaunchGame = {},
+                        onImportDirectory = {},
+                        onGoToRuntime = {},
+                    )
+                }
+                ShioriBoxTheme(themeMode = ThemeMode.DARK) {
+                    TabletPortraitDetailDrawer(
+                        visible = true,
+                        onDismiss = {},
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        SampleDetailPanel(
+                            group = selected,
+                            fastState = fastStates[FastGameStorageManager.normalizeExternalPath(selected.gameDirPath)],
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        assertZeroFrontScreenJargon()
+        saveScreenshot("17_tablet_portrait_800x1280_drawer_dark.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w1280dp-h800dp-xhdpi")
+    fun capture18_tabletLandscape1280x800_settingsLight() {
+        composeRule.setContent {
+            TabletShell(themeMode = ThemeMode.LIGHT, currentTab = TopDestination.SETTINGS) {
+                SampleSettingsScreen(themeMode = ThemeMode.LIGHT)
+            }
+        }
+        composeRule.waitForIdle()
+        assertZeroFrontScreenJargon()
+        saveScreenshot("18_tablet_landscape_1280x800_settings_light.png")
+    }
+
+    // -------------------------------------------------------------------------
     // Shared test shells, fixtures & assertions
     // -------------------------------------------------------------------------
 
@@ -561,6 +720,7 @@ class UiMultiViewportScreenshotTest {
     private fun SampleDetailPanel(
         group: GameWorkGroup,
         fastState: FastGameStorageState?,
+        modifier: Modifier = Modifier,
     ) {
         GameDetailPanel(
             group = group,
@@ -589,11 +749,20 @@ class UiMultiViewportScreenshotTest {
             onDeleteVariant = {},
             onDeleteGroup = { _, _ -> },
             onGoToRuntime = {},
+            modifier = modifier,
         )
     }
 
     @Composable
-    private fun SampleSettingsScreen(themeMode: ThemeMode) {
+    private fun SampleSettingsScreen(
+        themeMode: ThemeMode,
+        workGroups: List<GameWorkGroup> = emptyList(),
+        linkedSelectedWorkTitle: String? = null,
+        telemetryConfig: TelemetryConfig = TelemetryConfig(),
+        telemetryQueueStatus: TelemetryQueueStatus = TelemetryQueueStatus(),
+        initialDiagnosticsExpanded: Boolean = false,
+        listState: LazyListState = LazyListState(),
+    ) {
         SettingsScreen(
             settings = UserSettings(
                 themeMode = themeMode,
@@ -609,11 +778,15 @@ class UiMultiViewportScreenshotTest {
                     autoFitActiveWindow = true,
                 ),
                 showCapsuleOnLaunch = true,
-                verboseDiagnostics = false,
+                verboseDiagnostics = telemetryConfig.isActive,
                 autoCheckUpdates = true,
             ),
             logFileCount = 6,
             logTotalBytes = 1_480_000L,
+            diagnosticWorkGroups = workGroups,
+            selectedDiagnosticGameId = null,
+            linkedSelectedWorkTitle = linkedSelectedWorkTitle,
+            onSelectDiagnosticGameId = {},
             onThemeModeChange = {},
             onGestureConfigChange = {},
             onShowCapsuleChange = {},
@@ -621,8 +794,10 @@ class UiMultiViewportScreenshotTest {
             onExportDiagnosticBundle = {},
             onClearDiagnosticLogs = {},
             onResetWarmContainer = {},
-            telemetryConfig = TelemetryConfig(),
-            telemetryQueueStatus = TelemetryQueueStatus(),
+            telemetryConfig = telemetryConfig,
+            telemetryQueueStatus = telemetryQueueStatus,
+            initialDiagnosticsExpanded = initialDiagnosticsExpanded,
+            listState = listState,
         )
     }
 
@@ -784,10 +959,12 @@ class UiMultiViewportScreenshotTest {
         )
     }
 
-    private fun sampleRuntimeStatus(): RuntimeInstallStatus = RuntimeInstallStatus(
-        isReadyToLaunch = true,
-        installedIds = RuntimeCatalog.REQUIRED_BASE_IDS + RuntimeCatalog.ARM64EC_STACK_IDS + setOf("turnip"),
-        missingRequiredIds = emptyList(),
+    private fun sampleRuntimeStatus(
+        outdatedIds: Set<String> = emptySet(),
+    ): RuntimeInstallStatus = RuntimeInstallStatus(
+        isReadyToLaunch = (RuntimeCatalog.REQUIRED_BASE_IDS - outdatedIds).containsAll(RuntimeCatalog.REQUIRED_BASE_IDS),
+        installedIds = (RuntimeCatalog.REQUIRED_BASE_IDS + RuntimeCatalog.ARM64EC_STACK_IDS + setOf("turnip")) - outdatedIds,
+        missingRequiredIds = RuntimeCatalog.REQUIRED_BASE_IDS.filter { it in outdatedIds },
         imageFsVersion = "imagefs-v2",
         wineBinaryPath = "/data/files/runtimes/proton-arm64ec/bin/wine",
         box64BinaryPath = null,
@@ -800,10 +977,28 @@ class UiMultiViewportScreenshotTest {
         dxvkModernInstalled = false,
         hasArm64EcStack = true,
         hasWow64Stack = false,
-        turnipInstalled = true,
+        turnipInstalled = "turnip" !in outdatedIds,
         turnipLibraryName = "vulkan.ad07xx.so",
         openSourceFontsReady = true,
         lavRegisteredArchs = setOf("arm64ec"),
+        outdatedIds = outdatedIds,
+    )
+
+    private fun samplePairedTelemetryConfig(): TelemetryConfig = TelemetryConfig(
+        enabled = true,
+        endpointUrl = "https://diag.shioribox.example/inbox",
+        bearerToken = "shiori_live_token_987654",
+        pairingGeneration = 3L,
+        pairedAtEpochMs = 1_760_000_000_000L,
+    )
+
+    private fun sampleTelemetryQueueStatus(): TelemetryQueueStatus = TelemetryQueueStatus(
+        pendingCount = 2,
+        pendingBytes = 3_420_000L,
+        isUploading = false,
+        lastUploadStatus = "上次上传成功（2 份）",
+        lastUploadEpochMs = 1_760_000_000_000L,
+        authenticationErrorCode = null,
     )
 
     private fun sampleUpdateManifest(): ReleaseManifest = ReleaseManifest(

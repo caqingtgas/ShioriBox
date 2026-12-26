@@ -38,6 +38,7 @@ import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
 import io.github.caqingtgas.shioribox.runtime.WarmServerResetResult
+import io.github.caqingtgas.shioribox.ui.game.findRunnableWindowsExecutable
 import io.github.caqingtgas.shioribox.ui.theme.ThemeMode
 import io.github.caqingtgas.shioribox.update.ReleaseManifest
 import io.github.caqingtgas.shioribox.update.UpdateCheckResult
@@ -61,6 +62,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 data class ExecutableCandidate(
     val file: File,
@@ -74,10 +76,19 @@ data class PendingImportChoice(
     val allCandidates: List<ExecutableCandidate>,
 )
 
+enum class SaveSourceKind {
+    FAST_INTERNAL,
+    EXTERNAL_DIR,
+    CORRUPT_FAST_COPY,
+    UNAVAILABLE,
+}
+
 data class SaveDialogState(
     val game: GameEntryEntity,
     val locations: List<SaveLocationSummary>,
     val isBusy: Boolean = false,
+    val sourceKind: SaveSourceKind = SaveSourceKind.EXTERNAL_DIR,
+    val sourceErrorZh: String? = null,
 )
 
 data class RuntimeBatchProgress(
@@ -159,6 +170,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val fastStorageStates: StateFlow<Map<String, FastGameStorageState>> = app.fastGameStorageManager.states
 
     private val fastImportJobs = ConcurrentHashMap<String, Job>()
+    private val pendingLargeSaveExportGroup = AtomicReference<GameWorkGroup?>(null)
 
     val telemetryConfig: StateFlow<TelemetryConfig> = preferences.telemetryConfig
     val telemetryQueueStatus: StateFlow<TelemetryQueueStatus> = app.telemetryCoordinator.queueStatus
@@ -208,10 +220,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var updateDownloadJob: Job? = null
     @Volatile
     private var activeDownloadTarget: Pair<Int, String>? = null
+    private val updateDownloadGen = MonotonicDownloadGeneration()
     private val updateCheckBusy = AtomicBoolean(false)
 
     private val _selectedGroupDirPath = MutableStateFlow<String?>(null)
     val selectedGroupDirPath: StateFlow<String?> = _selectedGroupDirPath.asStateFlow()
+
+    private val _diagnosticTargetGameId = MutableStateFlow<String?>(null)
+    val diagnosticTargetGameId: StateFlow<String?> = _diagnosticTargetGameId.asStateFlow()
 
     private val _selectedGroupWebProbe = MutableStateFlow(WebGameProbeResult())
     val selectedGroupWebProbe: StateFlow<WebGameProbeResult> = _selectedGroupWebProbe.asStateFlow()
@@ -427,32 +443,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun exportLargeSavesAndRelease(group: GameWorkGroup) {
+    fun prepareLargeSaveExport(group: GameWorkGroup): String? {
+        if (app.launchOrchestrator.isSessionActive()) {
+            _messages.tryEmit("当前有作品正在运行，请先退出后再导出释放")
+            return null
+        }
+        if (app.fastGameStorageManager.isBusyForDir(group.gameDirPath)) {
+            _messages.tryEmit("《${group.title}》正在处理高速空间，请稍候")
+            return null
+        }
+        pendingLargeSaveExportGroup.set(group)
+        val safeName = group.title.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "_").take(32).ifBlank { "shioribox" }
+        return "${safeName}_large_saves_${System.currentTimeMillis()}.zip"
+    }
+
+    fun cancelPendingLargeSaveExport(emitNotice: Boolean = true) {
+        val cancelled = pendingLargeSaveExportGroup.getAndSet(null)
+        if (cancelled != null && emitNotice) {
+            _messages.tryEmit("已取消导出《${cancelled.title}》大存档，高速副本已原样保留")
+        }
+    }
+
+    fun completeLargeSaveExportAndRelease(destinationUri: Uri) {
+        val group = pendingLargeSaveExportGroup.getAndSet(null) ?: return
         if (app.launchOrchestrator.isSessionActive()) {
             _messages.tryEmit("当前有作品正在运行，请先退出后再导出释放")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val exportsDir = File(app.filesDir, "exports").apply { mkdirs() }
-            val safeName = group.title.replace(Regex("[^a-zA-Z0-9\\u4e00-\\u9fa5_-]"), "_").take(32)
-            val exportZip = File(exportsDir, "${safeName}_large_saves_${System.currentTimeMillis()}.zip")
-            val res = app.fastGameStorageManager.exportLargeSavesAndRelease(
-                externalDirPath = group.gameDirPath,
-                exportZip = exportZip,
-                sessionActiveCheck = { app.launchOrchestrator.isSessionActive() },
-                deleteRunner = { deleteAction ->
-                    app.launchOrchestrator.withMaintenanceLock("FAST_STORAGE_EXPORT_RELEASE") {
-                        deleteAction()
-                    }
+            val outcome = executeLargeSaveExportAndRelease(
+                exportLargeSaves = {
+                    app.fastGameStorageManager.exportLargeSavesToStream(
+                        externalDirPath = group.gameDirPath,
+                        outputStreamProvider = {
+                            runCatching { app.contentResolver.openOutputStream(destinationUri, "wt") }.getOrNull()
+                                ?: app.contentResolver.openOutputStream(destinationUri)
+                                ?: error("无法写入所选导出位置")
+                        },
+                        verifyStreamProvider = {
+                            app.contentResolver.openInputStream(destinationUri)
+                                ?: error("无法回读校验已导出的 ZIP 文件")
+                        },
+                        sessionActiveCheck = { app.launchOrchestrator.isSessionActive() },
+                    )
+                },
+                releaseFastCopy = { verifiedExport ->
+                    app.fastGameStorageManager.releaseFastCopy(
+                        externalDirPath = group.gameDirPath,
+                        verifiedExport = verifiedExport,
+                        sessionActiveCheck = { app.launchOrchestrator.isSessionActive() },
+                        deleteRunner = { deleteAction ->
+                            app.launchOrchestrator.withMaintenanceLock("FAST_STORAGE_EXPORT_RELEASE") {
+                                deleteAction()
+                            }
+                        },
+                    )
                 },
             )
-            res.onSuccess { sync ->
-                _messages.tryEmit("已导出 ${sync.exportedLargeFiles.size} 个大存档并释放高速空间")
-                _shareFileEvents.tryEmit(exportZip to "application/zip")
-            }.onFailure { err ->
-                runCatching { exportZip.delete() }
-                _messages.tryEmit("导出释放失败：${err.message ?: "高速副本已保留"}")
-            }
+            _messages.tryEmit(outcome.userMessageZh)
         }
     }
 
@@ -525,6 +573,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectWorkGroup(gameDirPath: String?) {
         _selectedGroupDirPath.value = gameDirPath
+    }
+
+    fun selectDiagnosticTargetGame(gameId: String?) {
+        _diagnosticTargetGameId.value = gameId
     }
 
     fun switchActiveVariant(gameDirPath: String, entryId: String) {
@@ -680,12 +732,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun rescanGame(entity: GameEntryEntity) {
         viewModelScope.launch {
-            val updated = repository.rescanGame(entity)
+            val rescanResult = runCatching { repository.rescanGame(entity) }
+            val err = rescanResult.exceptionOrNull()
+            if (err is CancellationException) throw err
+            if (err != null) {
+                refreshWebProbeFor(entity)
+                val runnableExe = withContext(Dispatchers.IO) {
+                    findRunnableWindowsExecutable(File(entity.gameDirPath))
+                }
+                val reason = err.message?.takeIf { it.isNotBlank() } ?: "目录入口或运行环境发生变化"
+                if (runnableExe != null) {
+                    _messages.tryEmit("重新扫描提示：$reason；目录内存在「${runnableExe.name}」，可点击「添加程序」切回 Windows 兼容层")
+                } else {
+                    _messages.tryEmit("重新扫描失败：$reason")
+                }
+                return@launch
+            }
+            val updated = rescanResult.getOrNull()
             if (updated != null) {
                 refreshWebProbeFor(updated)
                 _messages.tryEmit("已重新识别《${updated.title}》")
             } else {
-                _messages.tryEmit("原目录或启动文件不存在，无法重新扫描")
+                val runnableExe = withContext(Dispatchers.IO) {
+                    findRunnableWindowsExecutable(File(entity.gameDirPath))
+                }
+                if (runnableExe != null) {
+                    _messages.tryEmit("原启动文件已变化；目录内存在「${runnableExe.name}」，可点击「添加程序」导入并切回 Windows 兼容层")
+                } else {
+                    _messages.tryEmit("原目录或启动文件不存在，无法重新扫描")
+                }
             }
         }
     }
@@ -767,14 +842,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         installEngineStackOnline(WineRuntimeMode.WOW64_BOX64)
     }
 
+    fun upgradeOutdatedComponentsOnline() {
+        installBatchOnline(labelZh = "运行组件升级") {
+            val status = runtimeManager.getStatus()
+            val effectiveCatalog = RuntimeCatalog.effectiveComponents(hotfixRulesState.value.activeBundle)
+            computeOutdatedUpgradeSpecs(effectiveCatalog, status.outdatedIds)
+        }
+    }
+
     private fun installEngineStackOnline(targetEngine: WineRuntimeMode) {
+        val label = if (targetEngine == WineRuntimeMode.ARM64EC_FEX) "主力运行环境" else "备用兼容引擎"
+        installBatchOnline(labelZh = label) {
+            val status = runtimeManager.getStatus()
+            val missing = runtimeManager.missingComponentsFor(targetEngine)
+            val effectiveCatalog = RuntimeCatalog.effectiveComponents(hotfixRulesState.value.activeBundle)
+            computeInstallAndUpgradeSpecs(effectiveCatalog, missing, status.outdatedIds)
+        }
+    }
+
+    private fun installBatchOnline(
+        labelZh: String,
+        resolveSpecs: () -> List<RuntimeComponentSpec>,
+    ) {
         if (!runtimeTaskBusy.compareAndSet(false, true)) return
         _isMaintenanceBusy.value = true
         runtimeTaskJob = viewModelScope.launch {
             try {
-                val specs = withContext(Dispatchers.IO) {
-                    runtimeManager.missingComponentsFor(targetEngine)
-                }
+                val specs = withContext(Dispatchers.IO) { resolveSpecs() }
                 val totalBytes = specs.sumOf { it.approxSizeBytes.coerceAtLeast(1L) }.coerceAtLeast(1L)
                 var completedBytes = 0L
 
@@ -837,9 +931,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _runtimeStatus.value = updated
                         if (prefixRes.isFailure) {
                             _messages.tryEmit("环境初始化失败：${prefixRes.exceptionOrNull()?.message ?: "未知错误"}")
-                        } else if (updated.isReadyToLaunch) {
-                            val label = if (targetEngine == WineRuntimeMode.ARM64EC_FEX) "主力运行环境" else "备用兼容引擎"
-                            _messages.tryEmit("${label}已全部就绪")
+                        } else if (updated.isReadyToLaunch && updated.outdatedIds.isEmpty()) {
+                            _messages.tryEmit("${labelZh}已全部就绪")
+                        } else if (updated.outdatedIds.isNotEmpty()) {
+                            _messages.tryEmit("仍有 ${updated.outdatedIds.size} 项旧版组件待升级")
                         } else {
                             _messages.tryEmit("安装已完成，但仍有组件未就位")
                         }
@@ -1049,13 +1144,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun inspectSaveDialogState(game: GameEntryEntity): SaveDialogState = withContext(Dispatchers.IO) {
+        val fastState = app.fastGameStorageManager.getStateForDir(game.gameDirPath)
+        if (fastState?.phase == FastGameCopyPhase.CORRUPT) {
+            return@withContext SaveDialogState(
+                game = game,
+                locations = emptyList(),
+                isBusy = false,
+                sourceKind = SaveSourceKind.CORRUPT_FAST_COPY,
+                sourceErrorZh = "检测到高速空间副本损坏，已暂停存档读取与写入。请关闭此弹窗，在作品详情页「高速空间」使用「导出救援存档」妥善保留进度。",
+            )
+        }
+        val sourceDirResult = runCatching { repository.resolveSaveSourceDir(game) }
+        val sourceErr = sourceDirResult.exceptionOrNull()
+        if (sourceErr is CancellationException) throw sourceErr
+        if (sourceErr != null) {
+            val latestPhase = app.fastGameStorageManager.getStateForDir(game.gameDirPath)?.phase
+            val isCorrupt = latestPhase == FastGameCopyPhase.CORRUPT ||
+                sourceErr.message?.contains("损坏") == true
+            return@withContext SaveDialogState(
+                game = game,
+                locations = emptyList(),
+                isBusy = false,
+                sourceKind = if (isCorrupt) SaveSourceKind.CORRUPT_FAST_COPY else SaveSourceKind.UNAVAILABLE,
+                sourceErrorZh = if (isCorrupt) {
+                    "检测到高速空间副本损坏，已暂停存档读取与写入。请关闭此弹窗，在作品详情页「高速空间」使用「导出救援存档」妥善保留进度。"
+                } else {
+                    sourceErr.message ?: "当前无法读取存档目录，请稍后重试"
+                },
+            )
+        }
+        val resolvedDir = sourceDirResult.getOrThrow().canonicalFile
+        val externalDir = File(game.gameDirPath).canonicalFile
+        val sourceKind = if (resolvedDir == externalDir) SaveSourceKind.EXTERNAL_DIR else SaveSourceKind.FAST_INTERNAL
+        val locs = repository.locateSaves(game)
+        val afterPhase = app.fastGameStorageManager.getStateForDir(game.gameDirPath)?.phase
+        if (afterPhase == FastGameCopyPhase.CORRUPT) {
+            return@withContext SaveDialogState(
+                game = game,
+                locations = emptyList(),
+                isBusy = false,
+                sourceKind = SaveSourceKind.CORRUPT_FAST_COPY,
+                sourceErrorZh = "检测到高速空间副本损坏，已暂停存档读取与写入。请关闭此弹窗，在作品详情页「高速空间」使用「导出救援存档」妥善保留进度。",
+            )
+        }
+        SaveDialogState(
+            game = game,
+            locations = locs,
+            isBusy = false,
+            sourceKind = sourceKind,
+            sourceErrorZh = null,
+        )
+    }
+
     fun openSaveManager(game: GameEntryEntity) {
         val token = saveDialogTokenCounter.incrementAndGet()
         _saveDialog.value = SaveDialogState(game = game, locations = emptyList(), isBusy = true)
         viewModelScope.launch {
-            val locs = repository.locateSaves(game)
+            val inspected = inspectSaveDialogState(game)
             if (saveDialogTokenCounter.get() == token && _saveDialog.value != null) {
-                _saveDialog.value = SaveDialogState(game = game, locations = locs, isBusy = false)
+                _saveDialog.value = inspected
             }
         }
     }
@@ -1067,6 +1215,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun exportSavesForOpenGame() {
         val state = _saveDialog.value ?: return
+        if (state.sourceKind == SaveSourceKind.CORRUPT_FAST_COPY || state.sourceKind == SaveSourceKind.UNAVAILABLE) {
+            _messages.tryEmit(state.sourceErrorZh ?: "高速副本异常，请先走详情页高速空间救援导出")
+            return
+        }
         val token = saveDialogTokenCounter.get()
         viewModelScope.launch {
             _saveDialog.value = state.copy(isBusy = true)
@@ -1085,6 +1237,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importSavesFromUri(uri: Uri) {
         val state = _saveDialog.value ?: return
+        if (state.sourceKind == SaveSourceKind.CORRUPT_FAST_COPY || state.sourceKind == SaveSourceKind.UNAVAILABLE) {
+            _messages.tryEmit(state.sourceErrorZh ?: "高速副本异常，请先走详情页高速空间救援导出")
+            return
+        }
         val token = saveDialogTokenCounter.get()
         viewModelScope.launch {
             _saveDialog.value = state.copy(isBusy = true)
@@ -1101,9 +1257,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-            val refreshed = repository.locateSaves(state.game)
+            val refreshed = inspectSaveDialogState(state.game)
             if (saveDialogTokenCounter.get() == token && _saveDialog.value != null) {
-                _saveDialog.value = state.copy(locations = refreshed, isBusy = false)
+                _saveDialog.value = refreshed
             }
             result.onSuccess { manifest ->
                 val syncErr = app.fastGameStorageManager.getStateForDir(state.game.gameDirPath)?.lastSyncErrorZh
@@ -1187,6 +1343,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ) {
                         staleJob = updateDownloadJob
                         updateDownloadJob = null
+                        updateDownloadGen.cancelCurrent()
                         activeDownloadTarget = null
                         _updateDownloadProgress.value = null
                     }
@@ -1258,24 +1415,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (existing != null) {
             _downloadedUpdate.value = null
         }
-        val currentTarget = activeDownloadTarget
-        if (updateDownloadJob?.isActive == true) {
-            if (currentTarget != null && UpdateTargetMatcher.isSameTarget(manifest, currentTarget.first, currentTarget.second)) {
+        val targetPair = manifest.versionCode to manifest.apkSha256
+        val generation: Long
+        synchronized(updateTargetLock) {
+            val currentTarget = activeDownloadTarget
+            if (updateDownloadJob?.isActive == true &&
+                currentTarget != null &&
+                UpdateTargetMatcher.isSameTarget(manifest, currentTarget.first, currentTarget.second)
+            ) {
                 return
             }
             updateDownloadJob?.cancel()
             updateDownloadJob = null
-        }
-        val targetPair = manifest.versionCode to manifest.apkSha256
-        activeDownloadTarget = targetPair
-        updateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+            generation = updateDownloadGen.startNew()
+            activeDownloadTarget = targetPair
             _updateDownloadProgress.value = UpdateDownloadProgress(0L, manifest.apkSizeBytes, 0)
+        }
+        updateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val result = app.appUpdateDownloader.downloadVerifiedApk(
                     cacheDir = app.cacheDir,
                     manifest = manifest,
                     onProgress = { progress ->
-                        if (activeDownloadTarget == targetPair) {
+                        if (updateDownloadGen.isCurrent(generation)) {
                             _updateDownloadProgress.value = progress
                         }
                     },
@@ -1283,7 +1445,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 result.onSuccess { apkFile ->
                     val accepted = synchronized(updateTargetLock) {
                         val currentAvailable = _availableUpdate.value
-                        if (!UpdateTargetMatcher.isSameTarget(currentAvailable, manifest.versionCode, manifest.apkSha256)) {
+                        if (!updateDownloadGen.isCurrent(generation) ||
+                            !UpdateTargetMatcher.isSameTarget(currentAvailable, manifest.versionCode, manifest.apkSha256)
+                        ) {
                             false
                         } else {
                             _downloadedUpdate.value = DownloadedUpdateArtifact(
@@ -1301,24 +1465,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }.onFailure { err ->
                     if (err is CancellationException) throw err
-                    _messages.tryEmit("更新包下载失败：${err.message ?: "请检查网络"}")
+                    if (updateDownloadGen.isCurrent(generation)) {
+                        _messages.tryEmit("更新包下载失败：${err.message ?: "请检查网络"}")
+                    }
                 }
             } catch (_: CancellationException) {
-                _messages.tryEmit("已取消下载更新包")
+                if (!updateDownloadGen.isCurrent(generation)) {
+                    // Only notify on explicit user cancellation (not silent replacement by a fresh download).
+                    if (activeDownloadTarget == null) {
+                        _messages.tryEmit("已取消下载更新包")
+                    }
+                }
             } finally {
-                if (activeDownloadTarget == targetPair) {
-                    activeDownloadTarget = null
-                    _updateDownloadProgress.value = null
+                if (updateDownloadGen.finishIfCurrent(generation)) {
+                    synchronized(updateTargetLock) {
+                        if (!updateDownloadGen.isCurrent(generation) && activeDownloadTarget == targetPair) {
+                            activeDownloadTarget = null
+                            _updateDownloadProgress.value = null
+                        }
+                    }
                 }
             }
         }
     }
 
     fun cancelAppUpdateDownload() {
-        activeDownloadTarget = null
-        updateDownloadJob?.cancel()
-        updateDownloadJob = null
-        _updateDownloadProgress.value = null
+        val jobToCancel = synchronized(updateTargetLock) {
+            updateDownloadGen.cancelCurrent()
+            activeDownloadTarget = null
+            val job = updateDownloadJob
+            updateDownloadJob = null
+            _updateDownloadProgress.value = null
+            job
+        }
+        jobToCancel?.cancel()
     }
 
     fun isCurrentUpdateTarget(manifest: ReleaseManifest): Boolean = synchronized(updateTargetLock) {
@@ -1454,10 +1634,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun unpairTelemetryAndClear() {
         viewModelScope.launch {
-            val removed = runCatching { app.telemetryCoordinator.unpairAndClearAll() }.getOrDefault(0)
-            _messages.tryEmit(
-                if (removed > 0) "已解除远程诊断配对并清空 $removed 份待传包" else "已解除远程诊断配对并清除本地凭据",
-            )
+            val feedback = executeTelemetryUnpair {
+                app.telemetryCoordinator.unpairAndClearAll()
+            }
+            _messages.tryEmit(feedback.messageZh)
         }
     }
 
