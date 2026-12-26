@@ -94,6 +94,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
         layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
+    /** Fallback for a rejected IME commit. Accepted commits have already been queued for Wine. */
     fun setOnNonAsciiTextListener(listener: ((String) -> Unit)?) {
         onNonAsciiText = listener
     }
@@ -117,8 +118,13 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
 
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 if (!active() || text == null) return false
+                val server = target ?: return false
+                val committed = text.toString()
                 editable?.clear()
-                return VnImeKeys.commit(text, ::sendImeStroke, onNonAsciiText)
+                flushPendingKeyTap()
+                if (VnImeKeys.commitToWine(committed, ::sendImeStroke, server::sendUnicodeText)) return true
+                onNonAsciiText?.invoke(committed) ?: return false
+                return true
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
@@ -845,7 +851,7 @@ internal class VnGestureState(private val density: Float) {
     }
 }
 
-/** US physical X11 layout, matching Keyboard.createKeyboard. Keep UTF-16 runs intact for a host paste hook. */
+/** US physical X11 layout, matching Keyboard.createKeyboard. */
 internal object VnImeKeys {
     data class Stroke(val key: XKeycode, val shift: Boolean = false)
 
@@ -876,6 +882,10 @@ internal object VnImeKeys {
         put('\b', Stroke(XKeycode.KEY_BKSP))
         put('\u007f', Stroke(XKeycode.KEY_DEL))
     }
+
+    /** A mixed commit must be pasted as a whole. A trailing key can otherwise overtake Wine's clipboard import. */
+    fun commitToWine(text: String, send: (Stroke) -> Unit, paste: (String) -> Boolean): Boolean =
+        commit(text, send, null) || paste(text)
 
     fun commit(text: CharSequence, send: (Stroke) -> Unit, nonAscii: ((String) -> Unit)?): Boolean {
         if (nonAscii == null && text.any { it !in ascii }) return false

@@ -265,8 +265,9 @@ public abstract class WindowRequests {
             }
         }
 
-        if (delete && property != null && bytesAfter == 0) {
-            window.removeProperty(atom);
+        if (property != null && bytesAfter == 0 && (type == 0 || type == property.type)) {
+            client.xServer.selectionManager.onPropertyRead(property);
+            if (delete) window.removeProperty(atom);
         }
     }
 

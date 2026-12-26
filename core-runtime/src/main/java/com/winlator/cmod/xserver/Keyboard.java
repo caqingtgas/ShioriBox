@@ -12,9 +12,11 @@ public class Keyboard {
     public static final short KEYS_COUNT = 248;
     public static final short MAX_KEYCODE = 255;
     public static final short MIN_KEYCODE = 8;
-    public final int[] keysyms = new int[KEYS_COUNT];
+    public final int[] keysyms = new int[KEYS_COUNT * KEYSYMS_PER_KEYCODE];
     private final Bitmask modifiersMask = new Bitmask();
-    private final XKeycode[] keycodeMap = createKeycodeMap();
+    private static class AndroidKeys {
+        static final XKeycode[] MAP = createKeycodeMap();
+    }
     private final ArraySet<Byte> pressedKeys = new ArraySet<>();
     private final ArrayList<OnKeyboardListener> onKeyboardListeners = new ArrayList<>();
     private final XServer xServer;
@@ -34,13 +36,13 @@ public class Keyboard {
     }
 
     public void setKeysyms(byte keycode, int minKeysym, int majKeysym) {
-        int index = keycode - 8;
+        int index = Byte.toUnsignedInt(keycode) - MIN_KEYCODE;
         keysyms[index*KEYSYMS_PER_KEYCODE+0] = minKeysym;
         keysyms[index*KEYSYMS_PER_KEYCODE+1] = majKeysym;
     }
 
     public boolean hasKeysym(byte keycode, int keysym) {
-        int index = keycode - 8;
+        int index = Byte.toUnsignedInt(keycode) - MIN_KEYCODE;
         return keysyms[index*KEYSYMS_PER_KEYCODE+0] == keysym || keysyms[index*KEYSYMS_PER_KEYCODE+1] == keysym;
     }
 
@@ -69,6 +71,20 @@ public class Keyboard {
             pressedKeys.remove(keycode);
             if (isModifier(keycode)) modifiersMask.unset(getModifierFlag(keycode));
             triggerOnKeyRelease(keycode);
+        }
+    }
+
+    /** Run as one input event and preserve a physical or skip-button Ctrl hold. */
+    void paste() {
+        boolean ctrlHeld = pressedKeys.contains(XKeycode.KEY_CTRL_L.id) || pressedKeys.contains(XKeycode.KEY_CTRL_R.id);
+        boolean vHeld = pressedKeys.contains(XKeycode.KEY_V.id);
+        try {
+            if (!ctrlHeld) setKeyPress(XKeycode.KEY_CTRL_L.id, 0);
+            if (vHeld) triggerOnKeyPress(XKeycode.KEY_V.id, 0);
+            else setKeyPress(XKeycode.KEY_V.id, 0);
+        } finally {
+            if (!vHeld) setKeyRelease(XKeycode.KEY_V.id);
+            if (!ctrlHeld) setKeyRelease(XKeycode.KEY_CTRL_L.id);
         }
     }
 
@@ -105,6 +121,8 @@ public class Keyboard {
 
         int action = event.getAction();
         int keyCode = event.getKeyCode();
+        XKeycode[] keycodeMap = AndroidKeys.MAP;
+        if (keyCode < 0 || keyCode >= keycodeMap.length) return false;
 
         if (keyCode == KeyEvent.KEYCODE_TAB || keyCode == KeyEvent.KEYCODE_ESCAPE) {
             if (action == KeyEvent.ACTION_DOWN) {

@@ -184,6 +184,8 @@ interface ActiveVnSession {
     fun sendMouseScroll(up: Boolean)
     fun setCtrlHeld(held: Boolean)
     fun sendKeyTap(xKeySym: Int)
+    /** True when this entire text was accepted for delivery to the Wine session. */
+    fun sendUnicodeText(text: String): Boolean = false
     fun stopGracefully(reason: String = "USER_STOP")
     fun captureLiveSnapshotReadOnly(includeCanvas: Boolean = true): LiveSessionSnapshot? = null
     fun prepareExitCanvasBeforeSurfaceDetach(timeoutMs: Long = 140L) = Unit

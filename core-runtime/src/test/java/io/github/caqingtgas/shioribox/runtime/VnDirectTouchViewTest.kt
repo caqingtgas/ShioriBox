@@ -169,4 +169,14 @@ class VnDirectTouchViewTest {
         assertTrue(VnImeKeys.commit("A栞匣📕!かな", send, events::add))
         assertEquals(listOf("KEY_A", "栞匣📕", "KEY_1", "かな"), events)
     }
+
+    @Test fun wineGetsTheWholeMixedCommitOnceWithoutAsciiOvertakingThePaste() {
+        val events = mutableListOf<String>()
+        val send: (VnImeKeys.Stroke) -> Unit = { events.add(it.key.name) }
+        assertTrue(VnImeKeys.commitToWine("ABC你好123", send, events::add))
+        assertTrue(VnImeKeys.commitToWine("栞A📕Bかな", send, events::add))
+        assertTrue(VnImeKeys.commitToWine("1\r\n", send, events::add))
+        assertFalse(VnImeKeys.commitToWine("X中文Y", send) { false })
+        assertEquals(listOf("ABC你好123", "栞A📕Bかな", "KEY_1", "KEY_ENTER"), events)
+    }
 }

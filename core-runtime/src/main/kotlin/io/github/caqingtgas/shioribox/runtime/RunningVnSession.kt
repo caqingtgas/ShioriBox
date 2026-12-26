@@ -132,6 +132,9 @@ internal class RunningVnSession(val resources: WineSessionResources) : ActiveVnS
         else xServer.injectKeyRelease(XKeycode.KEY_CTRL_L)
     }
 
+    override fun sendUnicodeText(text: String): Boolean =
+        !sessionClosed.get() && !stopClaimed.get() && xServer.sendUnicodeText(text)
+
     override fun sendKeyTap(xKeySym: Int) {
         val keycode = when (xKeySym) {
             android.view.KeyEvent.KEYCODE_SPACE -> XKeycode.KEY_SPACE

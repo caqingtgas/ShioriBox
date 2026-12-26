@@ -483,13 +483,13 @@ public class WindowFocusProtocolTest {
             .putInt(window).putInt(atom);
     }
 
-    private static void setField(Class<?> owner, Object target, String name, Object value) throws Exception {
+    static void setField(Class<?> owner, Object target, String name, Object value) throws Exception {
         Field field = owner.getDeclaredField(name);
         field.setAccessible(true);
         field.set(target, value);
     }
 
-    private static final class RecordingOutput extends XOutputStream {
+    static final class RecordingOutput extends XOutputStream {
         final List<byte[]> frames = new ArrayList<>();
 
         RecordingOutput() {
@@ -522,7 +522,7 @@ public class WindowFocusProtocolTest {
         }
     }
 
-    private static final class TestWindow extends Window {
+    static final class TestWindow extends Window {
         private final boolean inputOutput;
         private final Map<Integer, Property> properties = new HashMap<>();
 
@@ -542,9 +542,13 @@ public class WindowFocusProtocolTest {
         @Override public void addProperty(Property property) {
             properties.put(property.name, property);
         }
+
+        @Override public void removeProperty(int id) {
+            properties.remove(id);
+        }
     }
 
-    private static final class Fixture {
+    static final class Fixture {
         final XServer server;
         final TestWindowManager manager;
         final RecordingOutput output = new RecordingOutput();
@@ -598,15 +602,7 @@ public class WindowFocusProtocolTest {
         }
 
         void wireInput(int mask) throws Exception {
-            // KeyEvent.getMaxKeyCode() is a zero-returning Android stub on this JVM.
-            Class<?> allocator = Class.forName("sun.misc.Unsafe");
-            Field field = allocator.getDeclaredField("theUnsafe");
-            field.setAccessible(true);
-            Keyboard keyboard = (Keyboard)allocator.getMethod("allocateInstance", Class.class)
-                .invoke(field.get(null), Keyboard.class);
-            setField(Keyboard.class, keyboard, "modifiersMask", new Bitmask());
-            setField(Keyboard.class, keyboard, "onKeyboardListeners", new ArrayList<Keyboard.OnKeyboardListener>());
-            setField(XServer.class, server, "keyboard", keyboard);
+            setField(XServer.class, server, "keyboard", Keyboard.createKeyboard(server));
             setField(XServer.class, server, "inputDeviceManager", new InputDeviceManager(server));
             setField(XServer.class, server, "grabManager", new GrabManager(server));
             root().attributes.setEnabled(true);

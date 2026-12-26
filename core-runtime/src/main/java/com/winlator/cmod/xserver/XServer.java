@@ -19,6 +19,7 @@ import java.util.ArrayDeque;
 import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -57,6 +58,8 @@ public class XServer {
     private Thread inputDispatcherThread;
     private volatile boolean inputDispatcherShutdown = false;
     private boolean inputDispatching = false;
+    private CountDownLatch previousPasteRead;
+    private long previousPasteDeadlineMs;
 
     private static final class PendingInputEvent {
         static final int MOVE = 1;
@@ -65,14 +68,17 @@ public class XServer {
         static final int BUTTON_RELEASE = 4;
         static final int KEY_PRESS = 5;
         static final int KEY_RELEASE = 6;
+        static final int PASTE = 7;
 
         final int type;
         int arg1;
         int arg2;
         final Pointer.Button button;
         final XKeycode keycode;
+        final String text;
 
-        PendingInputEvent(int type, int arg1, int arg2, Pointer.Button button, XKeycode keycode) {
+        PendingInputEvent(int type, int arg1, int arg2, Pointer.Button button, XKeycode keycode, String text) {
+            this.text = text;
             this.type = type;
             this.arg1 = arg1;
             this.arg2 = arg2;
@@ -263,6 +269,12 @@ public class XServer {
         enqueueInputEvent(PendingInputEvent.KEY_RELEASE, 0, 0, null, xKeycode);
     }
 
+    /** Queue one immutable IME commit. True means queued, not that the game accepted Ctrl+V. */
+    public boolean sendUnicodeText(String text) {
+        if (text == null || text.isEmpty()) return false;
+        return enqueueInputEvent(PendingInputEvent.PASTE, 0, 0, null, null, text);
+    }
+
     public void shutdownInputDispatcher() {
         final Object qLock = getInputQueueLock();
         final Thread worker;
@@ -314,37 +326,42 @@ public class XServer {
     }
 
     private void enqueueInputEvent(int type, int arg1, int arg2, Pointer.Button button, XKeycode keycode) {
+        enqueueInputEvent(type, arg1, arg2, button, keycode, null);
+    }
+
+    private boolean enqueueInputEvent(int type, int arg1, int arg2, Pointer.Button button, XKeycode keycode, String text) {
         final Object qLock = getInputQueueLock();
         synchronized (qLock) {
-            if (inputDispatcherShutdown) return;
+            if (inputDispatcherShutdown) return false;
 
             PendingInputEvent tail = pendingInputEvents.peekLast();
             if (type == PendingInputEvent.MOVE && tail != null && tail.type == PendingInputEvent.MOVE) {
                 tail.arg1 = arg1;
                 tail.arg2 = arg2;
-                return;
+                return true;
             }
             if (type == PendingInputEvent.MOVE_DELTA && tail != null && tail.type == PendingInputEvent.MOVE_DELTA) {
                 tail.arg1 += arg1;
                 tail.arg2 += arg2;
-                return;
+                return true;
             }
 
             if (pendingInputEvents.size() >= MAX_PENDING_INPUT_EVENTS) {
                 boolean isMove = (type == PendingInputEvent.MOVE || type == PendingInputEvent.MOVE_DELTA);
                 if (!evictOldestMoveLocked()) {
-                    if (isMove) {
+                    if (isMove || type == PendingInputEvent.PASTE) {
                         // Queue is filled solely with discrete button/key edges: drop incoming move
                         // rather than evicting a press/release edge and leaving stuck input state.
-                        return;
+                        return false;
                     }
                     evictOldestNonReleaseOrHeadLocked();
                 }
             }
 
-            pendingInputEvents.addLast(new PendingInputEvent(type, arg1, arg2, button, keycode));
+            pendingInputEvents.addLast(new PendingInputEvent(type, arg1, arg2, button, keycode, text));
             ensureInputDispatcherStartedLocked(qLock);
             qLock.notifyAll();
+            return true;
         }
     }
 
@@ -362,7 +379,8 @@ public class XServer {
     private void evictOldestNonReleaseOrHeadLocked() {
         for (Iterator<PendingInputEvent> it = pendingInputEvents.iterator(); it.hasNext(); ) {
             PendingInputEvent candidate = it.next();
-            if (candidate.type != PendingInputEvent.BUTTON_RELEASE && candidate.type != PendingInputEvent.KEY_RELEASE) {
+            if (candidate.type != PendingInputEvent.BUTTON_RELEASE && candidate.type != PendingInputEvent.KEY_RELEASE
+                    && candidate.type != PendingInputEvent.PASTE) {
                 it.remove();
                 return;
             }
@@ -411,6 +429,9 @@ public class XServer {
             try {
                 dispatchInputEvent(event, arg1, arg2);
             }
+            catch (InterruptedException interrupted) {
+                // Shutdown interrupts any clipboard handoff without waiting for a Wine client.
+            }
             catch (Throwable t) {
                 Log.w("XServer", "Async input dispatch failed (type=" + event.type + "): " + t.getMessage());
             }
@@ -425,7 +446,35 @@ public class XServer {
         }
     }
 
-    private void dispatchInputEvent(PendingInputEvent event, int arg1, int arg2) {
+    private void dispatchPaste(String text) throws InterruptedException {
+        // Do not replace an unconsumed selection on back-to-back IME commits. An application
+        // without paste support must not stall ordinary key releases or leave Ctrl pressed.
+        if (previousPasteRead != null) {
+            previousPasteRead.await(previousPasteDeadlineMs - XServerClock.nowMillis(), TimeUnit.MILLISECONDS);
+        }
+        SelectionManager.Clipboard paste;
+        try (XLock ignored = lock(Lockable.WINDOW_MANAGER)) {
+            if (inputDispatcherShutdown) return;
+            paste = selectionManager.publishClipboard(text);
+        }
+        // Let Wine refresh its delayed clipboard formats. On a cold clipboard, Ctrl+V itself
+        // triggers the query. If no client polls, the cache deadline still bounds the wait.
+        if (paste.targetsRead.await(paste.refreshDeadlineMs - XServerClock.nowMillis(), TimeUnit.MILLISECONDS)) {
+            Thread.sleep(20L); // Allow the desktop process to finish importing the returned TARGETS.
+        }
+        try (XLock ignored = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
+            if (inputDispatcherShutdown || !selectionManager.ownsClipboard(paste)) return;
+            keyboard.paste();
+            previousPasteRead = paste.textRead;
+            previousPasteDeadlineMs = XServerClock.nowMillis() + 1000L;
+        }
+    }
+
+    private void dispatchInputEvent(PendingInputEvent event, int arg1, int arg2) throws InterruptedException {
+        if (event.type == PendingInputEvent.PASTE) {
+            dispatchPaste(event.text);
+            return;
+        }
         try (XLock lock = lock(Lockable.WINDOW_MANAGER, Lockable.INPUT_DEVICE)) {
             if (inputDispatcherShutdown) return;
             switch (event.type) {
