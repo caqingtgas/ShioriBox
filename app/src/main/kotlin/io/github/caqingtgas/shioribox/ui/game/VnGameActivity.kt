@@ -431,6 +431,7 @@ class VnGameActivity : ComponentActivity() {
                     }
                 }
                 launchInProgress.set(false)
+                tracker.completeLaunchHandover()
             }
         }
     }
@@ -684,6 +685,10 @@ class VnGameActivity : ComponentActivity() {
                 withContext(NonCancellable) {
                     if (s != null) {
                         runCatching { s.stopGracefully("SWITCH_TRACK_EXIT") }
+                    } else if (launchInProgress.get()) {
+                        // Let the in-flight launch coroutine own handover: it will either stop the newly
+                        // started process (and run full exit sync) or cleanly abort prelaunch occupancy.
+                        tracker.awaitLaunchHandover()
                     } else {
                         tracker.abortIfPrelaunchAsync(appRef.appIoScope) { token ->
                             appRef.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
@@ -701,7 +706,7 @@ class VnGameActivity : ComponentActivity() {
         } else {
             if (s != null) {
                 stopSessionAsync(s, "USER_SAFE_EXIT")
-            } else {
+            } else if (!launchInProgress.get()) {
                 tracker.abortIfPrelaunchAsync(app.appIoScope) { token ->
                     app.repository.abortSessionOccupancy(token.dirPath, token.sessionId)
                 }

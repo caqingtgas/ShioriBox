@@ -165,8 +165,19 @@ internal class GameSaveRepository(
                     val dest = File(merged, item.relativePath)
                     Files.walk(source.toPath()).use { paths ->
                         paths.filter { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }.forEach { path ->
+                            val srcFile = path.toFile()
                             val target = dest.toPath().resolve(source.toPath().relativize(path)).toFile()
-                            if (!target.exists()) ArchiveExtractor.safeCopyFileNoFollow(path.toFile(), merged, target)
+                            if (!target.exists()) {
+                                ArchiveExtractor.safeCopyFileNoFollow(srcFile, merged, target)
+                            } else if (!filesHaveIdenticalBytes(srcFile, target)) {
+                                var suffix = 1
+                                var altTarget = File(target.parentFile, "${target.name}.alt-arch")
+                                while (altTarget.exists()) {
+                                    suffix++
+                                    altTarget = File(target.parentFile, "${target.name}.alt-arch-$suffix")
+                                }
+                                ArchiveExtractor.safeCopyFileNoFollow(srcFile, merged, altTarget)
+                            }
                         }
                     }
                     selected += item.copy(absolutePath = dest.absolutePath)
@@ -175,6 +186,25 @@ internal class GameSaveRepository(
             return export(dirs, selected.distinctBy { it.absolutePath })
         } finally {
             if (stage.isInitialized()) ArchiveExtractor.deleteRecursivelyNoFollow(stage.value)
+        }
+    }
+
+    private fun filesHaveIdenticalBytes(a: File, b: File): Boolean {
+        if (a.length() != b.length()) return false
+        val bufA = ByteArray(16 * 1024)
+        val bufB = ByteArray(16 * 1024)
+        a.inputStream().use { inA ->
+            b.inputStream().use { inB ->
+                while (true) {
+                    val rA = inA.read(bufA)
+                    val rB = inB.read(bufB)
+                    if (rA != rB) return false
+                    if (rA < 0) return true
+                    for (i in 0 until rA) {
+                        if (bufA[i] != bufB[i]) return false
+                    }
+                }
+            }
         }
     }
 

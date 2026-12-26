@@ -134,6 +134,8 @@ class WebVnGameActivity : ComponentActivity() {
     @Volatile
     private var pageLoadedOnce: Boolean = false
     @Volatile
+    private var pageLoadedUptimeMs: Long = 0L
+    @Volatile
     private var loadFailureCode: Int? = null
     @Volatile
     private var runtimeFailureMessage: String? = null
@@ -296,6 +298,8 @@ class WebVnGameActivity : ComponentActivity() {
                 }
                 isLoadingState.value = false
                 errorMessageState.value = message
+            } finally {
+                occupancyTracker.completeLaunchHandover()
             }
         }
     }
@@ -329,7 +333,12 @@ class WebVnGameActivity : ComponentActivity() {
                         val line = "[${level.name}] ${consoleMessage.sourceId()}:${consoleMessage.lineNumber()} ${consoleMessage.message()}"
                         appendWebLog(line)
                         if (level == ConsoleMessage.MessageLevel.ERROR && fatalScriptError == null) {
-                            fatalScriptError = consoleMessage.message()
+                            val msg = consoleMessage.message()
+                            val withinStartupWindow = !pageLoadedOnce ||
+                                (pageLoadedUptimeMs > 0L && (SystemClock.elapsedRealtime() - pageLoadedUptimeMs) <= 5_000L)
+                            if (!pageLoadedOnce || (withinStartupWindow && isCriticalStartupScriptError(msg))) {
+                                fatalScriptError = msg
+                            }
                         }
                     }
                 }
@@ -341,6 +350,9 @@ class WebVnGameActivity : ComponentActivity() {
                 when (event) {
                     is WebVnRuntimeEvent.PageLoaded -> {
                         pageLoadedOnce = true
+                        if (pageLoadedUptimeMs == 0L) {
+                            pageLoadedUptimeMs = SystemClock.elapsedRealtime()
+                        }
                         appendWebLog("INFO PageLoaded: ${event.url}")
                         isLoadingState.value = false
                         scheduleSettledCoverCapture()
@@ -648,8 +660,9 @@ class WebVnGameActivity : ComponentActivity() {
         if (launchAfter != null) {
             app.appIoScope.launch {
                 withContext(NonCancellable) {
+                    occupancyTracker.awaitLaunchHandover()
                     cleanupJob?.join()
-                    occupancyTracker.joinStartedCleanupIfPresent()
+                    occupancyTracker.awaitCleanup()
                 }
                 withContext(Dispatchers.Main) {
                     if (!isDestroyed) {

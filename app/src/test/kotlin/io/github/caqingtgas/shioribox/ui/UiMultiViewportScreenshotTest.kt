@@ -595,6 +595,34 @@ class UiMultiViewportScreenshotTest {
         saveScreenshot("18_tablet_landscape_1280x800_settings_light.png")
     }
 
+    @Test
+    @Config(qualifiers = "w800dp-h360dp-xxhdpi")
+    fun capture19_phoneLandscape800x360_libraryLight() {
+        val groups = sampleWorkGroups()
+        val fastStates = sampleFastStates(groups)
+        composeRule.setContent {
+            TabletShell(themeMode = ThemeMode.LIGHT, currentTab = TopDestination.LIBRARY) {
+                LibraryScreen(
+                    workGroups = groups,
+                    selectedGroupDirPath = groups.first().gameDirPath,
+                    fastStorageStates = fastStates,
+                    runtimeReady = true,
+                    isMaintenanceBusy = false,
+                    isExpandedWidth = false,
+                    availableUpdate = null,
+                    updateBannerDismissed = true,
+                    onSelectGroup = {},
+                    onLaunchGame = {},
+                    onImportDirectory = {},
+                    onGoToRuntime = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        assertZeroFrontScreenJargon()
+        saveScreenshot("19_phone_landscape_800x360_library_light.png")
+    }
+
     // -------------------------------------------------------------------------
     // Shared test shells, fixtures & assertions
     // -------------------------------------------------------------------------

@@ -36,9 +36,18 @@ internal class SessionOccupancyTracker {
     private val tokenRef = AtomicReference<SessionOccupancyToken?>(null)
     private val cleanupJobRef = AtomicReference<Job?>(null)
     private val cleanupJobDeferred = CompletableDeferred<Job?>()
+    private val launchHandoverDeferred = CompletableDeferred<Unit>()
 
     val stage: SessionOccupancyStage get() = stageRef.get()
     val token: SessionOccupancyToken? get() = tokenRef.get()
+
+    fun completeLaunchHandover() {
+        launchHandoverDeferred.complete(Unit)
+    }
+
+    suspend fun awaitLaunchHandover() {
+        launchHandoverDeferred.await()
+    }
 
     fun markAcquired(dirPath: String, sessionId: String): Boolean {
         val token = SessionOccupancyToken(dirPath, sessionId)
@@ -149,7 +158,15 @@ internal class SessionOccupancyTracker {
     suspend fun awaitCleanup() {
         when (stageRef.get()) {
             SessionOccupancyStage.UNOCCUPIED -> return
-            SessionOccupancyStage.ACQUIRED_PRELAUNCH -> return
+            SessionOccupancyStage.ACQUIRED_PRELAUNCH -> {
+                launchHandoverDeferred.await()
+                if (stageRef.get() == SessionOccupancyStage.STARTED ||
+                    stageRef.get() == SessionOccupancyStage.CLEANING_OR_CLEANED
+                ) {
+                    val job = cleanupJobDeferred.await()
+                    job?.join()
+                }
+            }
             SessionOccupancyStage.STARTED,
             SessionOccupancyStage.CLEANING_OR_CLEANED,
             -> {

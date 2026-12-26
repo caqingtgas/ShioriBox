@@ -255,12 +255,40 @@ class MainActivity : ComponentActivity() {
                     val runnableExe = withContext(Dispatchers.IO) {
                         findRunnableWindowsExecutable(File(freshGame.gameDirPath))
                     }
-                    val message = if (runnableExe != null) {
-                        "${decision.reasonZh}；目录内存在「${runnableExe.name}」，请在详情页添加程序后改用 Windows 兼容层启动"
-                    } else {
-                        decision.reasonZh
+                    if (runnableExe != null) {
+                        val importedWin = withContext(Dispatchers.IO) {
+                            runCatching {
+                                val defaultAutoFit = viewModel.settings.value.gestureConfig.autoFitActiveWindow
+                                val entry = viewModel.repository.importGame(
+                                    gameDir = File(freshGame.gameDirPath),
+                                    executableFile = runnableExe,
+                                    makePrimary = true,
+                                    defaultAutoFit = defaultAutoFit,
+                                )
+                                viewModel.repository.updateLaunchTrack(entry.id, LaunchTrack.WINDOWS_WINE)
+                                entry
+                            }.getOrNull()
+                        }
+                        if (importedWin != null) {
+                            if (!viewModel.runtimeStatus.value.isReadyToLaunch) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "${decision.reasonZh}，已自动关联「${runnableExe.name}」，请先在底座页完成运行环境安装",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                requestedTabState.value = TopDestination.RUNTIME
+                                return@launch
+                            }
+                            Toast.makeText(
+                                this@MainActivity,
+                                "${decision.reasonZh}，已自动改用 Windows 兼容层启动「${runnableExe.name}」",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            startActivity(VnGameActivity.createIntent(this@MainActivity, importedWin.id))
+                            return@launch
+                        }
                     }
-                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, decision.reasonZh, Toast.LENGTH_LONG).show()
                 }
             }
         }

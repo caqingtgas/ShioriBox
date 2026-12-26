@@ -300,8 +300,8 @@ fun GameDetailPanel(
             }
         }
 
-        // 启动版本切换（多启动项或可追加启动项）
-        if (group.variants.size > 1 || hasWindowsExe) {
+        // 启动版本切换（始终提供添加程序入口，单网页条目后续补入 Windows 主程序亦可随时关联）
+        run {
             ElevatedCard(shape = MaterialTheme.shapes.large, modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),

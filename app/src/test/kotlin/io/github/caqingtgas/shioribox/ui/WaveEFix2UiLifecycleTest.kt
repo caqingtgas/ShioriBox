@@ -348,6 +348,35 @@ class WaveEFix2UiLifecycleTest {
             waiter.join()
             assertTrue(syncFinished.get())
             assertTrue(waiterDone.get())
+
+            // 3) Cold-start exit/track-switch while ACQUIRED_PRELAUNCH waits for handover + full sync
+            val coldTracker = SessionOccupancyTracker()
+            assertTrue(coldTracker.markAcquired(extDir.absolutePath, "sess-cold-handover"))
+            val coldWaiterDone = AtomicBoolean(false)
+            val coldSyncDone = AtomicBoolean(false)
+            val coldSyncGate = CompletableDeferred<Unit>()
+            val coldWaiter = launch {
+                coldTracker.awaitCleanup()
+                coldWaiterDone.set(true)
+            }
+            delay(30L)
+            assertFalse("awaitCleanup must wait for launch handover before releasing occupancy", coldWaiterDone.get())
+            assertTrue(coldTracker.markStarted())
+            coldTracker.beginStartedExitCleanup(
+                scope = appScope,
+                markPendingSync = {},
+                syncAndReleaseAction = {
+                    coldSyncGate.await()
+                    coldSyncDone.set(true)
+                },
+            )
+            coldTracker.completeLaunchHandover()
+            delay(30L)
+            assertFalse("awaitCleanup must continue waiting for started exit sync", coldWaiterDone.get())
+            coldSyncGate.complete(Unit)
+            coldWaiter.join()
+            assertTrue(coldSyncDone.get())
+            assertTrue(coldWaiterDone.get())
         } finally {
             appScope.cancel()
         }
@@ -431,6 +460,29 @@ class WaveEFix2UiLifecycleTest {
         )
         assertEquals(2, scriptFail.exitCode)
         assertFalse(scriptFail.userStopped)
+
+        val scriptFailAfterLoad = classifyWebSessionExit(
+            loadFailureCode = null,
+            runtimeFailureMessage = null,
+            fatalScriptError = "ReferenceError: Tyranoscript is not defined",
+            pageLoadedOnce = true,
+            userRequestedExit = true,
+            switchTrackExit = false,
+        )
+        assertEquals(2, scriptFailAfterLoad.exitCode)
+        assertFalse(scriptFailAfterLoad.userStopped)
+        assertEquals("WEB_SCRIPT_ERROR", scriptFailAfterLoad.stopReason)
+
+        val benignConsoleAfterLoad = classifyWebSessionExit(
+            loadFailureCode = null,
+            runtimeFailureMessage = null,
+            fatalScriptError = "Minor audio deprecation warning",
+            pageLoadedOnce = true,
+            userRequestedExit = true,
+            switchTrackExit = false,
+        )
+        assertEquals(0, benignConsoleAfterLoad.exitCode)
+        assertTrue(benignConsoleAfterLoad.userStopped)
     }
 
     // -------------------------------------------------------------------------

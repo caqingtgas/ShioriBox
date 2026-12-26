@@ -117,6 +117,19 @@ internal data class WebExitClassification(
     val diagnosisTitle: String?,
 )
 
+internal fun isCriticalStartupScriptError(message: String?): Boolean {
+    if (message.isNullOrBlank()) return false
+    val m = message.lowercase()
+    return m.contains("referenceerror") ||
+        m.contains("syntaxerror") ||
+        m.contains("typeerror") ||
+        m.contains("rangeerror") ||
+        m.contains("urierror") ||
+        m.contains("evalerror") ||
+        m.contains("uncaught ") ||
+        m.contains("failed to load")
+}
+
 internal fun classifyWebSessionExit(
     loadFailureCode: Int?,
     runtimeFailureMessage: String?,
@@ -142,7 +155,7 @@ internal fun classifyWebSessionExit(
             diagnosisTitle = runtimeFailureMessage,
         )
     }
-    if (!pageLoadedOnce && !fatalScriptError.isNullOrBlank()) {
+    if (!fatalScriptError.isNullOrBlank() && (!pageLoadedOnce || isCriticalStartupScriptError(fatalScriptError))) {
         return WebExitClassification(
             exitCode = 2,
             stopReason = if (switchTrackExit) "SWITCH_TRACK_AFTER_SCRIPT_ERROR" else "WEB_SCRIPT_ERROR",
