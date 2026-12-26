@@ -1,7 +1,7 @@
 # Design: ShioriBox v0.3.0 统一签名发布、双轨应用内更新与显式配对诊断
 
 ## Context
-详见 [proposal.md](proposal.md) 与 [ADR-002-统一签名发布与双轨更新架构.md](../../../docs/ADR-002-统一签名发布与双轨更新架构.md)。截至 `v0.2.13`（`versionCode = 20`），ShioriBox 维持 `:core-vn`（纯 JVM）+ `:core-runtime`（Android Library + NDK 9 个 16 KiB 对齐 `.so`）+ `:app`（Compose + Room v3，`minSdk = 26`，`targetSdk = 28`）三模块分层。本变更合并一步到位发布 **`v0.3.0`（`versionCode = 21`）**，在不破坏既有容器底座、Room `v3` 表结构与 D1–D9 硬不变量的前提下，将分发、规则迭代与诊断回传重构为面向正式签名包的长期可持续架构。
+详见 [proposal.md](proposal.md) 与 [ADR-002-统一签名发布与双轨更新架构.md](../../../../docs/ADR-002-统一签名发布与双轨更新架构.md)。截至 `v0.2.13`（`versionCode = 20`），ShioriBox 维持 `:core-vn`（纯 JVM）+ `:core-runtime`（Android Library + NDK 9 个 16 KiB 对齐 `.so`）+ `:app`（Compose + Room v3，`minSdk = 26`，`targetSdk = 28`）三模块分层。本变更合并一步到位发布 **`v0.3.0`（`versionCode = 21`）**，在不破坏既有容器底座、Room `v3` 表结构与 D1–D9 硬不变量的前提下，将分发、规则迭代与诊断回传重构为面向正式签名包的长期可持续架构。
 
 ## Goals / Non-Goals
 

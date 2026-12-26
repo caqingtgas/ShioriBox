@@ -63,3 +63,16 @@
 #### Scenario: 中端骁龙 Adreno 710/720/732 运行 64 位 Unity 视觉小说
 - **WHEN** 检测到 64 位 Unity 游戏（含 `UnityPlayer.dll`）且设备 GPU 字符串为 `Adreno (TM) 710` 或 `720` 或 `732`
 - **THEN** 默认启用 `virtualDesktop = true`，路由至 `DXVK` 并自动选择设备原生 `System` Vulkan 驱动而非无设备表支持的 Turnip；Adreno 6xx 路由至 `DXVK 1.11.1-sarek` + 稳定 Turnip
+
+### Requirement: 内置只读基线与已验签云端兼容规则双层合并
+`:core-vn` 保持纯 JVM 零 Android 依赖；引擎指纹库、骁龙 Adreno 预设路由规则与 `CrashDoctorEngine` 诊断规则 MUST 支持以「内置只读基线 + 已验签纯声明式云端热更补丁」双层合并方式生效：热更条目可增量补充或覆盖同 ID 规则，但 MUST NOT 静默覆写用户已手动设定的单游戏配置；若热更补丁缺失、解析失败、验签未通过或触发熔断，MUST 透明回退至内置只读基线。
+
+> 验真状态：纯 JVM 合并、验签、熔断单测与手机端 `#2026122502` / `#2026122601` 拉取生效均已通过；规则级 `minAppVersionCode`/`maxAppVersionCode` 与配置来源列（`AUTO/MANUAL`）归入 `v0.4.0` 升级。
+
+#### Scenario: 纯声明式热更补丁增量扩展引擎指纹与诊断规则
+- **WHEN** 单元测试或客户端注入一份经校验合法的声明式规则补丁（含新增 AVG 引擎指纹与一条诊断规则）
+- **THEN** 目录体检与闪退诊断立即命中新增规则，原有内置规则不受破坏，且用户针对单游戏手动保存的渲染或区域覆写保持优先
+
+#### Scenario: 热更补丁损坏或熔断回滚时静默恢复内置基线
+- **WHEN** 传入截断 JSON 或处于熔断拉黑状态的规则补丁
+- **THEN** 纯 JVM 合并器安全忽略该补丁并输出完整内置基线结果，不抛出未捕获异常
