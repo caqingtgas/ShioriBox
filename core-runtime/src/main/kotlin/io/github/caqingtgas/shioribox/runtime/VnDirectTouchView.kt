@@ -5,11 +5,20 @@ import android.content.Context
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
+import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewGroup
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.winlator.cmod.renderer.GLRenderer
 import com.winlator.cmod.widget.XServerView
 import com.winlator.cmod.xserver.Pointer
@@ -27,7 +36,7 @@ import kotlin.math.hypot
  * - 默认 Direct Touch（指哪点哪，黑边区域自动忽略不误触）
  * - 精准双指轻点 = 右键菜单（三指截屏手势不会误触发右键）
  * - 双指上下滑动 = 滚轮翻回想（Backlog）
- * - 单指长按画面内区域 = 按住 Ctrl 快进（松手/失焦/退出会话自动释放）
+ * - 单指拖动调节滑块，可选长按 Ctrl 快进（松手/失焦/退出会话自动释放）
  * - 原生透传蓝牙鼠标（悬停移动/左中右键/滚轮）、触控笔与外接键盘
  */
 @SuppressLint("ViewConstructor")
@@ -40,14 +49,15 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     private var config: TouchGestureConfig = TouchGestureConfig()
     private val mainHandler = Handler(Looper.getMainLooper())
     private companion object {
-        const val CLICK_HOLD_MS = 55L
+        const val CLICK_HOLD_MS = 75L
         const val KEY_HOLD_MS = 55L
     }
 
-    private val tapSlopPx: Float get() = 24f * resources.displayMetrics.density
-    private val longPressSlopPx: Float get() = 20f * resources.displayMetrics.density
-    private val dragSlopPx: Float get() = 12f * resources.displayMetrics.density
-    private val scrollStepPx: Float get() = 14f * resources.displayMetrics.density
+    private val gestures = VnGestureState(resources.displayMetrics.density)
+    private var sliderLeftHeld = false
+    private var imeVisible = false
+    private var onImeDismissed: (() -> Unit)? = null
+    private var onNonAsciiText: ((String) -> Unit)? = null
 
     private var pendingReleaseButton: Pointer.Button? = null
     private var pendingReleaseRunnable: Runnable? = null
@@ -60,23 +70,14 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
 
     private var ctrlSkipLocked = false
     private var ctrlLongPressActive = false
-    private var activePointerId = MotionEvent.INVALID_POINTER_ID
-    private var gestureStartX = 0f
-    private var gestureStartY = 0f
-    private var lastTouchX = 0f
-    private var lastTouchY = 0f
-    private var gestureStartTimeMs = 0L
-    private var maxPointerCount = 0
-    private var twoFingerLastMidY = 0f
-    private var twoFingerScrollAccum = 0f
-    private var twoFingerDidScroll = false
     private val pressedHardwareButtons = mutableSetOf<Pointer.Button>()
     private val pressedHardwareKeyEvents = mutableMapOf<Int, KeyEvent>()
 
     private val longPressRunnable = Runnable {
-        if (config.longPressCtrlSkip && !ctrlSkipLocked && maxPointerCount == 1 && xServer != null) {
+        if (!ctrlSkipLocked && xServer != null && gestures.longPress(SystemClock.uptimeMillis())) {
             ctrlLongPressActive = true
             pressCapsuleCtrl()
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             onCtrlStateChanged?.invoke(true)
         }
     }
@@ -84,7 +85,106 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            val visible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            if (imeVisible && !visible) onImeDismissed?.invoke()
+            imeVisible = visible
+            insets
+        }
         layoutParams = LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    fun setOnNonAsciiTextListener(listener: ((String) -> Unit)?) {
+        onNonAsciiText = listener
+    }
+
+    fun setOnImeDismissedListener(listener: (() -> Unit)?) {
+        onImeDismissed = listener
+    }
+
+    override fun onCheckIsTextEditor(): Boolean = true
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
+            EditorInfo.IME_ACTION_DONE
+        outAttrs.initialSelStart = 0
+        outAttrs.initialSelEnd = 0
+        val target = xServer
+        return object : BaseInputConnection(this, true) {
+            private var closed = false
+            private fun active() = !closed && target != null && target === xServer
+
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                if (!active() || text == null) return false
+                editable?.clear()
+                return VnImeKeys.commit(text, ::sendImeStroke, onNonAsciiText)
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (!active() || beforeLength < 0 || afterLength < 0) return false
+                if (!editable.isNullOrEmpty()) return super.deleteSurroundingText(beforeLength, afterLength)
+                repeat(beforeLength.coerceAtMost(1024)) { sendImeStroke(VnImeKeys.Stroke(XKeycode.KEY_BKSP)) }
+                repeat(afterLength.coerceAtMost(1024)) { sendImeStroke(VnImeKeys.Stroke(XKeycode.KEY_DEL)) }
+                return true
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+                deleteSurroundingText(beforeLength, afterLength)
+
+            override fun performEditorAction(actionCode: Int): Boolean {
+                if (!active()) return false
+                sendImeStroke(VnImeKeys.Stroke(XKeycode.KEY_ENTER))
+                if (actionCode == EditorInfo.IME_ACTION_DONE) {
+                    context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(windowToken, 0)
+                }
+                return true
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (!active()) return false
+                val key = when (event.keyCode) {
+                    KeyEvent.KEYCODE_DEL -> XKeycode.KEY_BKSP
+                    KeyEvent.KEYCODE_FORWARD_DEL -> XKeycode.KEY_DEL
+                    KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> XKeycode.KEY_ENTER
+                    else -> return super.sendKeyEvent(event)
+                }
+                if (event.action == KeyEvent.ACTION_DOWN) sendImeStroke(VnImeKeys.Stroke(key))
+                return true
+            }
+
+            override fun closeConnection() {
+                closed = true
+                super.closeConnection()
+            }
+        }
+    }
+
+    private fun sendImeStroke(stroke: VnImeKeys.Stroke) {
+        val server = xServer ?: return
+        flushPendingKeyTap()
+        val shift = stroke.shift && KeyEvent.KEYCODE_SHIFT_LEFT !in pressedHardwareKeyEvents &&
+            KeyEvent.KEYCODE_SHIFT_RIGHT !in pressedHardwareKeyEvents
+        if (shift) server.injectKeyPress(XKeycode.KEY_SHIFT_L)
+        server.injectKeyPress(stroke.key)
+        server.injectKeyRelease(stroke.key)
+        if (shift) server.injectKeyRelease(XKeycode.KEY_SHIFT_L)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (!changed || width <= 0 || height <= 0) return
+        val density = resources.displayMetrics.density
+        val limit = (200 * density).toInt()
+        val side = minOf((24 * density).toInt(), width / 2)
+        val sideTop = (height - limit).coerceAtLeast(0)
+        val halfBar = minOf(limit, width) / 2
+        val barTop = (height - (48 * density).toInt()).coerceAtLeast(0)
+        ViewCompat.setSystemGestureExclusionRects(this, listOf(
+            Rect(0, sideTop, side, height),
+            Rect(width - side, sideTop, width, height),
+            Rect(width / 2 - halfBar, barTop, width / 2 + halfBar, height),
+        ))
     }
 
     fun setOnCtrlStateChangedListener(listener: ((Boolean) -> Unit)?) {
@@ -164,6 +264,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
             } else {
                 null
             }
+            if (isFocused) context.getSystemService(InputMethodManager::class.java)?.restartInput(this)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             applyBlock()
@@ -241,6 +342,12 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
         }
 
     fun updateGestureConfig(config: TouchGestureConfig) {
+        if (this.config != config) {
+            mainHandler.removeCallbacks(longPressRunnable)
+            releaseLongPressCtrl()
+            gestures.cancel(resetHistory = true)
+            releaseSlider()
+        }
         this.config = config
         xServerView?.renderer?.setCursorVisible(config.precisionTrackpadMode)
         xServerView?.renderer?.setAutoFitActiveWindow(config.autoFitActiveWindow)
@@ -330,138 +437,105 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
         }
     }
 
+    private fun releaseSlider() {
+        if (!sliderLeftHeld) return
+        sliderLeftHeld = false
+        if (Pointer.Button.BUTTON_LEFT !in pressedHardwareButtons) {
+            xServer?.injectPointerButtonRelease(Pointer.Button.BUTTON_LEFT)
+        }
+    }
+
+    private fun moveFinger(x: Float, y: Float, server: XServer) {
+        val point = if (config.precisionTrackpadMode) null else mapScreenToX(x, y)
+        when (gestures.move(x, y, point != null)) {
+            VnGestureState.Motion.START_DRAG -> {
+                // Pick up at DOWN, then follow the finger. Pressing first at the new position
+                // misses narrow slider thumbs and the scrollbar in the history window.
+                flushPendingPointerTap()
+                val start = mapScreenToX(gestures.startX, gestures.startY) ?: return
+                if (Pointer.Button.BUTTON_LEFT in pressedHardwareButtons) return
+                server.injectPointerMove(start.first, start.second)
+                server.injectPointerButtonPress(Pointer.Button.BUTTON_LEFT)
+                sliderLeftHeld = true
+                point?.let { server.injectPointerMove(it.first, it.second) }
+            }
+            VnGestureState.Motion.DRAG, VnGestureState.Motion.HOVER ->
+                point?.let { server.injectPointerMove(it.first, it.second) }
+            VnGestureState.Motion.TRACKPAD -> {
+                flushPendingPointerTap()
+                server.injectPointerMoveDelta(gestures.deltaX, gestures.deltaY)
+            }
+            VnGestureState.Motion.NONE -> Unit
+        }
+        if (!gestures.canLongPress) mainHandler.removeCallbacks(longPressRunnable)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val server = xServer ?: return true
-
-        // Hardware mouse & stylus touch/drag handling
-        if (isHardwarePointerEvent(event)) {
-            return handleHardwareTouchEvent(event, server)
-        }
-
+        if (isHardwarePointerEvent(event)) return handleHardwareTouchEvent(event, server)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                flushPendingPointerTap()
-                activePointerId = event.getPointerId(0)
-                gestureStartX = event.x
-                gestureStartY = event.y
-                lastTouchX = event.x
-                lastTouchY = event.y
-                gestureStartTimeMs = event.eventTime
-                maxPointerCount = 1
-                twoFingerDidScroll = false
-                twoFingerScrollAccum = 0f
-
+                mainHandler.removeCallbacks(longPressRunnable)
+                releaseSlider()
+                releaseLongPressCtrl()
                 val point = mapScreenToX(event.x, event.y)
-                if (!config.precisionTrackpadMode && config.directTouchEnabled) {
+                gestures.down(event.x, event.y, event.eventTime, point != null, config)
+                // A debounced tap must not shorten the previous 75ms click or drag its pointer.
+                if (!config.precisionTrackpadMode && config.directTouchEnabled && pendingReleaseButton == null) {
                     point?.let { (x, y) -> server.injectPointerMove(x, y) }
                 }
-
-                if (config.longPressCtrlSkip && !ctrlSkipLocked && point != null) {
-                    mainHandler.removeCallbacks(longPressRunnable)
-                    mainHandler.postDelayed(longPressRunnable, config.longPressThresholdMs)
+                if (gestures.canLongPress && !ctrlSkipLocked && point != null) {
+                    mainHandler.postAtTime(longPressRunnable, event.eventTime + config.longPressThresholdMs)
                 }
             }
-
             MotionEvent.ACTION_POINTER_DOWN -> {
                 mainHandler.removeCallbacks(longPressRunnable)
                 releaseLongPressCtrl()
-                maxPointerCount = maxOf(maxPointerCount, event.pointerCount)
-                if (event.pointerCount == 2) {
-                    twoFingerLastMidY = (event.getY(0) + event.getY(1)) * 0.5f
-                    twoFingerScrollAccum = 0f
-                    twoFingerDidScroll = false
-                }
+                if (gestures.pointerDown(event.pointerCount, event.midX(), event.midY())) releaseSlider()
             }
-
-            MotionEvent.ACTION_MOVE -> {
-                if (event.pointerCount == 2 && maxPointerCount == 2 && config.twoFingerVerticalScroll) {
-                    val midY = (event.getY(0) + event.getY(1)) * 0.5f
-                    val dy = midY - twoFingerLastMidY
-                    twoFingerLastMidY = midY
-                    twoFingerScrollAccum += dy
-                    val step = scrollStepPx
-                    while (abs(twoFingerScrollAccum) >= step) {
-                        val scrollUp = twoFingerScrollAccum > 0f
-                        val btn = if (scrollUp) Pointer.Button.BUTTON_SCROLL_UP else Pointer.Button.BUTTON_SCROLL_DOWN
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_UP -> {
+                if (event.pointerCount == 2) {
+                    gestures.scroll(event.midX(), event.midY()) { btn ->
+                        flushPendingPointerTap()
                         server.injectPointerButtonPress(btn)
                         server.injectPointerButtonRelease(btn)
-                        twoFingerScrollAccum += if (scrollUp) -step else step
-                        twoFingerDidScroll = true
                     }
-                } else if (event.pointerCount == 1) {
-                    val idx = event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
-                    val curX = event.getX(idx)
-                    val curY = event.getY(idx)
-                    val dist = hypot(curX - gestureStartX, curY - gestureStartY)
-                    if (dist > longPressSlopPx) {
-                        mainHandler.removeCallbacks(longPressRunnable)
-                    }
-                    if (config.precisionTrackpadMode) {
-                        val dx = ((curX - lastTouchX) * 1.25f).toInt()
-                        val dy = ((curY - lastTouchY) * 1.25f).toInt()
-                        if (dx != 0 || dy != 0) {
-                            server.injectPointerMoveDelta(dx, dy)
-                        }
-                    } else if (config.directTouchEnabled && dist > dragSlopPx && !ctrlLongPressActive) {
-                        mapScreenToX(curX, curY)?.let { (x, y) ->
-                            server.injectPointerMove(x, y)
-                        }
-                    }
-                    lastTouchX = curX
-                    lastTouchY = curY
-                }
+                } else if (event.pointerCount == 1) moveFinger(event.x, event.y, server)
             }
-
-            MotionEvent.ACTION_POINTER_UP -> {
-                val liftedIndex = event.actionIndex
-                if (event.getPointerId(liftedIndex) == activePointerId) {
-                    val newIndex = if (liftedIndex == 0) 1 else 0
-                    if (newIndex < event.pointerCount) {
-                        activePointerId = event.getPointerId(newIndex)
-                        lastTouchX = event.getX(newIndex)
-                        lastTouchY = event.getY(newIndex)
-                    }
-                }
-            }
-
             MotionEvent.ACTION_CANCEL -> releaseAllHeldInputs(clearLockedCtrl = false)
-
             MotionEvent.ACTION_UP -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                val wasLongPress = ctrlLongPressActive
                 releaseLongPressCtrl()
-
-                val duration = event.eventTime - gestureStartTimeMs
-                val idx = event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: 0
-                val endX = event.getX(idx)
-                val endY = event.getY(idx)
-                val travel = hypot(endX - gestureStartX, endY - gestureStartY)
-
-                if (!wasLongPress) {
-                    if (maxPointerCount == 2 && !twoFingerDidScroll && config.twoFingerTapRightClick && duration <= 420L) {
-                        // The first finger already positioned the pointer on DOWN; ignore taps starting in bars.
-                        if (config.precisionTrackpadMode || mapScreenToX(gestureStartX, gestureStartY) != null) {
-                            schedulePointerTap(server, Pointer.Button.BUTTON_RIGHT)
-                        }
-                    } else if (maxPointerCount == 1 && travel < tapSlopPx && duration <= 450L) {
-                        if (config.precisionTrackpadMode) {
-                            schedulePointerTap(server, Pointer.Button.BUTTON_LEFT)
-                        } else if (config.directTouchEnabled) {
-                            mapScreenToX(endX, endY)?.let { (x, y) ->
-                                server.injectPointerMove(x, y)
-                                schedulePointerTap(server, Pointer.Button.BUTTON_LEFT)
+                val point = mapScreenToX(event.x, event.y)
+                when (gestures.up(event.x, event.y, event.eventTime, point != null)) {
+                    VnGestureState.Finish.RELEASE_DRAG -> {
+                        if (sliderLeftHeld) point?.let { server.injectPointerMove(it.first, it.second) }
+                        releaseSlider()
+                    }
+                    VnGestureState.Finish.LEFT -> {
+                        flushPendingPointerTap()
+                        if (!config.precisionTrackpadMode) point?.let { server.injectPointerMove(it.first, it.second) }
+                        schedulePointerTap(server, Pointer.Button.BUTTON_LEFT)
+                    }
+                    VnGestureState.Finish.RIGHT -> {
+                        flushPendingPointerTap()
+                        if (!config.precisionTrackpadMode) {
+                            mapScreenToX(gestures.startX, gestures.startY)?.let {
+                                server.injectPointerMove(it.first, it.second)
                             }
                         }
+                        schedulePointerTap(server, Pointer.Button.BUTTON_RIGHT)
                     }
+                    VnGestureState.Finish.NONE -> Unit
                 }
-                activePointerId = MotionEvent.INVALID_POINTER_ID
-                maxPointerCount = 0
-                twoFingerDidScroll = false
             }
         }
         return true
     }
+
+    private fun MotionEvent.midX() = (getX(0) + getX(1)) * 0.5f
+    private fun MotionEvent.midY() = (getY(0) + getY(1)) * 0.5f
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         val server = xServer ?: return super.onGenericMotionEvent(event)
@@ -624,8 +698,200 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
         releaseHardwareButtons()
         // A canceled touch does not end an unrelated physical key press.
         if (clearLockedCtrl) releaseHardwareKeys()
-        activePointerId = MotionEvent.INVALID_POINTER_ID
-        maxPointerCount = 0
-        twoFingerDidScroll = false
+        gestures.cancel(resetHistory = clearLockedCtrl)
+        releaseSlider()
+    }
+}
+
+/**
+ * Gesture recognition in view pixels and MotionEvent uptime. No View, Handler or real clock is
+ * needed to replay a gesture. Pointer movement stays in the renderer's coordinate transform.
+ */
+internal class VnGestureState(private val density: Float) {
+    enum class Motion { NONE, START_DRAG, DRAG, HOVER, TRACKPAD }
+    enum class Finish { NONE, LEFT, RIGHT, RELEASE_DRAG }
+
+    val scrollStepPx = 28f * density
+    private val slop = 12f * density
+    private var config = TouchGestureConfig()
+    var startX = 0f
+        private set
+    var startY = 0f
+        private set
+    private var startTime = 0L
+    private var lastTap: Long? = null
+    private var maxPointers = 0
+    private var valid = false
+    private var moved = false
+    private var longPressed = false
+    private var dragging = false
+    private var twoFingerStartX = 0f
+    private var twoFingerStartY = 0f
+    private var twoFingerLastMidY = 0f
+    private var twoFingerScrollAccum = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var trackpadRemainderX = 0.0
+    private var trackpadRemainderY = 0.0
+    var deltaX = 0
+        private set
+    var deltaY = 0
+        private set
+
+    init { require(density > 0 && density.isFinite()) }
+
+    val canLongPress get() = valid && config.longPressCtrlSkip && maxPointers == 1 && !moved && !longPressed
+
+    fun down(x: Float, y: Float, time: Long, inViewport: Boolean, settings: TouchGestureConfig) {
+        config = settings
+        startX = x
+        startY = y
+        lastX = x
+        lastY = y
+        startTime = time
+        maxPointers = 1
+        valid = inViewport || config.precisionTrackpadMode
+        moved = false
+        dragging = false
+        longPressed = false
+        twoFingerScrollAccum = 0f
+    }
+
+    fun longPress(time: Long): Boolean {
+        if (!canLongPress || time - startTime < config.longPressThresholdMs) return false
+        longPressed = true
+        return true
+    }
+
+    /** The second finger takes over the gesture. The caller releases any outstanding slider press. */
+    fun pointerDown(count: Int, midX: Float, midY: Float): Boolean {
+        val release = dragging
+        dragging = false
+        maxPointers = maxOf(maxPointers, count)
+        if (maxPointers == 2) {
+            twoFingerStartX = midX
+            twoFingerStartY = midY
+            twoFingerLastMidY = midY
+            twoFingerScrollAccum = 0f
+        }
+        return release
+    }
+
+    fun scroll(midX: Float, midY: Float, send: (Pointer.Button) -> Unit) {
+        if (!valid || maxPointers != 2 || longPressed || !midY.isFinite()) return
+        if (hypot(midX - twoFingerStartX, midY - twoFingerStartY) > slop) moved = true
+        if (!config.twoFingerVerticalScroll) return
+        twoFingerScrollAccum += midY - twoFingerLastMidY
+        twoFingerLastMidY = midY
+        while (abs(twoFingerScrollAccum) >= scrollStepPx) {
+            // Android Y increases downwards. Subtract the signed step and keep sub-step motion.
+            val scrollUp = twoFingerScrollAccum < 0f
+            send(if (scrollUp) Pointer.Button.BUTTON_SCROLL_UP else Pointer.Button.BUTTON_SCROLL_DOWN)
+            twoFingerScrollAccum += if (scrollUp) scrollStepPx else -scrollStepPx
+            moved = true
+        }
+    }
+
+    fun move(x: Float, y: Float, inViewport: Boolean = true): Motion {
+        if (maxPointers != 1 || !valid || longPressed) return Motion.NONE
+        if (hypot(x - startX, y - startY) > slop) moved = true
+        if (config.precisionTrackpadMode) {
+            trackpadRemainderX += (x - lastX) * 1.25
+            trackpadRemainderY += (y - lastY) * 1.25
+            lastX = x
+            lastY = y
+            deltaX = trackpadRemainderX.toInt()
+            deltaY = trackpadRemainderY.toInt()
+            trackpadRemainderX -= deltaX
+            trackpadRemainderY -= deltaY
+            return if (deltaX != 0 || deltaY != 0) Motion.TRACKPAD else Motion.NONE
+        }
+        if (!config.directTouchEnabled || !moved || !inViewport) return Motion.NONE
+        if (!config.enableSliderDrag) return Motion.HOVER
+        if (dragging) return Motion.DRAG
+        dragging = true
+        return Motion.START_DRAG
+    }
+
+    fun up(x: Float, y: Float, time: Long, inViewport: Boolean): Finish {
+        val duration = time - startTime
+        val result = when {
+            dragging -> Finish.RELEASE_DRAG
+            !valid || longPressed || moved -> Finish.NONE
+            maxPointers == 2 && config.twoFingerTapRightClick && duration in 0..420L -> Finish.RIGHT
+            maxPointers != 1 || duration !in 0..450L || hypot(x - startX, y - startY) > slop -> Finish.NONE
+            !config.precisionTrackpadMode && (!config.directTouchEnabled || !inViewport) -> Finish.NONE
+            config.tapDebounceMs > 0 && lastTap?.let { time - it in 0 until config.tapDebounceMs } == true -> Finish.NONE
+            else -> {
+                lastTap = time
+                Finish.LEFT
+            }
+        }
+        cancel()
+        return result
+    }
+
+    fun cancel(resetHistory: Boolean = false): Boolean {
+        val release = dragging
+        valid = false
+        dragging = false
+        maxPointers = 0
+        if (resetHistory) {
+            lastTap = null
+            trackpadRemainderX = 0.0
+            trackpadRemainderY = 0.0
+        }
+        return release
+    }
+}
+
+/** US physical X11 layout, matching Keyboard.createKeyboard. Keep UTF-16 runs intact for a host paste hook. */
+internal object VnImeKeys {
+    data class Stroke(val key: XKeycode, val shift: Boolean = false)
+
+    private val ascii = buildMap {
+        fun bind(base: Char, shifted: Char, key: XKeycode) {
+            put(base, Stroke(key))
+            put(shifted, Stroke(key, true))
+        }
+        for (letter in 'a'..'z') bind(letter, letter.uppercaseChar(), XKeycode.valueOf("KEY_${letter.uppercaseChar()}"))
+        for ((index, shifted) in ")!@#$%^&*(".withIndex()) {
+            bind('0' + index, shifted, XKeycode.valueOf("KEY_$index"))
+        }
+        bind('\u0060', '~', XKeycode.KEY_GRAVE)
+        bind('-', '_', XKeycode.KEY_MINUS)
+        bind('=', '+', XKeycode.KEY_EQUAL)
+        bind('[', '{', XKeycode.KEY_BRACKET_LEFT)
+        bind(']', '}', XKeycode.KEY_BRACKET_RIGHT)
+        bind('\\', '|', XKeycode.KEY_BACKSLASH)
+        bind(';', ':', XKeycode.KEY_SEMICOLON)
+        bind('\'', '"', XKeycode.KEY_APOSTROPHE)
+        bind(',', '<', XKeycode.KEY_COMMA)
+        bind('.', '>', XKeycode.KEY_PERIOD)
+        bind('/', '?', XKeycode.KEY_SLASH)
+        put(' ', Stroke(XKeycode.KEY_SPACE))
+        put('\t', Stroke(XKeycode.KEY_TAB))
+        put('\n', Stroke(XKeycode.KEY_ENTER))
+        put('\r', Stroke(XKeycode.KEY_ENTER))
+        put('\b', Stroke(XKeycode.KEY_BKSP))
+        put('\u007f', Stroke(XKeycode.KEY_DEL))
+    }
+
+    fun commit(text: CharSequence, send: (Stroke) -> Unit, nonAscii: ((String) -> Unit)?): Boolean {
+        if (nonAscii == null && text.any { it !in ascii }) return false
+        var i = 0
+        while (i < text.length) {
+            val key = ascii[text[i]]
+            if (key != null) {
+                send(key)
+                if (text[i] == '\r' && text.getOrNull(i + 1) == '\n') i++
+                i++
+            } else {
+                val first = i++
+                while (i < text.length && text[i] !in ascii) i++
+                nonAscii?.invoke(text.subSequence(first, i).toString())
+            }
+        }
+        return true
     }
 }

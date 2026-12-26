@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.StatFs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,20 +18,25 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
-import java.nio.file.LinkOption
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.coroutines.CoroutineContext
 
 enum class FastGameCopyPhase {
     NOT_IMPORTED,
@@ -63,29 +69,76 @@ data class FastGameStorageState(
     val lastSyncedAtEpochMs: Long = 0L,
     val lastSyncErrorZh: String? = null,
     val progress: FastGameCopyProgress? = null,
+    val sessionPhase: FastSessionPhase? = null,
+    val sessionDirty: Boolean = false,
+    val conflicts: List<FastSaveConflict> = emptyList(),
+    val skippedLargeFiles: List<String> = emptyList(),
+    val pendingRefreshFiles: List<String> = emptyList(),
 ) {
     val isReady: Boolean get() = phase == FastGameCopyPhase.READY
-    val isBusy: Boolean
-        get() = phase == FastGameCopyPhase.COPYING ||
-            phase == FastGameCopyPhase.SYNCING ||
-            phase == FastGameCopyPhase.RELEASING
+    val isBusy: Boolean get() = sessionPhase != null || phase == FastGameCopyPhase.COPYING ||
+        phase == FastGameCopyPhase.SYNCING || phase == FastGameCopyPhase.RELEASING
+    val hasPendingIssues: Boolean get() = !lastSyncErrorZh.isNullOrBlank() ||
+        (sessionDirty && sessionPhase == null) || conflicts.isNotEmpty() || skippedLargeFiles.isNotEmpty()
+    val syncOutcome: FastSyncOutcome get() = when {
+        conflicts.isNotEmpty() -> FastSyncOutcome.CONFLICTS_PENDING
+        skippedLargeFiles.isNotEmpty() -> FastSyncOutcome.PARTIAL_LARGE_FILES
+        hasPendingIssues -> FastSyncOutcome.FAILED
+        else -> FastSyncOutcome.ALL_SYNCED
+    }
 }
+
+enum class FastSessionPhase { RUNNING, PENDING_SYNC, SYNCING }
+enum class FastSyncOutcome { ALL_SYNCED, CONFLICTS_PENDING, PARTIAL_LARGE_FILES, FAILED }
+
+@Serializable
+data class FastSaveConflict(
+    val relPath: String,
+    val internalSizeBytes: Long,
+    val internalMtimeMs: Long,
+    val internalSha256: String,
+    val externalSizeBytes: Long,
+    val externalMtimeMs: Long,
+    val externalSha256: String,
+)
 
 data class FastSaveSyncResult(
     val syncedFileCount: Int,
     val syncedBytes: Long,
     val skippedLargeFiles: List<String> = emptyList(),
+    val conflicts: List<FastSaveConflict> = emptyList(),
+    val pendingRefreshFiles: List<String> = emptyList(),
+    val errorZh: String? = null,
+    val exportedLargeFiles: List<String> = emptyList(),
+) {
+    val outcome: FastSyncOutcome get() = when {
+        errorZh != null -> FastSyncOutcome.FAILED
+        conflicts.isNotEmpty() -> FastSyncOutcome.CONFLICTS_PENDING
+        skippedLargeFiles.isNotEmpty() -> FastSyncOutcome.PARTIAL_LARGE_FILES
+        else -> FastSyncOutcome.ALL_SYNCED
+    }
+    val hasPendingIssues: Boolean get() = outcome != FastSyncOutcome.ALL_SYNCED
+}
+
+class FastSavePendingException(val syncResult: FastSaveSyncResult) : IllegalStateException(
+    syncResult.errorZh ?: buildList {
+        if (syncResult.conflicts.isNotEmpty()) add("有 ${syncResult.conflicts.size} 个存档冲突，请选择要保留的版本")
+        if (syncResult.skippedLargeFiles.isNotEmpty()) add("有超过 32 MiB 的变动文件，请手动回写或导出后再释放")
+    }.joinToString("。"),
 )
 
 @Serializable
 internal data class FastGameMetaEntry(
     val size: Long,
     val mtimeMs: Long,
+    val commonSha256: String? = null,
+    // FUSE and internal filesystems need not store the same timestamp precision.
+    val externalMtimeMs: Long? = null,
 )
 
 @Serializable
 internal data class FastGameMeta(
-    val schemaVersion: Int = 1,
+    val schemaVersion: Int = 1, // v1 omitted this field in some manifests.
     val dirKey: String,
     val sourceDirPath: String,
     val totalBytes: Long,
@@ -94,19 +147,56 @@ internal data class FastGameMeta(
     val lastSyncedAtEpochMs: Long = 0L,
     val lastSyncErrorZh: String? = null,
     val baselineFiles: Map<String, FastGameMetaEntry> = emptyMap(),
-)
+    val generation: String = "",
+    val sessionDirty: Boolean = false,
+    val conflicts: List<FastSaveConflict> = emptyList(),
+    val skippedLargeFiles: List<String> = emptyList(),
+    val pendingRefreshFiles: List<String> = emptyList(),
+) {
+    val pending get() = sessionDirty || !lastSyncErrorZh.isNullOrBlank() ||
+        conflicts.isNotEmpty() || skippedLargeFiles.isNotEmpty()
+}
 
 /**
- * Workgroup-level fast internal storage manager (`filesDir/fast_games/<dirKey>/`).
- *
- * Copies a game directory onto native app-private F2FS/ext4 storage to eliminate Android 11–16
- * `/storage/emulated/0` FUSE round-trips while keeping the original external directory as a
- * read-only baseline and incrementally writing back small modified/new save files on exit and
- * before space release.
- *
- * Uses `.shiori_fast_meta.json` inside each `<dirKey>` directory as the single source of truth
- * (zero Room schema migration required).
+ * SavePaths is internal to :core-vn. Keep this boundary identical for Wine and WebView targets.
+ * Check the whole tree (including parent components) before replacing the first file.
  */
+internal object RuntimeSavePaths {
+    private val device = Regex("""(?i)(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?""")
+    private val programs = setOf("exe", "dll", "sys", "ocx", "ax")
+
+    fun portable(path: String): String = Normalizer.normalize(path, Normalizer.Form.NFC).lowercase(Locale.ROOT)
+
+    fun checkRelative(path: String) {
+        require(path.length in 1..1024)
+        val parts = path.split('/')
+        require(parts.size <= 40 && parts.all { part ->
+            part.length in 1..255 && part != "." && part != ".." &&
+                !part.endsWith('.') && !part.endsWith(' ') && !device.matches(part) &&
+                part.none { it.isISOControl() || it in "\\:<>\"|?*" }
+        }) { "存档路径无效：$path" }
+    }
+
+    fun isControl(path: String): Boolean {
+        val parts = portable(path).split('/')
+        val name = parts.last()
+        return parts.any { it.startsWith(".shiori") } ||
+            (name.startsWith('.') && ("manifest" in name || "control" in name || "meta" in name))
+    }
+
+    fun isProtected(path: String): Boolean = isControl(path) ||
+        path.substringAfterLast('/').substringAfterLast('.', "").lowercase(Locale.ROOT) in programs
+
+    fun resolve(root: File, path: String): File {
+        checkRelative(path)
+        val target = File(root, path)
+        ArchiveExtractor.assertNoSymlinkAncestors(root, target)
+        check(!Files.isSymbolicLink(target.toPath())) { "拒绝读写存档链接：$path" }
+        return target
+    }
+}
+
+/** One instance per application. A short operation mutex and a session owner span asynchronous exit. */
 class FastGameStorageManager internal constructor(
     private val fastGamesRoot: File,
     private val availableBytesProvider: () -> Long,
@@ -116,915 +206,1046 @@ class FastGameStorageManager internal constructor(
         availableBytesProvider = { queryAvailableBytes(fastGamesRoot) },
     )
 
-    private val json = Json {
-        ignoreUnknownKeys = true
-        prettyPrint = true
-        encodeDefaults = true
-    }
+    private val metaRoot = File(fastGamesRoot.absoluteFile.parentFile, "fast_game_meta")
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
     private val dirMutexes = ConcurrentHashMap<String, Mutex>()
-    private val activeTempEntries = ConcurrentHashMap.newKeySet<String>()
-    private val scanLock = Any()
-
+    private val owners = ConcurrentHashMap<String, String>()
     private val _states = MutableStateFlow<Map<String, FastGameStorageState>>(emptyMap())
-
-    /** Map keyed by canonical external `gameDirPath` -> current fast storage state. */
     val states: StateFlow<Map<String, FastGameStorageState>> = _states.asStateFlow()
 
-    private data class SourceFileEntry(
-        val file: File,
-        val relativePath: String,
-        val sizeBytes: Long,
-    )
+    private inner class Copy(val norm: String) {
+        val source = File(norm)
+        val key = computeDirKey(source)
+        val dir = File(fastGamesRoot, key)
+        val control = File(metaRoot, "$key.json")
+        val lock get() = dirMutexes.computeIfAbsent(key) { Mutex() }
+        val owner get() = owners[key]
 
-    fun getFastGamesRoot(): File = fastGamesRoot
+        fun state(
+            meta: FastGameMeta? = null,
+            phase: FastGameCopyPhase = if (meta == null) FastGameCopyPhase.NOT_IMPORTED else FastGameCopyPhase.READY,
+            sessionPhase: FastSessionPhase? = null,
+            error: String? = meta?.lastSyncErrorZh,
+        ) = FastGameStorageState(
+            dirKey = key, externalDirPath = norm, fastDirPath = dir.absolutePath, phase = phase,
+            totalBytes = meta?.totalBytes ?: 0, fileCount = meta?.fileCount ?: 0,
+            copiedAtEpochMs = meta?.copiedAtEpochMs ?: 0, lastSyncedAtEpochMs = meta?.lastSyncedAtEpochMs ?: 0,
+            lastSyncErrorZh = error, sessionPhase = sessionPhase, sessionDirty = meta?.sessionDirty == true,
+            conflicts = meta?.conflicts.orEmpty(), skippedLargeFiles = meta?.skippedLargeFiles.orEmpty(),
+            pendingRefreshFiles = meta?.pendingRefreshFiles.orEmpty(),
+        )
 
-    fun isBusyForDir(externalDirPath: String): Boolean {
-        val norm = normalizeExternalPath(externalDirPath)
-        return _states.value[norm]?.isBusy == true
+        fun publish(state: FastGameStorageState?) {
+            _states.update { if (state == null) it - norm else it + (norm to state) }
+        }
+
+        fun corrupt() = state(phase = FastGameCopyPhase.CORRUPT, error = CORRUPT_WARNING)
+        fun canResolve(meta: FastGameMeta): Boolean {
+            val live = _states.value[norm]
+            return live?.phase != FastGameCopyPhase.CORRUPT && meta.pendingRefreshFiles.isEmpty() &&
+                if (owner == null) !meta.pending else live?.sessionPhase == FastSessionPhase.RUNNING
+        }
+
+        fun backups() = fastGamesRoot.listFiles { file ->
+            BACKUP.matchEntire(file.name)?.groupValues?.get(1) == key
+        }.orEmpty().sortedBy { it.name }
+
+        fun load(): FastGameMeta? {
+            check(!Files.isSymbolicLink(fastGamesRoot.toPath()) && !Files.isSymbolicLink(metaRoot.toPath())) {
+                CORRUPT_WARNING
+            }
+            check(backups().isEmpty()) { CORRUPT_WARNING }
+            if (!dir.existsNoFollow() && !control.existsNoFollow()) return null
+            check(dir.isDirectoryNoFollow()) { CORRUPT_WARNING }
+            if (!control.existsNoFollow()) migrateLegacy(this)
+            return checkNotNull(readManaged(this)) { CORRUPT_WARNING }
+        }
+
+        fun refresh() {
+            if (owner != null) return
+            val snapshot = runCatching {
+                load()?.let { if (hasBrokenExecutable(dir, it)) corrupt() else state(it) }
+            }.getOrElse { corrupt() }
+            publish(snapshot)
+        }
     }
 
-    fun getStateForDir(externalDirPath: String): FastGameStorageState? {
-        val norm = normalizeExternalPath(externalDirPath)
-        return _states.value[norm]
+    private fun copyFor(path: String) = Copy(normalizeExternalPath(path))
+
+    fun getFastGamesRoot(): File = fastGamesRoot
+    fun isBusyForDir(externalDirPath: String): Boolean = copyFor(externalDirPath).let {
+        it.owner != null || it.lock.isLocked || _states.value[it.norm]?.isBusy == true
+    }
+    fun getStateForDir(externalDirPath: String): FastGameStorageState? =
+        _states.value[normalizeExternalPath(externalDirPath)]
+
+    private suspend fun <T> operation(
+        path: String,
+        sessionId: String? = null,
+        refreshOnExit: Boolean = true,
+        block: suspend Copy.() -> T,
+    ): Result<T> = withContext(Dispatchers.IO) {
+        val copy = copyFor(path)
+        if (!copy.lock.tryLock()) return@withContext Result.failure(IllegalStateException(BUSY))
+        var failed = true
+        try {
+            check(copy.owner == sessionId) { BUSY }
+            val result = copy.block()
+            failed = false
+            Result.success(result)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            try {
+                if (refreshOnExit && copy.owner == null && (failed || _states.value[copy.norm]?.isBusy == true)) {
+                    copy.refresh()
+                }
+            } finally {
+                copy.lock.unlock()
+            }
+        }
     }
 
     /**
-     * Runs [block] while holding the per-workgroup directory mutex and passing the resolved ready
-     * fast copy (if any); if a ready fast copy was active, automatically mirrors any modified/new
-     * small files back to the verified external directory before releasing the lock.
+     * Call before launching. Check both trees even after a clean exit: another device may have
+     * updated or created a slot while the app was closed. A dirty restart requires an explicit sync.
      */
+    suspend fun acquireSessionOccupancy(externalDirPath: String, sessionId: String): Boolean {
+        require(sessionId.isNotBlank())
+        var acquired: Copy? = null
+        try {
+            return operation(externalDirPath) {
+                val meta = prepareForWrite()
+                owners[key] = sessionId
+                acquired = this
+                publish(state(meta, sessionPhase = FastSessionPhase.RUNNING))
+            }.isSuccess
+        } catch (ce: CancellationException) {
+            // withContext can discard its result during dispatch back to a cancelled caller.
+            acquired?.let { releaseSessionOccupancy(it.norm, sessionId) }
+            throw ce
+        }
+    }
+
+    /** The owner remains held while the exit job is queued, including for external-only sessions. */
+    fun markSessionPendingSync(externalDirPath: String, sessionId: String): Boolean {
+        val copy = copyFor(externalDirPath)
+        if (!copy.lock.tryLock()) return false
+        return try {
+            if (copy.owner != sessionId) return false
+            _states.update { states ->
+                states[copy.norm]?.let { states + (copy.norm to it.copy(sessionPhase = FastSessionPhase.PENDING_SYNC)) }
+                    ?: states
+            }
+            true
+        } finally {
+            copy.lock.unlock()
+        }
+    }
+
+    /** Call in the exit job's finally block. Never clears sessionDirty on a failed/cancelled exit. */
+    suspend fun releaseSessionOccupancy(externalDirPath: String, sessionId: String): Boolean =
+        withContext(NonCancellable + Dispatchers.IO) {
+            val copy = copyFor(externalDirPath)
+            // A concurrent status read or the tail of the exit job must not strand the owner.
+            copy.lock.withLock {
+                if (!owners.remove(copy.key, sessionId)) return@withLock false
+                val live = _states.value[copy.norm]
+                copy.publish(live?.takeUnless { it.phase == FastGameCopyPhase.NOT_IMPORTED }?.copy(sessionPhase = null))
+                true
+            }
+        }
+
+    private suspend fun Copy.prepareForWrite(): FastGameMeta? {
+        val meta = load() ?: return null
+        check(!meta.pending) { meta.lastSyncErrorZh ?: DIRTY_WARNING }
+        check(!hasBrokenExecutable(dir, meta)) { CORRUPT_WARNING }
+        val refreshed = reconcile(meta, refreshInternal = true)
+        ensureComplete(refreshed.result)
+        return refreshed.meta
+    }
+
+    /** Save imports share the directory lock with launches and report incomplete writeback. */
     suspend fun <T> withDirLockAndOptionalSync(
         externalDirPath: String,
         block: suspend (readyFastDir: File?) -> T,
-    ): T = withContext(Dispatchers.IO) {
-        val norm = normalizeExternalPath(externalDirPath)
-        val dirKey = computeDirKey(File(norm))
-        val mutex = dirMutexes.computeIfAbsent(dirKey) { Mutex() }
-        mutex.withLock {
-            val fastDir = resolveReadyFastDir(norm)
-            val result = block(fastDir)
-            if (fastDir != null) {
-                syncModifiedFilesBackLocked(norm, dirKey)
-            }
-            result
-        }
-    }
+    ): T = operation(externalDirPath) {
+        val meta = prepareForWrite()
+        publish(state(meta, phase = FastGameCopyPhase.SYNCING))
+        val result = block(if (meta != null) dir else null)
+        if (meta != null) ensureComplete(reconcile(meta).result)
+        result
+    }.getOrThrow()
 
-    /**
-     * Returns the ready internal fast directory for [externalDirPath] iff its directory,
-     * `.shiori_fast_meta.json` manifest, schemaVersion, dirKey, and sourceDirPath match are intact
-     * and no copy/release operation is currently in progress.
-     */
     fun resolveReadyFastDir(externalDirPath: String): File? {
-        val norm = normalizeExternalPath(externalDirPath)
-        val live = _states.value[norm]
-        if (live != null && (live.phase == FastGameCopyPhase.COPYING || live.phase == FastGameCopyPhase.RELEASING)) {
-            return null
+        val copy = copyFor(externalDirPath)
+        if (!copy.lock.tryLock()) return null
+        return try {
+            val meta = copy.load() ?: return null
+            copy.dir.takeIf { copy.canResolve(meta) }
+        } catch (_: Exception) {
+            if (copy.owner == null) copy.publish(copy.corrupt())
+            null
+        } finally {
+            copy.lock.unlock()
         }
-        val dirKey = computeDirKey(File(norm))
-        val fastDir = File(fastGamesRoot, dirKey)
-        if (!Files.isDirectory(fastDir.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
-        val meta = readValidatedMeta(fastDir, expectedDirKey = dirKey, expectedNormExternal = norm) ?: return null
-        return if (meta.dirKey == dirKey) fastDir else null
     }
 
-    /**
-     * Resolves an intact internal fast directory AND verifies that [relativeExePath] is a regular,
-     * non-empty file inside it whose size matches the baseline imported size (protecting against
-     * zero-byte or truncated executables while never deleting the fast copy or its saves).
-     */
     fun resolveReadyExecutable(externalDirPath: String, relativeExePath: String): Pair<File, File>? {
-        val norm = normalizeExternalPath(externalDirPath)
-        val fastDir = resolveReadyFastDir(norm) ?: return null
-        val dirKey = computeDirKey(File(norm))
-        val meta = readValidatedMeta(fastDir, expectedDirKey = dirKey, expectedNormExternal = norm) ?: return null
-        val fastCanon = runCatching { fastDir.canonicalFile }.getOrNull() ?: return null
-        if (!Files.isDirectory(fastCanon.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
-
-        val cleanRel = relativeExePath.replace('\\', '/').trimStart('/')
-        if (cleanRel.isEmpty() || cleanRel.split('/').any { it == ".." || it.isEmpty() }) return null
-        val fastExe = runCatching { File(fastCanon, cleanRel).canonicalFile }.getOrNull() ?: return null
-        if (fastExe.path != fastCanon.path && !fastExe.path.startsWith(fastCanon.path + File.separator)) {
-            return null
+        val copy = copyFor(externalDirPath)
+        if (!copy.lock.tryLock()) return null
+        return try {
+            val meta = copy.load() ?: return null
+            if (!copy.canResolve(meta)) return null
+            val rel = relativeExePath.replace('\\', '/')
+            val portable = RuntimeSavePaths.portable(rel)
+            val name = if (rel in meta.baselineFiles) rel else meta.baselineFiles.keys.firstOrNull {
+                RuntimeSavePaths.portable(it) == portable
+            } ?: return null
+            val exe = RuntimeSavePaths.resolve(copy.dir, name)
+            if (!exe.isRegular() || exe.length() <= 0 || exe.length() != meta.baselineFiles.getValue(name).size) {
+                if (copy.owner == null) copy.publish(copy.corrupt())
+                null
+            } else copy.dir to exe
+        } catch (_: Exception) {
+            if (copy.owner == null) copy.publish(copy.corrupt())
+            null
+        } finally {
+            copy.lock.unlock()
         }
-        if (!Files.isRegularFile(fastExe.toPath(), LinkOption.NOFOLLOW_LINKS)) return null
-        val actualLen = fastExe.length()
-        if (actualLen <= 0L) return null
-        val expectedEntry = meta.baselineFiles[cleanRel]
-            ?: meta.baselineFiles.entries.firstOrNull { it.key.equals(cleanRel, ignoreCase = true) }?.value
-            ?: return null
-        if (actualLen != expectedEntry.size) {
-            return null
-        }
-        return fastCanon to fastExe
     }
 
-    /**
-     * Probes known bookshelf external directories so any on-disk `<dirKey>` directory whose
-     * manifest is missing, corrupt, or mismatched still surfaces [FastGameCopyPhase.CORRUPT]
-     * across cold restarts instead of appearing as [FastGameCopyPhase.NOT_IMPORTED], without
-     * rewriting or deleting the unreadable directory.
-     */
+    private fun hasBrokenExecutable(dir: File, meta: FastGameMeta): Boolean =
+        meta.baselineFiles.any { (name, info) ->
+            name.endsWith(".exe", true) && runCatching {
+                val file = RuntimeSavePaths.resolve(dir, name)
+                !file.isRegular() || file.length() == 0L || file.length() != info.size
+            }.getOrDefault(true)
+        }
+
     fun refreshKnownExternalDirs(externalDirPaths: Collection<String>) {
-        if (externalDirPaths.isEmpty()) return
-        val corruptDetected = linkedMapOf<String, FastGameStorageState>()
-        for (rawPath in externalDirPaths) {
-            val norm = normalizeExternalPath(rawPath)
-            val dirKey = computeDirKey(File(norm))
-            val fastDir = File(fastGamesRoot, dirKey)
-            if (!Files.exists(fastDir.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
-            if (readValidatedMeta(fastDir, expectedDirKey = dirKey, expectedNormExternal = norm) == null) {
-                corruptDetected[norm] = FastGameStorageState(
-                    dirKey = dirKey,
-                    externalDirPath = norm,
-                    fastDirPath = fastDir.absolutePath,
-                    phase = FastGameCopyPhase.CORRUPT,
-                    lastSyncErrorZh = CORRUPT_META_WARNING_ZH,
-                )
+        for (path in externalDirPaths) {
+            val copy = copyFor(path)
+            if (!copy.lock.tryLock()) continue
+            try {
+                copy.refresh()
+            } finally {
+                copy.lock.unlock()
             }
-        }
-        if (corruptDetected.isEmpty()) return
-        _states.update { current ->
-            val merged = LinkedHashMap(current)
-            for ((norm, state) in corruptDetected) {
-                if (merged[norm]?.isBusy != true) {
-                    merged[norm] = state
-                }
-            }
-            merged
         }
     }
 
-    /**
-     * Recovers any valid `.bak` directory whose primary `<dirKey>` was lost mid-swap, cleans
-     * leftover `.staging` and superseded `.bak` directories, and refreshes [states] from disk.
-     */
+    /** Only reclaim our staging names. A backup may contain the sole surviving copy of a save. */
     fun cleanupOrphanStagingAndRefresh(): Int {
-        synchronized(scanLock) {
-            fastGamesRoot.mkdirs()
-            var removedOrphans = 0
-            val children = fastGamesRoot.listFiles().orEmpty()
+        ensureRoots()
+        var removed = 0
+        val keys = mutableSetOf<String>()
+        for (file in fastGamesRoot.listFiles().orEmpty()) {
+            val stagingKey = STAGING.matchEntire(file.name)?.groupValues?.get(1)
+            if (stagingKey != null) {
+                val lock = dirMutexes.computeIfAbsent(stagingKey) { Mutex() }
+                if (!lock.tryLock()) continue
+                try {
+                    if (runCatching { ArchiveExtractor.deleteRecursivelyNoFollow(file) }.isSuccess) removed++
+                } finally {
+                    lock.unlock()
+                }
+            } else if (DIR_KEY.matches(file.name)) keys += file.name
+            else BACKUP.matchEntire(file.name)?.let { keys += it.groupValues[1] }
+        }
+        for (file in metaRoot.listFiles().orEmpty()) {
+            if (file.extension == "json" && DIR_KEY.matches(file.nameWithoutExtension)) keys += file.nameWithoutExtension
+        }
+        for (key in keys) {
+            val lock = dirMutexes.computeIfAbsent(key) { Mutex() }
+            if (!lock.tryLock()) continue
+            try {
+                if (owners.containsKey(key)) continue
+                val dir = File(fastGamesRoot, key)
+                val control = File(metaRoot, "$key.json")
+                val raw = if (control.existsNoFollow()) readJson(control) else if (dir.isDirectoryNoFollow()) {
+                    readJson(File(dir, LEGACY_META_FILENAME))
+                } else null
+                val norm = raw?.sourceDirPath?.takeIf { raw.dirKey == key && File(it).isAbsolute &&
+                    normalizeExternalPath(it) == it && computeDirKey(File(it)) == key }
+                    ?: _states.value.values.firstOrNull { it.dirKey == key }?.externalDirPath ?: continue
+                val copy = Copy(norm)
+                // Only a generation paired with this external manifest can be restored by rename.
+                // Never guess between multiple backups or use a writable v1 manifest as authority.
+                if (!dir.existsNoFollow()) {
+                    val backup = copy.backups().singleOrNull()
+                    if (backup != null && readManaged(copy, backup) != null) {
+                        runCatching { moveDirectory(backup, dir) }
+                    }
+                }
+                copy.refresh()
+            } finally {
+                lock.unlock()
+            }
+        }
+        return removed
+    }
 
-            // Pass 1: clean incomplete .staging directories and recover valid .bak if primary target is missing.
-            val bakEntries = mutableListOf<File>()
-            for (child in children) {
-                val name = child.name
-                if (name in activeTempEntries) continue
-                when {
-                    name.contains(".staging") -> {
-                        if (runCatching { ArchiveExtractor.deleteRecursivelyNoFollow(child) }.isSuccess) {
-                            removedOrphans++
-                        }
-                    }
-                    BAK_DIR_REGEX.matches(name) -> bakEntries.add(child)
-                }
-            }
-            for (bak in bakEntries) {
-                val match = BAK_DIR_REGEX.matchEntire(bak.name) ?: continue
-                val dirKey = match.groupValues[1]
-                val primaryTarget = File(fastGamesRoot, dirKey)
-                val primaryExists = Files.exists(primaryTarget.toPath(), LinkOption.NOFOLLOW_LINKS)
-                val bakMeta = readMeta(bak)?.takeIf { it.schemaVersion == SUPPORTED_SCHEMA_VERSION && it.dirKey == dirKey }
-                if (!primaryExists && bakMeta != null) {
-                    // Process was killed between moving target -> .bak and staging -> target: restore .bak!
-                    runCatching { moveDirAtomicOrRename(bak, primaryTarget) }
-                } else if (primaryExists) {
-                    val primaryMeta = readMeta(primaryTarget)?.takeIf {
-                        it.schemaVersion == SUPPORTED_SCHEMA_VERSION && it.dirKey == dirKey
-                    }
-                    // Only discard .bak once primary target is validated AND .bak carries no unsynced error.
-                    if (primaryMeta != null && bakMeta?.lastSyncErrorZh == null) {
-                        if (runCatching { ArchiveExtractor.deleteRecursivelyNoFollow(bak) }.isSuccess) {
-                            removedOrphans++
-                        }
-                    }
-                }
-            }
-
-            // Pass 2: discover all valid committed <dirKey> directories.
-            val discovered = linkedMapOf<String, FastGameStorageState>()
-            for (child in fastGamesRoot.listFiles().orEmpty()) {
-                val name = child.name
-                if (!DIR_KEY_REGEX.matches(name) || !Files.isDirectory(child.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                    continue
-                }
-                val meta = readMeta(child) ?: continue
-                if (meta.schemaVersion != SUPPORTED_SCHEMA_VERSION || meta.dirKey != name) continue
-                val normSource = normalizeExternalPath(meta.sourceDirPath)
-                if (computeDirKey(File(normSource)) != name) continue
-                discovered[normSource] = meta.toReadyState(child)
-            }
-            _states.update { current ->
-                val merged = linkedMapOf<String, FastGameStorageState>()
-                merged.putAll(discovered)
-                for ((extPath, state) in current) {
-                    if (state.isBusy) {
-                        merged[extPath] = state
-                    }
-                }
-                merged
-            }
-            return removedOrphans
+    private fun ensureRoots() {
+        for (root in listOf(fastGamesRoot, metaRoot)) {
+            check(!Files.isSymbolicLink(root.toPath())) { CORRUPT_WARNING }
+            Files.createDirectories(root.toPath())
+            check(root.isDirectoryNoFollow())
         }
     }
 
-    /**
-     * Copies [externalDirPath] into `fast_games/<dirKey>/` via staging + atomic rename.
-     * Publishes [FastGameCopyPhase.COPYING] under per-dir lock BEFORE walking the source tree so
-     * concurrent launches or workgroup deletions cannot race with scanning.
-     */
+    private data class Stamp(val size: Long, val mtime: Long) {
+        fun matches(file: File): Boolean = file.isRegular() && file.length() == size && file.lastModified() == mtime
+    }
+
+    private class Tree {
+        val files = linkedMapOf<String, Stamp>()
+        val directories = mutableListOf<String>()
+    }
+
+    private class Names {
+        private val seen = HashMap<String, String>()
+        fun add(relative: String, directory: Boolean) {
+            val spelling = if (directory) "$relative/" else relative
+            val existing = seen.putIfAbsent(RuntimeSavePaths.portable(relative), spelling)
+            require(existing == null || existing == spelling) { "存档路径大小写或规范化后重名：$existing、$spelling" }
+        }
+    }
+
+    private fun scan(
+        dir: File,
+        ctx: CoroutineContext,
+        names: Names = Names(),
+        importing: Boolean = false,
+        recovering: Boolean = false,
+    ): Tree {
+        check(dir.isDirectoryNoFollow() && dir.canRead()) { "目录不存在或无法读取：${dir.name}" }
+        val tree = Tree()
+        val root = dir.toPath()
+        var budget = 1024L
+        Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                ctx.ensureActive()
+                if (dir == root) return FileVisitResult.CONTINUE
+                val rel = root.relativize(dir).toString()
+                if (RuntimeSavePaths.isControl(rel)) return FileVisitResult.SKIP_SUBTREE
+                if (!recovering) {
+                    RuntimeSavePaths.checkRelative(rel)
+                    names.add(rel, true)
+                    tree.directories.add(rel)
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                ctx.ensureActive()
+                val rel = root.relativize(file).toString()
+                if (attrs.isSymbolicLink) {
+                    if (!importing && !recovering && !shouldIgnoreForSync(rel)) names.add(rel, true)
+                    return FileVisitResult.CONTINUE
+                }
+                if (!attrs.isRegularFile || RuntimeSavePaths.isControl(rel)) return FileVisitResult.CONTINUE
+                if (!importing && shouldIgnoreForSync(rel)) return FileVisitResult.CONTINUE
+                if (!recovering) {
+                    RuntimeSavePaths.checkRelative(rel)
+                    names.add(rel, false)
+                } else {
+                    // Rescue even duplicate portable spellings, but never put an unsafe path in a ZIP.
+                    require(rel.split('/').none { it.isEmpty() || it == "." || it == ".." || '\\' in it || ':' in it })
+                }
+                if (importing) {
+                    // JSON punctuation + decimal size and mtime + optional digest, in UTF-8 bytes.
+                    budget += rel.toByteArray().size + 22 + attrs.size().toString().length +
+                        attrs.lastModifiedTime().toMillis().toString().length +
+                        if (needsDigest(rel, attrs.size())) 82 else 0
+                    require(budget <= MAX_META_BYTES) { META_TOO_LARGE }
+                }
+                tree.files[rel] = Stamp(attrs.size(), attrs.lastModifiedTime().toMillis())
+                return FileVisitResult.CONTINUE
+            }
+        })
+        return tree
+    }
+
     suspend fun importToFastStorage(
         externalDirPath: String,
         sessionActiveCheck: () -> Boolean,
         onProgress: (FastGameCopyProgress) -> Unit = {},
-    ): Result<FastGameStorageState> = withContext(Dispatchers.IO) {
-        val normExternal = normalizeExternalPath(externalDirPath)
-        val sourceDir = File(normExternal)
-        val dirKey = computeDirKey(sourceDir)
-        val mutex = dirMutexes.computeIfAbsent(dirKey) { Mutex() }
-
-        if (!mutex.tryLock()) {
-            return@withContext Result.failure(IllegalStateException("该作品正在执行高速存储操作，请稍候"))
+    ): Result<FastGameStorageState> = operation(externalDirPath) {
+        check(!sessionActiveCheck()) { BUSY }
+        ensureRoots()
+        for (root in listOf(fastGamesRoot, metaRoot)) {
+            val managed = root.canonicalFile.toPath()
+            require(!source.toPath().startsWith(managed) && !managed.startsWith(source.toPath())) {
+                "原游戏目录与受管空间重叠"
+            }
         }
-        val previousState = _states.value[normExternal]
-        var stagingDir: File? = null
-        var stagingName: String? = null
-        var committed = false
+        load()?.let { previous ->
+            check(!previous.pending && !hasBrokenExecutable(dir, previous)) { DIRTY_WARNING }
+            ensureComplete(reconcile(previous).result)
+        }
+        val copying = state(phase = FastGameCopyPhase.COPYING)
+        publish(copying)
+        val ctx = currentCoroutineContext()
+        val tree = scan(source, ctx, importing = true)
+        require(tree.files.isNotEmpty()) { "游戏目录内没有可复制的文件" }
+        val total = tree.files.values.fold(0L) { sum, entry -> Math.addExact(sum, entry.size) }
+        val required = Math.addExact(total, computeRequiredSafetyMarginBytes(total))
+        val available = availableBytesProvider()
+        check(available >= required) {
+            "内部存储可用空间不足，需要 ${formatByteSizeZh(required)}（含安全余量），当前剩余 ${formatByteSizeZh(available)}"
+        }
+
+        val staging = Files.createTempDirectory(fastGamesRoot.toPath(), ".$key.staging_").toFile()
         try {
-            if (sessionActiveCheck()) {
-                throw IllegalStateException("当前有游戏正在运行，请先退出后再导入内部高速空间")
+            val entries = linkedMapOf<String, FastGameMetaEntry>()
+            val buffer = ByteArray(COPY_BUFFER_BYTES)
+            var bytes = 0L
+            var emitted = 0L
+            fun progress(name: String) {
+                val p = FastGameCopyProgress(bytes, total, entries.size, tree.files.size, name)
+                publish(copying.copy(totalBytes = total, fileCount = tree.files.size, progress = p))
+                onProgress(p)
+                ctx.ensureActive()
+                emitted = bytes
             }
-            if (!Files.isDirectory(sourceDir.toPath(), LinkOption.NOFOLLOW_LINKS) || !sourceDir.canRead()) {
-                throw IllegalArgumentException("原游戏目录不存在或无法读取")
+            progress(tree.files.keys.first())
+            for (rel in tree.directories) {
+                ctx.ensureActive()
+                Files.createDirectory(File(staging, rel).toPath())
             }
-            fastGamesRoot.mkdirs()
-            val fastRootCanon = fastGamesRoot.canonicalFile
-            val sourceCanon = sourceDir.canonicalFile
-            if (sourceCanon.path == fastRootCanon.path ||
-                sourceCanon.path.startsWith(fastRootCanon.path + File.separator)
-            ) {
-                throw IllegalArgumentException("该目录已位于应用内部高速空间中")
-            }
-
-            val targetDir = File(fastGamesRoot, dirKey)
-            if (Files.exists(targetDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                val existingMeta = readValidatedMeta(targetDir, expectedDirKey = dirKey, expectedNormExternal = normExternal)
-                if (existingMeta == null || !existingMeta.lastSyncErrorZh.isNullOrBlank()) {
-                    throw IllegalStateException(
-                        "内部高速目录已存在未同步存档或未知内容，为防丢档拒绝覆盖，请先重试同步或手动导出存档",
-                    )
-                }
-            }
-
-            // Claim COPYING state BEFORE slow directory enumeration so launch/delete observe busy immediately.
-            publishState(
-                normExternal,
-                FastGameStorageState(
-                    dirKey = dirKey,
-                    externalDirPath = normExternal,
-                    fastDirPath = targetDir.absolutePath,
-                    phase = FastGameCopyPhase.COPYING,
-                    progress = null,
-                ),
-            )
-
-            val sourceFiles = collectSourceFiles(sourceCanon)
-            if (sourceFiles.isEmpty()) {
-                throw IllegalArgumentException("游戏目录内没有可复制的文件")
-            }
-            val totalBytes = sourceFiles.sumOf { it.sizeBytes }
-            val safetyMargin = computeRequiredSafetyMarginBytes(totalBytes)
-            val requiredBytes = totalBytes + safetyMargin
-            val availableBytes = availableBytesProvider()
-            if (availableBytes < requiredBytes) {
-                throw IllegalStateException(
-                    "内部存储可用空间不足：需要 ${formatByteSizeZh(requiredBytes)}" +
-                        "（含 ${formatByteSizeZh(safetyMargin)} 安全余量），当前仅剩 ${formatByteSizeZh(availableBytes)}",
-                )
-            }
-
-            val tmpName = ".$dirKey.staging_${UUID.randomUUID().toString().take(8)}"
-            stagingName = tmpName
-            activeTempEntries.add(tmpName)
-            val staging = File(fastGamesRoot, tmpName).apply { mkdirs() }
-            stagingDir = staging
-
-            val initialProgress = FastGameCopyProgress(
-                copiedBytes = 0L,
-                totalBytes = totalBytes,
-                copiedFiles = 0,
-                totalFiles = sourceFiles.size,
-                currentFileName = sourceFiles.first().relativePath,
-            )
-            publishState(
-                normExternal,
-                FastGameStorageState(
-                    dirKey = dirKey,
-                    externalDirPath = normExternal,
-                    fastDirPath = targetDir.absolutePath,
-                    phase = FastGameCopyPhase.COPYING,
-                    totalBytes = totalBytes,
-                    fileCount = sourceFiles.size,
-                    progress = initialProgress,
-                ),
-            )
-            onProgress(initialProgress)
-
-            val buf = ByteArray(COPY_BUFFER_BYTES)
-            var copiedBytes = 0L
-            var copiedFiles = 0
-            var bytesSinceProgress = 0L
-            val baseline = linkedMapOf<String, FastGameMetaEntry>()
-
-            for (entry in sourceFiles) {
-                currentCoroutineContext().ensureActive()
-                val dstFile = File(staging, entry.relativePath)
-                ArchiveExtractor.assertNoSymlinkAncestors(staging, dstFile)
-                dstFile.parentFile?.mkdirs()
-
-                FileInputStream(entry.file).use { input ->
-                    FileOutputStream(dstFile).use { output ->
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            output.write(buf, 0, n)
-                            copiedBytes += n
-                            bytesSinceProgress += n
-                            if (bytesSinceProgress >= PROGRESS_EMIT_INTERVAL_BYTES) {
-                                bytesSinceProgress = 0L
-                                val p = FastGameCopyProgress(
-                                    copiedBytes = copiedBytes,
-                                    totalBytes = totalBytes,
-                                    copiedFiles = copiedFiles,
-                                    totalFiles = sourceFiles.size,
-                                    currentFileName = entry.relativePath,
-                                )
-                                updateCopyProgress(normExternal, p)
-                                onProgress(p)
-                            }
-                        }
+            for ((rel, stamp) in tree.files) {
+                ctx.ensureActive()
+                val from = RuntimeSavePaths.resolve(source, rel)
+                val to = RuntimeSavePaths.resolve(staging, rel)
+                val hash = Files.newOutputStream(to.toPath(), CREATE_NEW).buffered().use { out ->
+                    transfer(from, stamp, ctx, buffer, out, needsDigest(rel, stamp.size)) { n ->
+                        bytes += n
+                        if (bytes - emitted >= PROGRESS_EMIT_INTERVAL_BYTES) progress(rel)
                     }
                 }
-                runCatching { dstFile.setLastModified(entry.file.lastModified()) }
-                // Record post-copy destination length & mtime so filesystem timestamp granularity
-                // differences between FUSE and F2FS/ext4 never cause false dirty diffs.
-                baseline[entry.relativePath] = FastGameMetaEntry(
-                    size = dstFile.length(),
-                    mtimeMs = dstFile.lastModified(),
-                )
-                copiedFiles++
-                if (copiedFiles == sourceFiles.size || bytesSinceProgress >= PROGRESS_EMIT_INTERVAL_BYTES / 2) {
-                    bytesSinceProgress = 0L
-                    val p = FastGameCopyProgress(
-                        copiedBytes = copiedBytes,
-                        totalBytes = totalBytes,
-                        copiedFiles = copiedFiles,
-                        totalFiles = sourceFiles.size,
-                        currentFileName = entry.relativePath,
-                    )
-                    updateCopyProgress(normExternal, p)
-                    onProgress(p)
-                }
+                check(to.length() == stamp.size) { "高速副本长度校验失败：$rel" }
+                to.setLastModified(stamp.mtime)
+                entries[rel] = FastGameMetaEntry(stamp.size, to.lastModified(), hash, stamp.mtime.takeIf { it != to.lastModified() })
             }
-
-            currentCoroutineContext().ensureActive()
-            if (sessionActiveCheck()) {
-                throw IllegalStateException("检测到游戏已启动，已中止内部高速空间提交")
+            progress(tree.files.keys.last())
+            check(!sessionActiveCheck()) { BUSY }
+            // Includes changes to earlier files while a later archive was being copied.
+            for ((rel, stamp) in tree.files) {
+                ctx.ensureActive()
+                check(stamp.matches(RuntimeSavePaths.resolve(source, rel))) { "复制期间原文件发生变化：$rel" }
             }
-
             val now = System.currentTimeMillis()
             val meta = FastGameMeta(
-                schemaVersion = SUPPORTED_SCHEMA_VERSION,
-                dirKey = dirKey,
-                sourceDirPath = normExternal,
-                totalBytes = copiedBytes,
-                fileCount = copiedFiles,
-                copiedAtEpochMs = now,
-                lastSyncedAtEpochMs = now,
-                lastSyncErrorZh = null,
-                baselineFiles = baseline,
+                schemaVersion = SCHEMA, dirKey = key, sourceDirPath = norm, totalBytes = bytes,
+                fileCount = entries.size, copiedAtEpochMs = now, lastSyncedAtEpochMs = now,
+                generation = UUID.randomUUID().toString(), baselineFiles = entries,
             )
-            writeMetaFileVerified(staging, meta)
-            swapStagingIntoTarget(staging, targetDir, dirKey)
-            stagingDir = null
-
-            val readyState = meta.toReadyState(targetDir)
-            committed = true
-            publishState(normExternal, readyState)
-            Result.success(readyState)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        } finally {
-            if (!committed) {
-                restoreStateAfterFailure(normExternal, previousState)
+            writeIdentity(staging, meta)
+            val pending = stageMeta(this, meta)
+            try {
+                ctx.ensureActive()
+                check(!sessionActiveCheck()) { BUSY }
+                commitImport(this, staging, pending)
+            } finally {
+                Files.deleteIfExists(pending.toPath())
             }
-            stagingDir?.let { runCatching { ArchiveExtractor.deleteRecursivelyNoFollow(it) } }
-            stagingName?.let { activeTempEntries.remove(it) }
-            mutex.unlock()
+            state(meta).also { publish(it) }
+        } finally {
+            if (staging.existsNoFollow()) ArchiveExtractor.deleteRecursivelyNoFollow(staging)
         }
     }
 
-    /**
-     * Incrementally syncs modified/new files (`<= 32 MiB`, excluding transient Wine/renderer logs)
-     * from the fast internal copy back to the verified external directory via atomic sibling temp files.
-     */
-    suspend fun syncModifiedFilesBackToExternal(externalDirPath: String): Result<FastSaveSyncResult> =
-        withContext(Dispatchers.IO) {
-            val normExternal = normalizeExternalPath(externalDirPath)
-            val dirKey = computeDirKey(File(normExternal))
-            val mutex = dirMutexes.computeIfAbsent(dirKey) { Mutex() }
-            mutex.withLock {
-                syncModifiedFilesBackLocked(normExternal, dirKey)
+    private fun commitImport(copy: Copy, staging: File, pending: File) {
+        val backup = if (copy.dir.existsNoFollow()) File(fastGamesRoot, ".${copy.key}.bak_${UUID.randomUUID()}") else null
+        if (backup != null) moveDirectory(copy.dir, backup)
+        try {
+            moveDirectory(staging, copy.dir)
+            try {
+                replace(pending, copy.control)
+            } catch (e: Exception) {
+                moveDirectory(copy.dir, staging)
+                throw e
+            }
+        } catch (e: Exception) {
+            if (backup != null && !copy.dir.existsNoFollow()) moveDirectory(backup, copy.dir)
+            throw e
+        }
+        // Only the known, pre-synced generation from this operation is eligible for deletion.
+        if (backup != null) ArchiveExtractor.deleteRecursivelyNoFollow(backup)
+    }
+
+    private fun moveDirectory(from: File, to: File) {
+        check(!to.existsNoFollow())
+        try {
+            Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: AtomicMoveNotSupportedException) {
+            check(from.renameTo(to)) { "高速目录切换失败" }
+        }
+    }
+
+    private fun replace(from: File, to: File) {
+        try {
+            Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            // Both paths are siblings. Never unlink the original to work around a failed rename.
+            check(from.renameTo(to)) { "无法原子替换：${to.name}" }
+        }
+    }
+
+    private fun transfer(
+        from: File,
+        expected: Stamp,
+        ctx: CoroutineContext,
+        buffer: ByteArray,
+        out: OutputStream? = null,
+        hash: Boolean = true,
+        onBytes: ((Int) -> Unit)? = null,
+    ): String? {
+        check(expected.matches(from)) { "源文件发生变化：${from.name}" }
+        val digest = if (hash) MessageDigest.getInstance("SHA-256") else null
+        var count = 0L
+        Files.newInputStream(from.toPath(), NOFOLLOW_LINKS).use { input ->
+            while (true) {
+                ctx.ensureActive()
+                val n = input.read(buffer)
+                if (n < 0) break
+                count += n
+                check(count <= expected.size) { "读取时源文件变长：${from.name}" }
+                out?.write(buffer, 0, n)
+                digest?.update(buffer, 0, n)
+                onBytes?.invoke(n)
             }
         }
+        check(count == expected.size && expected.matches(from)) { "读取时源文件发生变化：${from.name}" }
+        return digest?.digest()?.toHex()
+    }
+
+    // A generation receipt detects a crash between the directory swap and manifest rename.
+    // It contains no baseline, never determines the target, and is never followed as a link.
+    private fun receipt(meta: FastGameMeta) = "${meta.generation}\n${meta.sourceDirPath}\n"
+    private fun writeIdentity(dir: File, meta: FastGameMeta) {
+        ArchiveExtractor.safeWriteTextNoFollow(dir, File(dir, META_FILENAME), receipt(meta))
+    }
+
+    private fun readManaged(copy: Copy, dir: File = copy.dir): FastGameMeta? = runCatching {
+        if (!dir.isDirectoryNoFollow() || !metaRoot.isDirectoryNoFollow() ||
+            Files.isSymbolicLink(fastGamesRoot.toPath())
+        ) return null
+        val meta = readJson(copy.control) ?: return null
+        if (meta.schemaVersion != SCHEMA || meta.dirKey != copy.key || meta.sourceDirPath != copy.norm ||
+            meta.generation.isEmpty() || meta.fileCount != meta.baselineFiles.size || meta.totalBytes < 0
+        ) return null
+        val id = File(dir, META_FILENAME)
+        val expected = receipt(meta).toByteArray()
+        if (!id.isRegular() || id.length() != expected.size.toLong() ||
+            !Files.newInputStream(id.toPath(), NOFOLLOW_LINKS).use { it.readBytes() }.contentEquals(expected)
+        ) return null
+        for ((rel, value) in meta.baselineFiles) {
+            RuntimeSavePaths.checkRelative(rel)
+            if (value.size < 0 || RuntimeSavePaths.isControl(rel) ||
+                (value.commonSha256 != null && !SHA256.matches(value.commonSha256))
+            ) return null
+        }
+        meta
+    }.getOrNull()
+
+    private fun readJson(file: File): FastGameMeta? {
+        if (!file.isRegular() || file.length() !in 1..MAX_META_BYTES) return null
+        return runCatching {
+            Files.newInputStream(file.toPath(), NOFOLLOW_LINKS).bufferedReader().use {
+                json.decodeFromString<FastGameMeta>(it.readText())
+            }
+        }.getOrNull()
+    }
 
     /**
-     * Forces an incremental save writeback back to the external directory BEFORE deleting the
-     * internal fast copy. Deletion is executed inside [deleteRunner] (so callers can hold the
-     * orchestrator maintenance lock across the real unlink). Aborts deletion if:
-     * - a session is active,
-     * - the manifest is missing/corrupt/mismatched,
-     * - writeback fails, OR
-     * - any modified/new file exceeded 32 MiB and was skipped (protecting against silent data loss).
+     * v1 was writable by the game. Trust neither its file list nor hashes. Rebuild from real files.
+     * A divergent v1 pair has no proven ancestor and must be presented for manual selection.
      */
+    private fun migrateLegacy(copy: Copy) {
+        ensureRoots()
+        val legacy = File(copy.dir, LEGACY_META_FILENAME)
+        check(!File(copy.dir, META_FILENAME).existsNoFollow()) { CORRUPT_WARNING }
+        val old = checkNotNull(readJson(legacy)) { CORRUPT_WARNING }
+        check(old.schemaVersion == 1 && old.dirKey == copy.key && old.sourceDirPath == copy.norm) { CORRUPT_WARNING }
+        val ctx = kotlin.coroutines.EmptyCoroutineContext
+        val names = Names()
+        val inside = scan(copy.dir, ctx, names, importing = true)
+        val outside = scan(copy.source, ctx, names)
+        val baseline = linkedMapOf<String, FastGameMetaEntry>()
+        val conflicts = mutableListOf<FastSaveConflict>()
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
+        for ((rel, local) in inside.files) {
+            val other = outside.files[rel]
+            if (shouldIgnoreForSync(rel)) {
+                baseline[rel] = FastGameMetaEntry(local.size, local.mtime)
+                continue
+            }
+            if (other == null) continue
+            if (local == other && !needsDigest(rel, local.size)) {
+                baseline[rel] = FastGameMetaEntry(local.size, local.mtime)
+                continue
+            }
+            val a = transfer(RuntimeSavePaths.resolve(copy.dir, rel), local, ctx, buffer)!!
+            val b = transfer(RuntimeSavePaths.resolve(copy.source, rel), other, ctx, buffer)!!
+            if (a != b) conflicts += conflict(rel, local, a, other, b)
+            else baseline[rel] = common(local, other, a.takeIf { needsDigest(rel, local.size) })
+        }
+        val dirty = old.sessionDirty || !old.lastSyncErrorZh.isNullOrBlank() || conflicts.isNotEmpty() ||
+            inside.files.keys.any { it !in baseline }
+        val meta = FastGameMeta(
+            schemaVersion = SCHEMA, dirKey = copy.key, sourceDirPath = copy.norm,
+            totalBytes = baseline.values.sumOf { it.size }, fileCount = baseline.size, copiedAtEpochMs = old.copiedAtEpochMs,
+            generation = UUID.randomUUID().toString(), baselineFiles = baseline, conflicts = conflicts,
+            sessionDirty = dirty, lastSyncErrorZh = if (dirty) DIRTY_WARNING else null,
+            pendingRefreshFiles = outside.files.keys.filterNot { it in inside.files },
+        )
+        val pending = stageMeta(copy, meta)
+        try {
+            writeIdentity(copy.dir, meta)
+            try {
+                replace(pending, copy.control)
+            } catch (e: Exception) {
+                Files.deleteIfExists(File(copy.dir, META_FILENAME).toPath())
+                throw e
+            }
+            check(readManaged(copy) == meta)
+            Files.deleteIfExists(legacy.toPath())
+        } finally {
+            Files.deleteIfExists(pending.toPath())
+        }
+    }
+
+    private fun stageMeta(copy: Copy, meta: FastGameMeta): File {
+        check(meta.dirKey == copy.key && copy.norm == meta.sourceDirPath && metaRoot.isDirectoryNoFollow())
+        check(!Files.isSymbolicLink(copy.control.toPath()))
+        val bytes = json.encodeToString(meta).toByteArray()
+        require(bytes.size <= MAX_META_BYTES) { META_TOO_LARGE }
+        val temp = Files.createTempFile(metaRoot.toPath(), ".${copy.key}-", ".tmp").toFile()
+        try {
+            FileOutputStream(temp).use { out ->
+                out.write(bytes)
+                out.fd.sync()
+            }
+            check(temp.readBytes().contentEquals(bytes)) { "高速清单回读校验失败" }
+            return temp
+        } catch (e: Exception) {
+            Files.deleteIfExists(temp.toPath())
+            throw e
+        }
+    }
+
+    private fun writeMeta(copy: Copy, meta: FastGameMeta) {
+        val temp = stageMeta(copy, meta)
+        try {
+            replace(temp, copy.control)
+        } finally {
+            Files.deleteIfExists(temp.toPath())
+        }
+    }
+
+    private fun common(inside: Stamp, outside: Stamp, sha256: String?) =
+        FastGameMetaEntry(inside.size, inside.mtime, sha256, outside.mtime.takeIf { it != inside.mtime })
+
+    private fun conflict(path: String, inside: Stamp, a: String, outside: Stamp, b: String) =
+        FastSaveConflict(path, inside.size, inside.mtime, a, outside.size, outside.mtime, b)
+
+    private data class Sync(val meta: FastGameMeta, val result: FastSaveSyncResult)
+
+    private fun ensureComplete(result: FastSaveSyncResult) {
+        if (result.hasPendingIssues) throw FastSavePendingException(result)
+    }
+
+    suspend fun syncModifiedFilesBackToExternal(
+        externalDirPath: String,
+        includeLargeFiles: Boolean = false,
+        sessionId: String? = null,
+    ): Result<FastSaveSyncResult> = operation(externalDirPath, sessionId) {
+        val meta = load() ?: return@operation FastSaveSyncResult(0, 0L)
+        reconcile(meta, includeLarge = includeLargeFiles).result
+    }
+
+    /** Recheck both hashes before acting on a dialog. A stale selection never authorizes a new pair. */
+    suspend fun resolveConflict(
+        externalDirPath: String,
+        relPath: String,
+        keepInternal: Boolean,
+    ): Result<FastSaveSyncResult> = operation(externalDirPath) {
+        RuntimeSavePaths.checkRelative(relPath)
+        require(!shouldIgnoreForSync(relPath))
+        val meta = checkNotNull(load()) { CORRUPT_WARNING }
+        val expected = checkNotNull(meta.conflicts.singleOrNull { it.relPath == relPath }) { "该存档没有待处理冲突" }
+        reconcile(meta, resolution = expected to keepInternal).result
+    }
+
+    /**
+     * No implicit propagation of deletions. A sole surviving copy is preserved. Only explicit
+     * entry preparation pulls from external storage, so an exit never overwrites an external edit.
+     */
+    private suspend fun Copy.reconcile(
+        original: FastGameMeta,
+        refreshInternal: Boolean = false,
+        includeLarge: Boolean = false,
+        resolution: Pair<FastSaveConflict, Boolean>? = null,
+        releasing: Boolean = false,
+    ): Sync {
+        val ctx = currentCoroutineContext()
+        val baseline = LinkedHashMap(original.baselineFiles)
+        val skipped = mutableListOf<String>()
+        val conflicts = mutableListOf<FastSaveConflict>()
+        val refresh = mutableListOf<String>()
+        var count = 0
+        var bytes = 0L
+        val session = if (owner == null) null else FastSessionPhase.PENDING_SYNC
+        val phase = if (releasing) FastGameCopyPhase.RELEASING else FastGameCopyPhase.SYNCING
+        publish(state(original, phase, session?.let { FastSessionPhase.SYNCING }))
+        try {
+            check(source.isDirectoryNoFollow() && source.canRead()) { "原外部目录不可访问，请检查存储权限" }
+            val names = Names()
+            val internal = scan(dir, ctx, names)
+            val external = scan(source, ctx, names)
+            val buffer = ByteArray(COPY_BUFFER_BYTES)
+            val paths = linkedSetOf<String>()
+            resolution?.let { paths += it.first.relPath }
+            paths.addAll(original.conflicts.map { it.relPath })
+            paths += internal.files.keys
+            paths += external.files.keys
+            val unresolved = original.conflicts.mapTo(hashSetOf()) { it.relPath }
+            for (rel in paths) {
+                ctx.ensureActive()
+                val local = internal.files[rel]
+                val other = external.files[rel]
+                val base = baseline[rel]
+                val choice = resolution?.takeIf { it.first.relPath == rel }
+                if (rel in unresolved) check(local != null && other != null) { STALE_CONFLICT }
+                if (local == null && !refreshInternal) {
+                    refresh += rel
+                    continue
+                }
+                // Only genuinely large, unrecognized resources are stat-filtered. Never use
+                // length or timestamp equality to skip a save with a common digest.
+                val localUnchanged = base != null && local != null && base.size == local.size && base.mtimeMs == local.mtime
+                val otherUnchanged = base != null && other != null && base.size == other.size &&
+                    (base.externalMtimeMs ?: base.mtimeMs) == other.mtime
+                if (rel !in unresolved && base?.commonSha256 == null && localUnchanged && otherUnchanged) continue
+                if (choice == null && local != null && local.size > MAX_SYNC_FILE_BYTES && !includeLarge &&
+                    other == null && base == null
+                ) {
+                    skipped += rel
+                    continue
+                }
+
+                val inside = RuntimeSavePaths.resolve(dir, rel)
+                val outside = RuntimeSavePaths.resolve(source, rel)
+                val a = local?.let { transfer(inside, it, ctx, buffer)!! }
+                val b = other?.let { transfer(outside, it, ctx, buffer)!! }
+                if (choice != null) check(choice.first == conflict(rel, local!!, a!!, other!!, b!!)) { STALE_CONFLICT }
+                if (a != null && a == b) {
+                    val digest = a.takeIf { base?.commonSha256 != null || needsDigest(rel, local!!.size) }
+                    baseline[rel] = common(local!!, other!!, digest)
+                    continue
+                }
+                val commonHash = base?.commonSha256
+                val internalChanged = if (commonHash != null) a != commonHash else !localUnchanged
+                val externalChanged = if (commonHash != null) b != commonHash else !otherUnchanged
+                val writeToExternal = when {
+                    choice != null -> choice.second
+                    local == null -> false
+                    other == null -> true
+                    rel in unresolved || (internalChanged && externalChanged) -> {
+                        conflicts += conflict(rel, local, a!!, other, b!!)
+                        continue
+                    }
+                    else -> internalChanged
+                }
+                if (writeToExternal) {
+                    checkNotNull(local)
+                    if (!includeLarge && choice == null && local.size > MAX_SYNC_FILE_BYTES) {
+                        skipped += rel
+                        continue
+                    }
+                    val written = copyVerified(dir, source, rel, local, a!!, other, b, ctx, buffer)
+                    baseline[rel] = common(local, written, a)
+                    count++
+                    bytes += local.size
+                } else if (refreshInternal || choice != null) {
+                    checkNotNull(other)
+                    val written = copyVerified(source, dir, rel, other, b!!, local, a, ctx, buffer)
+                    // An updated resource can be several GB. Refresh it once, then resume stat filtering.
+                    baseline[rel] = common(written, other, b.takeIf {
+                        base?.commonSha256 != null || needsDigest(rel, other.size)
+                    })
+                    if (choice != null) {
+                        count++
+                        bytes += other.size
+                    }
+                } else {
+                    refresh += rel
+                }
+            }
+            ctx.ensureActive()
+            val result = FastSaveSyncResult(count, bytes, skipped.sorted(), conflicts.sortedBy { it.relPath }, refresh.sorted())
+            val complete = !result.hasPendingIssues
+            val updated = original.copy(
+                totalBytes = baseline.values.sumOf { it.size }, fileCount = baseline.size, baselineFiles = baseline,
+                lastSyncErrorZh = if (complete) null else FastSavePendingException(result).message,
+                lastSyncedAtEpochMs = if (complete) System.currentTimeMillis() else original.lastSyncedAtEpochMs,
+                // Preparing a writable session and publishing its new baseline are one durable change.
+                sessionDirty = refreshInternal || !complete, conflicts = result.conflicts, skippedLargeFiles = result.skippedLargeFiles,
+                pendingRefreshFiles = result.pendingRefreshFiles,
+            )
+            writeMeta(this, updated)
+            publish(state(updated, if (releasing || (refreshInternal && complete)) phase else FastGameCopyPhase.READY, session))
+            return Sync(updated, result)
+        } catch (e: Exception) {
+            // The original baseline is still safe: on retry, successfully replaced pairs compare equal.
+            val message = if (e is CancellationException) DIRTY_WARNING else e.message ?: "存档同步失败"
+            val failed = original.copy(sessionDirty = true, lastSyncErrorZh = message)
+            val persisted = runCatching { writeMeta(this, failed) }.isSuccess
+            publish(state(failed, sessionPhase = session, error = if (persisted) message else "$message（清单写入失败）"))
+            throw e
+        }
+    }
+
+    private fun copyVerified(
+        fromRoot: File,
+        toRoot: File,
+        rel: String,
+        from: Stamp,
+        hash: String,
+        old: Stamp?,
+        oldHash: String?,
+        ctx: CoroutineContext,
+        buffer: ByteArray,
+    ): Stamp {
+        val src = RuntimeSavePaths.resolve(fromRoot, rel)
+        val dest = RuntimeSavePaths.resolve(toRoot, rel)
+        val parent = checkNotNull(dest.parentFile)
+        ArchiveExtractor.createDirectoriesNoFollow(toRoot, parent)
+        val temp = Files.createTempFile(parent.toPath(), ".shiori_tmp_", ".tmp").toFile()
+        try {
+            FileOutputStream(temp).use { out ->
+                check(transfer(src, from, ctx, buffer, out) == hash) { "复制时存档发生变化：$rel" }
+                out.fd.sync()
+            }
+            temp.setLastModified(from.mtime)
+            // A device import may have landed while the large temporary file was streaming.
+            RuntimeSavePaths.resolve(toRoot, rel)
+            if (old == null) check(!dest.existsNoFollow()) { STALE_CONFLICT }
+            else check(transfer(dest, old, ctx, buffer) == oldHash) { STALE_CONFLICT }
+            check(from.matches(src)) { STALE_CONFLICT }
+            ctx.ensureActive()
+            replace(temp, dest)
+            val written = Stamp(from.size, dest.lastModified())
+            check(transfer(dest, written, ctx, buffer) == hash) { "目标存档校验失败：$rel" }
+            return written
+        } finally {
+            Files.deleteIfExists(temp.toPath())
+        }
+    }
+
     suspend fun releaseFastCopy(
         externalDirPath: String,
         sessionActiveCheck: () -> Boolean,
         deleteRunner: suspend (deleteAction: suspend () -> Unit) -> Unit = { it() },
-    ): Result<FastSaveSyncResult> = withContext(Dispatchers.IO) {
-        val normExternal = normalizeExternalPath(externalDirPath)
-        val dirKey = computeDirKey(File(normExternal))
-        val mutex = dirMutexes.computeIfAbsent(dirKey) { Mutex() }
+    ): Result<FastSaveSyncResult> = operation(externalDirPath) {
+        release(sessionActiveCheck, deleteRunner, null)
+    }
 
-        if (!mutex.tryLock()) {
-            return@withContext Result.failure(IllegalStateException("该作品正在执行高速存储操作，请稍候"))
+    /** Explicit alternative to includeLargeFiles. Verify the ZIP before dropping the only local copy. */
+    suspend fun exportLargeSavesAndRelease(
+        externalDirPath: String,
+        exportZip: File,
+        sessionActiveCheck: () -> Boolean,
+        deleteRunner: suspend (deleteAction: suspend () -> Unit) -> Unit = { it() },
+    ): Result<FastSaveSyncResult> = operation(externalDirPath) {
+        release(sessionActiveCheck, deleteRunner, exportZip)
+    }
+
+    private suspend fun Copy.release(
+        sessionActiveCheck: () -> Boolean,
+        deleteRunner: suspend (suspend () -> Unit) -> Unit,
+        exportZip: File?,
+    ): FastSaveSyncResult {
+        check(!sessionActiveCheck()) { BUSY }
+        val meta = load() ?: return FastSaveSyncResult(0, 0L)
+        if (meta.pending && (exportZip == null || meta.skippedLargeFiles.isEmpty() || meta.conflicts.isNotEmpty())) {
+            ensureComplete(FastSaveSyncResult(0, 0, meta.skippedLargeFiles, meta.conflicts, meta.pendingRefreshFiles,
+                if (meta.conflicts.isEmpty() && meta.skippedLargeFiles.isEmpty()) meta.lastSyncErrorZh ?: DIRTY_WARNING else null))
+        }
+        val result = reconcile(meta, releasing = true).result
+        if (exportZip != null && result.conflicts.isEmpty()) {
+            val selected = result.skippedLargeFiles.toSet()
+            check(selected.isNotEmpty()) { "没有待导出的大存档，高速副本已保留" }
+            val saved = exportFiles(exportZip, listOf(dir), selected)
+            check(saved == selected.size) { "大存档未完整导出" }
+        } else {
+            ensureComplete(result)
         }
         var deleted = false
-        try {
-            if (sessionActiveCheck()) {
-                return@withContext Result.failure(IllegalStateException("当前有游戏正在运行，请先退出后再释放内部空间"))
-            }
-            val fastDir = File(fastGamesRoot, dirKey)
-            if (!Files.exists(fastDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                removeState(normExternal)
-                deleted = true
-                return@withContext Result.success(FastSaveSyncResult(0, 0L))
-            }
-            val meta = readValidatedMeta(fastDir, expectedDirKey = dirKey, expectedNormExternal = normExternal)
-                ?: return@withContext Result.failure(
-                    IllegalStateException(
-                        "内部高速目录清单缺失、损坏或与当前作品不匹配，为防丢档已中止释放，请先手动导出存档",
-                    ),
-                )
-
-            publishState(normExternal, meta.toReadyState(fastDir).copy(phase = FastGameCopyPhase.RELEASING))
-            val syncResult = syncModifiedFilesBackLocked(normExternal, dirKey, keepPhase = FastGameCopyPhase.RELEASING)
-            if (syncResult.isFailure) {
-                val err = syncResult.exceptionOrNull()
-                return@withContext Result.failure(
-                    IllegalStateException(
-                        "回写变动存档失败，已中止释放以防丢档：${err?.message ?: "请检查外部存储权限或先手动导出存档"}",
-                        err,
-                    ),
-                )
-            }
-            val syncData = syncResult.getOrThrow()
-            if (syncData.skippedLargeFiles.isNotEmpty()) {
-                val preview = syncData.skippedLargeFiles.take(3).joinToString("、")
-                val errMsg = "存在超过 32 MiB 的变动文件未自动回写（$preview），已中止释放以防丢档，请先手动导出或备份"
-                val latestMeta = readMeta(fastDir) ?: meta
-                val updatedMeta = latestMeta.copy(lastSyncErrorZh = errMsg)
-                runCatching { writeMetaFileVerified(fastDir, updatedMeta) }
-                publishState(normExternal, updatedMeta.toReadyState(fastDir))
-                return@withContext Result.failure(IllegalStateException(errMsg))
-            }
-
-            deleteRunner {
-                if (sessionActiveCheck()) {
-                    throw IllegalStateException("检测到游戏已启动，已中止释放内部空间")
-                }
-                // Re-sync inside the exclusive window in case anything changed before lock acquisition?
-                // (No session could run under dirMutex + sessionActiveCheck, so safe to unlink now.)
-                ArchiveExtractor.deleteRecursivelyNoFollow(fastDir)
-                check(!Files.exists(fastDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                    "无法彻底删除内部高速目录：${fastDir.name}"
-                }
-            }
+        deleteRunner {
+            check(!sessionActiveCheck() && !deleted) { BUSY }
+            currentCoroutineContext().ensureActive()
+            ArchiveExtractor.deleteRecursivelyNoFollow(dir)
+            check(!dir.existsNoFollow()) { "无法删除高速副本" }
+            Files.deleteIfExists(control.toPath())
             deleted = true
-            removeState(normExternal)
-            syncResult
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        } finally {
-            if (!deleted) {
-                val fastDir = File(fastGamesRoot, dirKey)
-                val meta = readValidatedMeta(fastDir, expectedDirKey = dirKey, expectedNormExternal = normExternal)
-                if (meta != null) {
-                    publishState(normExternal, meta.toReadyState(fastDir))
-                } else if (!Files.exists(fastDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-                    removeState(normExternal)
-                } else {
-                    publishState(
-                        normExternal,
-                        FastGameStorageState(
-                            dirKey = dirKey,
-                            externalDirPath = normExternal,
-                            fastDirPath = fastDir.absolutePath,
-                            phase = FastGameCopyPhase.CORRUPT,
-                            lastSyncErrorZh = CORRUPT_META_WARNING_ZH,
-                        ),
-                    )
-                }
-            }
-            mutex.unlock()
         }
+        check(deleted) { "未执行高速副本释放" }
+        publish(null)
+        return if (exportZip != null) result.copy(
+            skippedLargeFiles = emptyList(), exportedLargeFiles = result.skippedLargeFiles,
+        ) else result
     }
 
-    private fun syncModifiedFilesBackLocked(
-        normExternal: String,
-        dirKey: String,
-        keepPhase: FastGameCopyPhase? = null,
-    ): Result<FastSaveSyncResult> {
-        val fastDir = File(fastGamesRoot, dirKey)
-        if (!Files.isDirectory(fastDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
-            removeState(normExternal)
-            return Result.success(FastSaveSyncResult(0, 0L))
-        }
-        val meta = readValidatedMeta(fastDir, expectedDirKey = dirKey, expectedNormExternal = normExternal)
-        if (meta == null) {
-            publishState(
-                normExternal,
-                FastGameStorageState(
-                    dirKey = dirKey,
-                    externalDirPath = normExternal,
-                    fastDirPath = fastDir.absolutePath,
-                    phase = FastGameCopyPhase.CORRUPT,
-                    lastSyncErrorZh = CORRUPT_META_WARNING_ZH,
-                ),
-            )
-            return Result.failure(
-                IllegalStateException("内部高速目录清单缺失、损坏或与目标游戏目录不匹配，已中止回写"),
-            )
+    /** Read-only salvage. The destination is deliberately outside both game trees and the metadata area. */
+    suspend fun recoverFastSaves(externalDirPath: String, exportZip: File): Result<Int> =
+        operation(externalDirPath, refreshOnExit = false) {
+            check(!Files.isSymbolicLink(fastGamesRoot.toPath()))
+            val roots = (listOf(dir) + backups()).filter { it.isDirectoryNoFollow() }
+            check(roots.isNotEmpty()) { "未找到可救援的高速副本" }
+            exportFiles(exportZip, roots)
         }
 
-        publishState(
-            normExternal,
-            meta.toReadyState(fastDir).copy(phase = keepPhase ?: FastGameCopyPhase.SYNCING),
-        )
-
-        val updatedBaseline = LinkedHashMap(meta.baselineFiles)
-        return try {
-            // Always write ONLY into the verified requested canonical external directory.
-            val externalDir = File(normExternal)
-            if (!Files.isDirectory(externalDir.toPath(), LinkOption.NOFOLLOW_LINKS) || !externalDir.canWrite()) {
-                val errMsg = "原外部目录不可访问或无写入权限"
-                recordSyncFailureState(fastDir, normExternal, meta, updatedBaseline, errMsg)
-                return Result.failure(IllegalStateException(errMsg))
-            }
-            val externalCanon = externalDir.canonicalFile
-            val fastCanon = fastDir.canonicalFile
-            val skippedLarge = mutableListOf<String>()
-            var syncedCount = 0
-            var syncedBytes = 0L
-            var firstError: Throwable? = null
-
-            val fastRootPath = fastCanon.toPath().toAbsolutePath().normalize()
-            Files.walkFileTree(
-                fastRootPath,
-                object : SimpleFileVisitor<Path>() {
-                    override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        return if (attrs.isSymbolicLink) FileVisitResult.SKIP_SUBTREE else FileVisitResult.CONTINUE
-                    }
-
-                    override fun visitFile(filePath: Path, attrs: BasicFileAttributes): FileVisitResult {
-                        if (attrs.isSymbolicLink || !attrs.isRegularFile) return FileVisitResult.CONTINUE
-                        val relPath = fastRootPath.relativize(filePath).toString().replace(File.separatorChar, '/')
-                        if (shouldIgnoreForSync(relPath)) return FileVisitResult.CONTINUE
-                        val srcFile = filePath.toFile()
-                        val size = srcFile.length()
-                        val mtime = srcFile.lastModified()
-                        val prev = updatedBaseline[relPath]
-                        if (prev != null && prev.size == size && prev.mtimeMs == mtime) {
-                            return FileVisitResult.CONTINUE
-                        }
-                        if (size > MAX_SYNC_FILE_BYTES) {
-                            skippedLarge.add(relPath)
-                            return FileVisitResult.CONTINUE
-                        }
-                        try {
-                            copyFileAtomicallyToExternal(srcFile, externalCanon, relPath)
-                            updatedBaseline[relPath] = FastGameMetaEntry(size = size, mtimeMs = mtime)
-                            syncedCount++
-                            syncedBytes += size
-                        } catch (err: Throwable) {
-                            if (firstError == null) firstError = err
-                        }
-                        return FileVisitResult.CONTINUE
-                    }
-                },
-            )
-
-            val err = firstError
-            if (err != null) {
-                val errMsg = err.message?.takeIf { it.isNotBlank() } ?: "写入外部存储失败"
-                recordSyncFailureState(fastDir, normExternal, meta, updatedBaseline, errMsg)
-                Result.failure(IllegalStateException(errMsg, err))
-            } else {
-                val now = System.currentTimeMillis()
-                val skippedWarning = if (skippedLarge.isNotEmpty()) {
-                    val preview = skippedLarge.take(3).joinToString("、")
-                    "存在超过 32 MiB 的变动文件未自动回写（$preview），请手动导出或备份后再释放"
-                } else {
-                    null
-                }
-                val okMeta = meta.copy(
-                    lastSyncedAtEpochMs = now,
-                    lastSyncErrorZh = skippedWarning,
-                    baselineFiles = updatedBaseline,
-                )
-                writeMetaFileVerified(fastDir, okMeta)
-                publishState(
-                    normExternal,
-                    okMeta.toReadyState(fastDir).let { st ->
-                        if (keepPhase != null) st.copy(phase = keepPhase) else st
-                    },
-                )
-                Result.success(
-                    FastSaveSyncResult(
-                        syncedFileCount = syncedCount,
-                        syncedBytes = syncedBytes,
-                        skippedLargeFiles = skippedLarge,
-                    ),
-                )
-            }
-        } catch (ce: CancellationException) {
-            publishState(normExternal, meta.toReadyState(fastDir))
-            throw ce
-        } catch (t: Throwable) {
-            val errMsg = t.message?.takeIf { it.isNotBlank() } ?: "同步存档时发生 I/O 异常"
-            recordSyncFailureState(fastDir, normExternal, meta, updatedBaseline, errMsg)
-            Result.failure(IllegalStateException(errMsg, t))
+    private suspend fun Copy.exportFiles(output: File, roots: List<File>, selected: Set<String>? = null): Int {
+        val ctx = currentCoroutineContext()
+        val buffer = ByteArray(COPY_BUFFER_BYTES)
+        val target = output.canonicalFile
+        require(!Files.isSymbolicLink(output.toPath()) && target.name.isNotBlank() &&
+            listOf(source, fastGamesRoot, metaRoot).none { target.toPath().startsWith(it.canonicalFile.toPath()) }
+        ) { "请将救援 ZIP 保存到游戏目录以外" }
+        check(!target.existsNoFollow() || (target.isRegular() && target.length() == 0L)) {
+            "导出文件已存在，请选择新文件，避免覆盖已有备份"
         }
-    }
-
-    private fun recordSyncFailureState(
-        fastDir: File,
-        normExternal: String,
-        originalMeta: FastGameMeta,
-        updatedBaseline: Map<String, FastGameMetaEntry>,
-        errMsg: String,
-    ) {
-        val failedMeta = originalMeta.copy(
-            baselineFiles = updatedBaseline,
-            lastSyncErrorZh = errMsg,
-        )
-        val persisted = runCatching { writeMetaFileVerified(fastDir, failedMeta) }.isSuccess
-        val finalMsg = if (persisted) errMsg else "$errMsg（且更新本地清单失败，请检查内部存储余量）"
-        publishState(normExternal, failedMeta.copy(lastSyncErrorZh = finalMsg).toReadyState(fastDir))
-    }
-
-    private fun copyFileAtomicallyToExternal(
-        srcFile: File,
-        externalCanon: File,
-        relPath: String,
-    ) {
-        require(!relPath.startsWith("/") && relPath.split('/').none { it == ".." || it.isEmpty() }) {
-            "非法相对路径：$relPath"
-        }
-        val destFile = File(externalCanon, relPath)
-        ArchiveExtractor.assertNoSymlinkAncestors(externalCanon, destFile)
-        val parent = destFile.parentFile ?: externalCanon
-        parent.mkdirs()
-        val parentCanon = parent.canonicalFile
-        if (parentCanon.path != externalCanon.path &&
-            !parentCanon.path.startsWith(externalCanon.path + File.separator)
-        ) {
-            throw SecurityException("目标回写路径越出原游戏目录：$relPath")
-        }
-        if (Files.isSymbolicLink(destFile.toPath())) {
-            throw SecurityException("拒绝覆盖符号链接目标：$relPath")
-        }
-
-        val tmpFile = File(parentCanon, "$TEMP_PREFIX${UUID.randomUUID().toString().take(8)}")
+        val parent = checkNotNull(target.parentFile)
+        Files.createDirectories(parent.toPath())
+        val temp = Files.createTempFile(parent.toPath(), ".shiori-export-", ".tmp").toFile()
+        val hashes = linkedMapOf<String, String>()
+        var count = 0
         try {
-            FileInputStream(srcFile).use { input ->
-                FileOutputStream(tmpFile).use { output ->
-                    val buf = ByteArray(64 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        output.write(buf, 0, n)
+            ZipOutputStream(temp.outputStream().buffered()).use { zip ->
+                for (root in roots) {
+                    val files = scan(root, ctx, recovering = true).files
+                    val prefix = if (roots.size == 1) "" else if (root == dir) "current/" else "backup/${root.name}/"
+                    for ((rel, stamp) in files) {
+                        if (selected != null && rel !in selected) continue
+                        val file = File(root, rel)
+                        ArchiveExtractor.assertNoSymlinkAncestors(root, file)
+                        val name = prefix + rel
+                        zip.putNextEntry(ZipEntry(name).apply { time = stamp.mtime })
+                        val hash = transfer(file, stamp, ctx, buffer, zip, hash = selected != null)
+                        if (hash != null) hashes[name] = hash
+                        zip.closeEntry()
+                        count++
                     }
-                    output.fd.sync()
                 }
             }
-            try {
-                Files.move(
-                    tmpFile.toPath(),
-                    destFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    tmpFile.toPath(),
-                    destFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
+            if (selected != null) {
+                check(hashes.keys == selected)
+                java.util.zip.ZipFile(temp).use { archive ->
+                    for ((path, hash) in hashes) {
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        archive.getInputStream(archive.getEntry(path)).use { input ->
+                            while (true) {
+                                ctx.ensureActive()
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                digest.update(buffer, 0, count)
+                            }
+                        }
+                        check(digest.digest().toHex() == hash) { "导出校验失败：$path" }
+                    }
+                }
             }
+            ctx.ensureActive()
+            replace(temp, target)
+            return count
         } finally {
-            if (tmpFile.exists()) {
-                runCatching { Files.deleteIfExists(tmpFile.toPath()) }
+            Files.deleteIfExists(temp.toPath())
+        }
+    }
+
+    /** Explicit destructive action for the confirmation dialog, never part of startup cleanup. */
+    suspend fun discardCorruptCopy(externalDirPath: String): Result<Unit> = operation(externalDirPath, refreshOnExit = false) {
+        check(!Files.isSymbolicLink(fastGamesRoot.toPath()) && !Files.isSymbolicLink(metaRoot.toPath()))
+        val backups = backups()
+        if (backups.isEmpty() && dir.isDirectoryNoFollow() && !control.existsNoFollow()) {
+            val legacy = readJson(File(dir, LEGACY_META_FILENAME))
+            check(legacy?.schemaVersion != 1 || legacy.dirKey != key || legacy.sourceDirPath != norm) {
+                "发现旧版副本，请先刷新存储状态或导出存档"
             }
         }
-    }
-
-    private suspend fun collectSourceFiles(sourceCanon: File): List<SourceFileEntry> {
-        val rootPath = sourceCanon.toPath().toAbsolutePath().normalize()
-        val entries = mutableListOf<SourceFileEntry>()
-        Files.walkFileTree(
-            rootPath,
-            object : SimpleFileVisitor<Path>() {
-                override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    return if (attrs.isSymbolicLink) FileVisitResult.SKIP_SUBTREE else FileVisitResult.CONTINUE
-                }
-
-                override fun visitFile(filePath: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (attrs.isSymbolicLink || !attrs.isRegularFile) return FileVisitResult.CONTINUE
-                    val name = filePath.fileName?.toString().orEmpty()
-                    if (name == META_FILENAME || name.startsWith(TEMP_PREFIX)) return FileVisitResult.CONTINUE
-                    val rel = rootPath.relativize(filePath).toString().replace(File.separatorChar, '/')
-                    entries.add(SourceFileEntry(filePath.toFile(), rel, attrs.size()))
-                    return FileVisitResult.CONTINUE
-                }
-            },
-        )
-        currentCoroutineContext().ensureActive()
-        return entries
-    }
-
-    private fun swapStagingIntoTarget(staging: File, target: File, dirKey: String) {
-        val hadOld = Files.exists(target.toPath(), LinkOption.NOFOLLOW_LINKS)
-        val backupName = ".$dirKey.bak_${UUID.randomUUID().toString().take(8)}"
-        val backup = File(fastGamesRoot, backupName)
-        if (hadOld) {
-            activeTempEntries.add(backupName)
+        val managed = readManaged(this)
+        check(backups.isNotEmpty() || managed == null || hasBrokenExecutable(dir, managed)) {
+            "正常副本请使用释放高速空间，以便先回写存档"
         }
-        try {
-            if (hadOld) {
-                moveDirAtomicOrRename(target, backup)
-            }
-            try {
-                moveDirAtomicOrRename(staging, target)
-            } catch (err: Throwable) {
-                if (hadOld && backup.exists()) {
-                    runCatching { moveDirAtomicOrRename(backup, target) }
-                }
-                throw err
-            }
-            if (hadOld && backup.exists()) {
-                runCatching { ArchiveExtractor.deleteRecursivelyNoFollow(backup) }
-            }
-        } finally {
-            if (hadOld) activeTempEntries.remove(backupName)
-        }
-    }
-
-    private fun moveDirAtomicOrRename(src: File, dst: File) {
-        try {
-            Files.move(src.toPath(), dst.toPath(), StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: AtomicMoveNotSupportedException) {
-            if (!src.renameTo(dst)) {
-                Files.move(src.toPath(), dst.toPath())
-            }
-        }
-    }
-
-    private fun readValidatedMeta(
-        fastDir: File,
-        expectedDirKey: String,
-        expectedNormExternal: String,
-    ): FastGameMeta? {
-        val meta = readMeta(fastDir) ?: return null
-        if (meta.schemaVersion != SUPPORTED_SCHEMA_VERSION) return null
-        if (meta.dirKey != expectedDirKey) return null
-        if (normalizeExternalPath(meta.sourceDirPath) != expectedNormExternal) return null
-        return meta
-    }
-
-    private fun readMeta(fastDir: File): FastGameMeta? {
-        val metaFile = File(fastDir, META_FILENAME)
-        if (runCatching { ArchiveExtractor.assertNoSymlinkAncestors(fastGamesRoot, metaFile) }.isFailure) {
-            return null
-        }
-        val path = metaFile.toPath()
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || metaFile.length() > MAX_META_BYTES) {
-            return null
-        }
-        return runCatching {
-            json.decodeFromString<FastGameMeta>(metaFile.readText(Charsets.UTF_8))
-        }.getOrNull()
-    }
-
-    private fun writeMetaFileVerified(dir: File, meta: FastGameMeta) {
-        val encoded = json.encodeToString(meta)
-        val encodedBytes = encoded.toByteArray(Charsets.UTF_8)
-        require(encodedBytes.size <= MAX_META_BYTES) {
-            "目录文件清单体积（${formatByteSizeZh(encodedBytes.size.toLong())}）超过安全上限，无法提交内部高速副本"
-        }
-        val metaFile = File(dir, META_FILENAME)
-        ArchiveExtractor.safeWriteTextNoFollow(
-            rootDir = fastGamesRoot,
-            target = metaFile,
-            content = encoded,
-        )
-        val roundTrip = readMeta(dir)
-        check(
-            roundTrip != null &&
-                roundTrip.schemaVersion == meta.schemaVersion &&
-                roundTrip.dirKey == meta.dirKey,
-        ) {
-            "写入内部高速清单后回读校验失败"
-        }
-    }
-
-    private fun FastGameMeta.toReadyState(fastDir: File): FastGameStorageState = FastGameStorageState(
-        dirKey = dirKey,
-        externalDirPath = normalizeExternalPath(sourceDirPath),
-        fastDirPath = fastDir.absolutePath,
-        phase = FastGameCopyPhase.READY,
-        totalBytes = totalBytes,
-        fileCount = fileCount,
-        copiedAtEpochMs = copiedAtEpochMs,
-        lastSyncedAtEpochMs = lastSyncedAtEpochMs,
-        lastSyncErrorZh = lastSyncErrorZh,
-        progress = null,
-    )
-
-    private fun publishState(normExternal: String, state: FastGameStorageState) {
-        _states.update { it + (normExternal to state) }
-    }
-
-    private fun updateCopyProgress(normExternal: String, progress: FastGameCopyProgress) {
-        _states.update { current ->
-            val existing = current[normExternal] ?: return@update current
-            if (existing.phase != FastGameCopyPhase.COPYING) return@update current
-            current + (normExternal to existing.copy(progress = progress))
-        }
-    }
-
-    private fun removeState(normExternal: String) {
-        _states.update { it - normExternal }
-    }
-
-    private fun restoreStateAfterFailure(normExternal: String, previousState: FastGameStorageState?) {
-        val dirKey = computeDirKey(File(normExternal))
-        val existingFastDir = File(fastGamesRoot, dirKey)
-        val diskMeta = readValidatedMeta(existingFastDir, expectedDirKey = dirKey, expectedNormExternal = normExternal)
-        if (diskMeta != null) {
-            publishState(normExternal, diskMeta.toReadyState(existingFastDir))
-        } else if (previousState != null && previousState.isReady && existingFastDir.isDirectory) {
-            publishState(normExternal, previousState)
-        } else {
-            removeState(normExternal)
-        }
+        check(dir.existsNoFollow() || control.existsNoFollow() || backups.isNotEmpty())
+        for (entry in backups + dir) ArchiveExtractor.deleteRecursivelyNoFollow(entry)
+        Files.deleteIfExists(control.toPath())
+        publish(null)
     }
 
     companion object {
-        const val META_FILENAME = ".shiori_fast_meta.json"
-        private const val SUPPORTED_SCHEMA_VERSION = 1
-        private const val TEMP_PREFIX = ".shiori_tmp_"
+        /** Backward-compatible locator for the copy identity only. No JSON is stored in the game. */
+        const val META_FILENAME = ".shiori_copy_id"
+        const val LEGACY_META_FILENAME = ".shiori_fast_meta.json"
+        private const val SCHEMA = 2
         private const val COPY_BUFFER_BYTES = 256 * 1024
         private const val PROGRESS_EMIT_INTERVAL_BYTES = 1024L * 1024L
         const val MIN_SAFETY_MARGIN_BYTES = 512L * 1024 * 1024
         const val MAX_SYNC_FILE_BYTES = 32L * 1024 * 1024
         internal const val MAX_META_BYTES = 16L * 1024 * 1024
-        private val DIR_KEY_REGEX = Regex("^[0-9a-f]{16}$")
-        private val BAK_DIR_REGEX = Regex("^\\.([0-9a-f]{16})\\.bak_[A-Za-z0-9-]+$")
+        private val DIR_KEY = Regex("[0-9a-f]{16}")
+        private val SHA256 = Regex("[0-9a-f]{64}")
+        private val BACKUP = Regex("""\.?([0-9a-f]{16})\.bak(?:_[A-Za-z0-9-]+)?""")
+        private val STAGING = Regex("""\.([0-9a-f]{16})\.staging_[A-Za-z0-9-]+""")
+        private val LOG_NAMES = setOf("d3d9.log", "d3d11.log", "dxgi.log", "wined3d.log", "cnc-ddraw.log",
+            "ddraw.log", "vulkan_wrapper.log")
+        private val SAVE_DIRS = setOf("save", "saves", "savedata", "save_data", "save data", "userdata",
+            "user_data", "saved games", "config", "settings")
+        private val SAVE_EXTENSIONS = setOf("sav", "save", "rpgsave", "rmmzsave", "rvdata", "rvdata2",
+            "rxdata", "lsd", "ksd", "kdt", "ini", "cfg", "conf", "config", "json", "xml", "sqlite", "db")
+        private val ASSET_EXTENSIONS = setOf("xp3", "arc", "pak", "pack", "int", "pck", "asar", "assets",
+            "ogg", "mp3", "wav", "mp4", "avi", "wmv", "webm", "mkv", "png", "jpg", "jpeg", "webp", "bmp")
+        private const val BUSY = "该作品正在运行或执行存储操作，请稍后再试"
+        private const val CORRUPT_WARNING = "高速副本或清单异常，已保留文件，请先导出存档"
+        private const val DIRTY_WARNING = "上次存档同步未完成，请先重试同步或导出存档"
+        private const val STALE_CONFLICT = "存档已发生变化，请重新同步并确认版本"
+        private const val META_TOO_LARGE = "目录文件清单超过 16 MiB，无法提交内部高速副本"
 
-        private val TRANSIENT_SYNC_IGNORE_NAMES = setOf(
-            "d3d9.log",
-            "d3d11.log",
-            "dxgi.log",
-            "wined3d.log",
-            "cnc-ddraw.log",
-            "ddraw.log",
-            "vulkan_wrapper.log",
-        )
-        private val NEVER_WRITEBACK_BINARY_EXTENSIONS = setOf(
-            ".exe",
-            ".dll",
-            ".sys",
-            ".ocx",
-            ".ax",
-        )
-        private const val CORRUPT_META_WARNING_ZH =
-            "检测到内部高速目录清单缺失、损坏或与作品不匹配；已回退原外部目录运行并保留残留目录以防丢档"
+        private fun File.isDirectoryNoFollow() = Files.isDirectory(toPath(), NOFOLLOW_LINKS)
+        private fun File.existsNoFollow() = Files.exists(toPath(), NOFOLLOW_LINKS)
+        private fun File.isRegular() = Files.isRegularFile(toPath(), NOFOLLOW_LINKS)
+
+        private fun ByteArray.toHex(): String {
+            val chars = "0123456789abcdef"
+            return buildString(size * 2) {
+                for (b in this@toHex) {
+                    append(chars[(b.toInt() ushr 4) and 15])
+                    append(chars[b.toInt() and 15])
+                }
+            }
+        }
+
+        internal fun shouldIgnoreForSync(relativePath: String): Boolean {
+            if (RuntimeSavePaths.isProtected(relativePath)) return true
+            val file = relativePath.substringAfterLast('/').lowercase(Locale.ROOT)
+            return file.endsWith(".dxvk-cache") || LOG_NAMES.any { file == it || file.endsWith("_$it") }
+        }
+
+        private fun needsDigest(path: String, size: Long): Boolean {
+            if (shouldIgnoreForSync(path)) return false
+            val parts = RuntimeSavePaths.portable(path).split('/')
+            val name = parts.last()
+            val extension = name.substringAfterLast('.', "")
+            if (extension in SAVE_EXTENSIONS || parts.any { it in SAVE_DIRS } ||
+                name.startsWith("save") || name.startsWith("slot") || name.startsWith("config")
+            ) return true
+            return size <= MAX_SYNC_FILE_BYTES && (size <= 1024 * 1024 || extension !in ASSET_EXTENSIONS)
+        }
 
         fun normalizeExternalPath(path: String): String =
             runCatching { File(path).canonicalFile.absolutePath }
@@ -1032,8 +1253,7 @@ class FastGameStorageManager internal constructor(
 
         fun computeDirKey(externalDir: File): String {
             val canonical = normalizeExternalPath(externalDir.path)
-            val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray(Charsets.UTF_8))
-            return digest.take(8).joinToString("") { "%02x".format(it) }
+            return MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray()).toHex().take(16)
         }
 
         fun computeRequiredSafetyMarginBytes(sourceBytes: Long): Long =
@@ -1043,16 +1263,6 @@ class FastGameStorageManager internal constructor(
             root.mkdirs()
             return runCatching { StatFs(root.absolutePath).availableBytes }.getOrDefault(0L)
         }
-
-        internal fun shouldIgnoreForSync(relativePath: String): Boolean {
-            val fileName = relativePath.substringAfterLast('/').lowercase(Locale.ROOT)
-            if (fileName == META_FILENAME || fileName.startsWith(TEMP_PREFIX)) return true
-            if (fileName in TRANSIENT_SYNC_IGNORE_NAMES) return true
-            if (fileName.endsWith(".dxvk-cache")) return true
-            if (NEVER_WRITEBACK_BINARY_EXTENSIONS.any { fileName.endsWith(it) }) return true
-            return false
-        }
-
         fun formatByteSizeZh(bytes: Long): String {
             val safe = bytes.coerceAtLeast(0L)
             return when {
