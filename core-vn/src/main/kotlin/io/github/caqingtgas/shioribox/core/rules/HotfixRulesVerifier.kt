@@ -17,10 +17,12 @@ object HotfixRulesVerifier {
     private const val MAX_ENV_VALUE_LENGTH = 512
     private const val MAX_CNC_DDRAW_VALUE_LENGTH = 128
     private const val MAX_CNC_DDRAW_SECTION_LENGTH = 64
+    private const val MAX_BOX64_NODYNAREC_SPAN_BYTES = 16L * 1024 * 1024
     private const val DIRECTX9_REQUIRED_URL_PREFIX = "https://download.microsoft.com/"
 
     private val json = Json { ignoreUnknownKeys = true }
     private val envKeyRegex = Regex("^[A-Z0-9_]{2,64}$")
+    private val box64NoDynarecRangeRegex = Regex("^0x([0-9a-fA-F]{1,12})-0x([0-9a-fA-F]{1,12})$")
     private val cncDdrawKeyRegex = Regex("^[a-z0-9_]{1,40}$")
     private val sha256LowerHexRegex = Regex("^[a-f0-9]{64}$")
     private val safeComponentIdRegex = Regex("^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -243,7 +245,17 @@ object HotfixRulesVerifier {
                 return false
             }
         }
+        if (key == "BOX64_NODYNAREC") {
+            if (!isValidBox64NoDynarecRange(value)) return false
+        }
         return true
+    }
+
+    fun isValidBox64NoDynarecRange(value: String): Boolean {
+        val match = box64NoDynarecRangeRegex.matchEntire(value) ?: return false
+        val start = match.groupValues[1].toLongOrNull(16) ?: return false
+        val end = match.groupValues[2].toLongOrNull(16) ?: return false
+        return start > 0L && end > start && (end - start) <= MAX_BOX64_NODYNAREC_SPAN_BYTES
     }
 
     fun isValidCncDdrawEntry(key: String, value: String): Boolean {

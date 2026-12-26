@@ -1,7 +1,7 @@
-# ShioriBox（栞匣）模块接口契约（v3.0 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v3.1 冻结基线）
 
-- **状态**：`v3.0` 已冻结生效（承接 `v2.5`，落地持久化统一正式签名发布、`release-manifest.json` 纯直连 GitHub Releases 一键更新、ECDSA P-256 验签云端兼容规则热更与连续 2 次异常熔断回滚，以及正式包零私域硬编码、零 `BROWSABLE` 深链的常驻显式按需配对回传与 D7 完整诊断等价保障）
-- **基线锚点**：`v0.3.0` 候选（`versionCode = 21`，基于 `main/0f94a00`，2026-12-25）
+- **状态**：`v3.1` 已冻结生效（承接 `v3.0`，落地通用 PE OEP 页 `BOX64_NODYNAREC` 跨进程启动器自动防死循环、全 Adreno 32 位纯 D3D9 默认路由 `DXVK_SAREK`、`systemnnn` 内置默认 `CNC_DDRAW` 与旧库一次性受控迁移、`HangXRay v2` 降阈双目标采样及 `env_snapshot.txt` 热更规则状态补齐）
+- **基线锚点**：`v0.3.1` 候选（`versionCode = 22`，基于 `main/790eb01`，2026-12-25）
 - **覆盖范围**：`:core-vn`（纯 JVM Kotlin）、`:core-runtime`（Android Library + NDK）、`:app`（Compose + Room v3 + Debug 诊断）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
@@ -49,7 +49,8 @@ data class PeInspectionResult(
     val usesDirect3d9: Boolean = false,
     val usesDirect3d11: Boolean = false,
     val errorMessage: String? = null,
-    val isPacked: Boolean = false
+    val isPacked: Boolean = false,
+    val entryPointVa: Long? = null,
 )
 
 @Serializable
@@ -101,7 +102,7 @@ data class GameInspectionReport(
   - `fun inspect(file: File): PeInspectionResult`
   - `fun inspect(bytes: ByteArray): PeInspectionResult`
   - `fun isEnigmaVirtualBox(file: File): Boolean`（轻量 COFF 节名检测 `.enigma*`/`enigma1`/`enigma2`，容忍 EVB 虚拟 RVA 重叠）
-  - **架构保留不变量**：当 COFF Machine 与 OptionalHeader 魔数（`0x010b` / `0x020b`）互相校验通过后，若后续节区或导入表校验拒绝封包/补丁二进制，仍保留已验证 `architecture`，同时严格维持 `isValidPe = false`。
+  - **架构与入口点保留不变量**：当 COFF Machine 与 OptionalHeader 魔数（`0x010b` / `0x020b`）互相校验通过后，读取标准 `ImageBase + AddressOfEntryPoint` 为 `entryPointVa: Long?`；若后续节区或导入表校验拒绝封包/补丁二进制，仍保留已验证 `architecture` 与 `entryPointVa`，同时严格维持 `isValidPe = false`。
 - `data class IconExtractionDiagnostic(val pngBytes: ByteArray?, val reason: String)`
 - `object PeIconExtractor`:
   - `fun extractBestIconPng(exeFile: File): ByteArray?`
@@ -126,11 +127,11 @@ data class GameInspectionReport(
 ### 1.4 `engine` — 引擎指纹、目录体检与骁龙路由 (`io.github.caqingtgas.shioribox.core.engine`)
 - `object EngineFingerprinter`:
   - `fun identify(gameDir: File, pe: PeInspectionResult): EngineMatch`
-  - `fun listSupportedEngineIds(): List<String>`（30 种内置指纹，含 `ai6win`、`kirikiri`、`kirikiri-z`、`artemis`、`bgi`、`siglus`、`catsystem2`、`qlie`、`yu-ris`、`unity`、`tyrano`、`rpg-maker-*` 等）
+  - `fun listSupportedEngineIds(): List<String>`（30 种内置指纹，含 `ai6win`、`kirikiri`、`kirikiri-z`、`artemis`、`bgi`、`siglus`、`catsystem2`、`qlie`、`yu-ris`、`systemnnn`（内置 `preferredRenderer = CNC_DDRAW`）、`unity`、`tyrano`、`rpg-maker-*` 等）
   - `fun isChromiumBasedEngine(engineId: String, gameDir: File, pe: PeInspectionResult? = null): Boolean`（覆盖 `tyrano`/`rpg-maker-mv`/`rpg-maker-mz` 及 7 项 Chromium/NW.js/Electron 文件标记，不穿越符号链接）
 - `object AdrenoPresetRouter`:
   - `fun detectAdrenoGeneration(gpuRenderer: String?): AdrenoGeneration`
-  - `@JvmOverloads fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?, localeOverride: GameLocale? = null): LaunchPreset`（`unity` 引擎或 `ARM64EC_FEX` 路线默认 `virtualDesktop = true`，其余 32 位 WoW64 保持 `false`；非 Chromium/NW.js 引擎的 64 位 Unity/Unreal 与 32 位 D3D9/D3D11/`d3dx9_*` 及封包 `ai6win` 在 Adreno 6xx 路由至 `DXVK_SAREK`、Adreno 7xx/8xx 路由至 `DXVK_MODERN`、非 Adreno 保持 `WINED3D`；纯 DirectDraw 保持 `CNC_DDRAW`；注册表辅助工具在 `GameDirectoryScanner.inspectGame` 中始终固定 `WINED3D`）
+  - `@JvmOverloads fun recommendPreset(engine: EngineMatch, pe: PeInspectionResult, gpuRenderer: String?, localeOverride: GameLocale? = null): LaunchPreset`（`unity` 引擎或 `ARM64EC_FEX` 路线默认 `virtualDesktop = true`，其余 32 位 WoW64 保持 `false`；非 Chromium/NW.js 引擎的 32 位纯 D3D9（`X86_32 && !usesDirect3d11`，含 `d3dx9_*` 与封包 `ai6win`）在所有 Adreno 型号默认路由至 `DXVK_SAREK`；64 位 Unity/Unreal 与 D3D11 在 Adreno 6xx 路由至 `DXVK_SAREK`、Adreno 7xx/8xx 路由至 `DXVK_MODERN`；非 Adreno 保持 `WINED3D`；纯 DirectDraw 与 `systemnnn` 保持 `CNC_DDRAW`；注册表辅助工具在 `GameDirectoryScanner.inspectGame` 中始终固定 `WINED3D`）
 - `object GameDirectoryScanner`:
   - `fun discoverExecutables(gameDir: File): List<File>`
   - `fun discoverPrimaryExecutables(gameDir: File): List<File>`（过滤卸载/配置/乱码配置工具；全为辅助程序时回退完整列表）
@@ -217,7 +218,7 @@ data class GameInspectionReport(
   - `fun verify(file: File, expectedSha256: String): Boolean`
 
 ### 1.9 `rules` — 云端兼容规则热更 Schema、ECDSA P-256 验签与熔断存储 (`io.github.caqingtgas.shioribox.core.rules`)
-- `object HotfixRulesConstants`：`SUPPORTED_SCHEMA_VERSION = 1`、`BUILTIN_RULES_VERSION = 2026122501L`、`MAX_BUNDLE_BYTES = 512 KiB`、内置公钥常量 `PINNED_P256_PUBLIC_KEY_SPKI_B64`、环境变量白名单前缀/精确键与 D4–D6 禁用黑名单 `FORBIDDEN_ENV_KEYS`。
+- `object HotfixRulesConstants`：`SUPPORTED_SCHEMA_VERSION = 1`、`BUILTIN_RULES_VERSION = 2026122501L`、`MAX_BUNDLE_BYTES = 512 KiB`、内置公钥常量 `PINNED_P256_PUBLIC_KEY_SPKI_B64`、环境变量白名单前缀/精确键（含 `BOX64_NODYNAREC`，强校验安全十六进制区间 `0x...-0x...` 且跨度 ≤ 16 MiB）与 D4–D6 禁用黑名单 `FORBIDDEN_ENV_KEYS`（显式拦截 `BOX64_NODYNAREC_DELAY`）。
 - `@Serializable data class HotfixRulesBundle`：承载 `schemaVersion`、`rulesVersion`、`minAppVersionCode`、`maxAppVersionCode`、`runtimeCatalogOverrides`、`engineFingerprints`、`chromiumEngineIds`、`packerSectionNames`、`presetRules`、`launchEnvPolicies`、`cncDdrawDefaults`、`cncDdrawSectionOverrides`、`crashDoctorRules`（全纯声明式字面匹配，严禁热更任意正则）。
 - `object HotfixRulesVerifier`：纯标准 JCA `EC` + `SHA256withECDSA`（兼容 Android API 26+ 与 JVM 17，零第三方加密依赖、零 `.so`）验签与全语义门控（版本兼容、防降级、`blockedVersions`、HTTPS + 64 位 SHA-256、D4–D6 环境变量硬拦截、`WRAPPER_LOG_LEVEL` 禁 `debug`、`savesettings=0` 与防路径穿越）。
 - `class HotfixRulesStore` & `object HotfixRulesHolder`：原子 `.tmp` 落盘与读取复验签、连续 2 次启动/准备异常自动隔离至 `quarantined_<ver>.json` 并拉黑 `blockedVersions` 回滚内置基线、健康启动复位计数、`resetToBuiltin` 一键恢复内置；`HotfixRulesHolder` 以线程安全 `AtomicReference` 为 `:core-vn` 与 `:core-runtime` 提供 1 秒热生效视图。
@@ -390,7 +391,8 @@ interface ActiveVnSession {
   - `WRAPPER_DISABLE_PLACED` 与 `BOX64_MMAP32` 严格互斥（仅在 `!useArm64Ec && BOX64_MMAP32 == "1"` 时置 `1`，默认 `BOX64_MMAP32=0` 下置 `0` 启用 `VK_EXT_map_memory_placed` 保障 32 位 WoW64 DXVK 显存落入 32 位地址空间；反汇编已证实不影响 64 位 Unity DXVK 与 Zink 路径，待真机验真）；
   - Mesa Zink 默认注入 `ZINK_DESCRIPTORS=lazy`、`ZINK_DEBUG=compact`、`MESA_SHADER_CACHE_DISABLE=false`、`MESA_SHADER_CACHE_MAX_SIZE=512MB` 与无软链越界保护的 `MESA_SHADER_CACHE_DIR`；仅在 `WINED3D` 下注入 `WINE_D3D_CONFIG="csmt=0x3,strict_shader_math=0x1,VideoMemorySize=2048,VideoPciVendorID=0x10de,VideoPciDeviceID=0x06c0,renderer=gl"`；
   - `CNC_DDRAW` 部署 `syswow64/ddraw.dll` 时强制生成/覆写托管 `syswow64/ddraw.ini`（组件缺省模板时优先读取首次覆写前留存的原始基线 `.shiori_ddraw_ini.base`，保证“热更→恢复内置”后彻底清除热更新增键/分节并保全原有非托管用户项；全局与所有游戏分节均强制锁定 `savesettings=0`，默认强制 `renderer=gdi`、`devmode=true`、`fullscreen=false`、`windowed=true`、`border=false`、`width=0`、`height=0`、`maintas=true`、`adjmouse=true`、`center_window=1`、`noactivateapp=true`，并合并经校验的云端 `cncDdrawDefaults`/`cncDdrawSectionOverrides`），恒定设置 `CNC_DDRAW_CONFIG_FILE=C:\windows\syswow64\ddraw.ini`、将托管 INI 内容 SHA-256 与云端规则版本号 `hotfix-rules:<ver>` 纳入 `WarmServerSignature.runtimeRevision` 并在热命中时核验目标文件字节一致性；
-  - 启动前通过 `applyHotfixLaunchEnvPolicies` 合并经 `HotfixRulesVerifier.isAllowedHotfixEnvMutation` 二次校验的云端白名单环境变量策略（严守 D4/D5/D6 与 `LD_PRELOAD`/`PATH`/`WINESERVER`/`WINEPREFIX`/`WRAPPER_DISABLE_PLACED`/`WRAPPER_LOG_LEVEL=debug` 不可直接覆写，全部策略合并结束后统一按 `resolveWrapperDisablePlaced` 强制派生 `WRAPPER_DISABLE_PLACED`，`wineServerPrestartEnvironment` 仍强覆写 `BOX64_WINESERVER_SAFE_ENV`）；
+  - 启动前通过 `applyHotfixLaunchEnvPolicies` 合并经 `HotfixRulesVerifier.isAllowedHotfixEnvMutation` 二次校验的云端白名单环境变量策略（严守 D4/D5/D6 与 `LD_PRELOAD`/`PATH`/`WINESERVER`/`WINEPREFIX`/`WRAPPER_DISABLE_PLACED`/`WRAPPER_LOG_LEVEL=debug`/`BOX64_NODYNAREC_DELAY` 不可直接覆写，全部策略合并结束后统一按 `resolveWrapperDisablePlaced` 强制派生 `WRAPPER_DISABLE_PLACED`，`wineServerPrestartEnvironment` 显式剔除 `BOX64_NODYNAREC`/`BOX64_NODYNAREC_DELAY` 并强覆写 `BOX64_WINESERVER_SAFE_ENV`）；
+  - Box64 通用跨进程启动器 OEP 防死循环：在 `!useArm64Ec` 下由 `resolveBox64NoDynarecPlan` 识别 32 位非图形启动器（无 `d3d9/d3d11/ddraw/opengl32` 导入，且导入 `psapi.dll` 或体积 `< 512 KiB` 并同目录存在 32 位兄弟 `.exe` + 伴随 `.dll`），基于兄弟主程序 PE `entryPointVa` 计算精准 4 KiB 页包络（多候选上限 64 KiB，异常/无 OEP 回退 `0x400000-0x410000`），仅向客户端注入 `BOX64_NODYNAREC=0x...-0x...`（绝不设 `BOX64_NODYNAREC_DELAY`）并在 `session.log` 头部打点 `# Box64NoDynarec=...`；
   - DXVK 路由注入单令牌分号黑名单 `WRAPPER_EXTENSION_BLACKLIST=VK_EXT_swapchain_maintenance1;VK_KHR_present_id`，仅在双架构均具备完整 `d3d11.dll` + `dxgi.dll` 时启用，并以双架构交集同时同步 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]`；
   - 启动前自动扫描容器 `syswow64`/`system32` 与游戏目录内经 `DirectX9DllValidator` 验真的非软链原生 `d3dx9_*.dll`/`d3dcompiler_*.dll`，命中时自动追加 `=n,b` 至 `WINEDLLOVERRIDES` 与 `user.reg` `[Software\Wine\DllOverrides]` 并纳入 `WarmServerSignature.runtimeRevision`；通过 `.wine/.shiori_managed_dx9_overrides` 记录应用写入键，切换游戏、撤除或禁用库时仅撤销应用曾写入的旧键而保留用户自设值（未导入则保持 Wine 内置不变）；
   - 始终保持 `PROTON_AUDIO_CONVERT=0`、`PROTON_VIDEO_CONVERT=0`、`PROTON_DEMUX=0` 与 `winemenubuilder.exe=d`；Unity 注入 `-force-gfx-direct -force-d3d11-singlethread` 与 Mono 安全 Box64 参数；Chromium/Electron 注入软件合成参数。
@@ -399,7 +401,7 @@ interface ActiveVnSession {
   - 仅在 `hasArm64EcWine()` 与 `findFexCoreDlls()` 同时满足时激活 ARM64EC 路线，部署 `libarm64ecfex.dll`/`libwow64fex.dll`、写入 `Wow64` 注册表并注入 `HODLL=libwow64fex.dll`、`FEX_MONOHACKS=1`、`FEX_SMC_CHECKS=mtrack` 及预设 TSO 参数；回切 `WOW64_BOX64` 时双向还原 `Wow64` 注册表；
   - 虚拟光驱 `E:` 通过 `.shiori_virtual_cdrom_e` 记录归属目标，遇到外部已有 `dosdevices/e:` 映射时完整保留不覆写。
 - **诊断采集契约（Hang X-Ray v2 + 只读观测增强）**：
-  - `WineProcessScope.captureLiveThreadSnapshot(maxProcesses = 12, maxThreadsPerProcess = 64, sampleDeltaMs = 100L)` 在 `stopGracefully` 终止进程前优先执行，优先排 `game` 与 `server`，线程按 CPU 降序，解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式并对照 `/proc/<pid>/maps` 输出 `module+0xoffset`、上下文切换与单次 `HotDelta`，并补充只读 `HotIo`（`/proc/<pid>/io`）与 `HotFds`（`/proc/<pid>/fd`）探针；对 `/proc/<pid>/maps`、`syscall`、`status` 读错（如 SELinux `EACCES`）显式记录 `mapsErr=...`、`sys=err(...)`、`cs=err(...)` 而非静默吞错；
+  - `WineProcessScope.captureLiveThreadSnapshot(maxProcesses = 12, maxThreadsPerProcess = 64, sampleDeltaMs = 100L)` 在 `stopGracefully` 终止进程前优先执行，优先排 `game` 与 `server`，线程按 CPU 降序，解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式并对照 `/proc/<pid>/maps` 输出 `module+0xoffset`、上下文切换，并在同一次 `100ms` 采样窗口内同时对「最热游戏线程」与「活跃 `wineserver`」采集 `HotDelta` 及只读 `HotIo`（`/proc/<pid>/io`）与 `HotFds`（`/proc/<pid>/fd`，含文件与目录句柄，上下文切换触发阈值 `HOT_CS_DELTA_THRESHOLD = 150L`，活跃非 epoll 阻塞 `wineserver` 同步采证）；对 `/proc/<pid>/maps`、`syscall`、`status` 读错（如 SELinux `EACCES`）显式记录 `mapsErr=...`、`sys=err(...)`、`cs=err(...)` 而非静默吞错；
   - `ShioriLaunchOrchestrator` 在 `verboseDiagnostics == true` 下以可见游戏窗口过滤口径记录 `firstWindowMapMs`，于 `5s / 15s / 30s / 60s` 及 `firstWin+2s` 写入轻量只读心跳（限时 `tryLock` 不阻塞退游检测）并按需刷新缓存快照；退出前于会话锁释放之前同步采集 `VnSessionOutcome.runtimeStatusAtExit`；`ActiveVnSession.prepareExitCanvasBeforeSurfaceDetach(timeoutMs)` 支持在 `GLSurfaceView` 卸载前有界缓存退出帧，`ActiveVnSession.captureLiveSnapshotReadOnly` 提供非侵入实时现场抓取；所有退出/心跳抓图均经调用方硬截止包装 `runBoundedCanvasCapture` 与限时 X11 锁保护，自然退出与手工退出均按总预算回填 `lastX11WindowTree`、`lastCanvasSnapshot` 与 `lastThreadSnapshot`（绝不因渲染卡顿阻塞原有 HangXRay 或退服流程）。
 
 ### 2.4 触控视图与底层基础设施
@@ -446,10 +448,10 @@ interface ActiveVnSession {
 ### 3.2 `GameEntryDao` 与 `GameLibraryRepository`
 - `GameEntryDao`：提供 `observeAll()`、`listAll()`、`getById()`、`findByDirPath()`、`findByPath()`、单字段更新方法、事务操作（`setPrimaryVariant`、`upsertBatch`、`deleteAndPromotePrimary`）、不覆盖用户手改标题的条件刷新（`updateEnrichedMetadata`）及按时间保序的 `recordSessionResult`。
 - `GameLibraryRepository`：
-  - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，对既有未迁移 `engineId == "unity"` 且 `virtualDesktop == false` 条目执行一次性 `virtualDesktop = true` 补齐，并对 Adreno 设备上既有未迁移 `WINED3D`、非旧版已默认 DXVK（排除 64 位 Unity/Unreal）的 D3D9/D3D11/封包 `ai6win` 非注册表工具非 Chromium 条目执行一次性 `DXVK_MODERN`/`DXVK_SAREK` 回填，两者均通过 `SharedPreferences` 迁移集与独立互斥锁尊重用户升级前后手动切回与一键修复）；
+  - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，对既有未迁移 `engineId == "unity"` 且 `virtualDesktop == false` 条目执行一次性 `virtualDesktop = true` 补齐，并对 Adreno 设备上既有未迁移 `WINED3D` 的 D3D9/D3D11/封包 `ai6win`（排除 64 位 Unity/Unreal、注册表工具与 Chromium）执行一次性 `DXVK_SAREK`/`DXVK_MODERN` 回填、对既有未迁移 `systemnnn` `WINED3D` 非 D3D 条目执行一次性 `CNC_DDRAW` 回填、对既有未迁移 32 位纯 D3D9 `DXVK_MODERN` 条目执行一次性 `DXVK_SAREK` 回填，全部经 `SharedPreferences` 迁移集与独立互斥锁尊重用户升级前后手动切回与一键修复）；
   - 跨 Activity 生命周期保序写盘：`persistAutoFitWindowAsync`（按 `gameId` 互斥串行）与 `recordSessionAsync`（应用级 `persistScope`，避免退出 `VnGameActivity` 取消数据库写盘）；
   - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`、`applyRepairAction(gameId, action)`；
-  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus`、展示容器已导入原生 DirectX 9.0c DLL 清单并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。
+  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus`、输出当前生效 `hotfixRulesVersion` / `builtinBaseline` / `quarantinedVersion`、展示容器已导入原生 DirectX 9.0c DLL 清单并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。
 
 ### 3.3 `AppPreferences`、统一正式包按需配对与双轨应用内更新 (`diag` / `update` / `rules`)
 - `data class UserSettings(val themeMode: ThemeMode = ThemeMode.DARK, val gestureConfig: TouchGestureConfig = TouchGestureConfig(), val showCapsuleOnLaunch: Boolean = true, val verboseDiagnostics: Boolean = false, val autoCheckUpdates: Boolean = true)`

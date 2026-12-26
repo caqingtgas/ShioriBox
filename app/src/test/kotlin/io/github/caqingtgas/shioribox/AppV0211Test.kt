@@ -232,7 +232,7 @@ class AppV0211Test {
         )
 
         assertEquals(
-            RendererBackend.DXVK_MODERN,
+            RendererBackend.DXVK_SAREK,
             GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
                 engineId = "ai6win",
                 currentRenderer = RendererBackend.WINED3D.name,
@@ -256,7 +256,7 @@ class AppV0211Test {
             ),
         )
         assertEquals(
-            RendererBackend.DXVK_MODERN,
+            RendererBackend.DXVK_SAREK,
             GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
                 engineId = "ai6win",
                 currentRenderer = RendererBackend.WINED3D.name,
@@ -268,7 +268,7 @@ class AppV0211Test {
             ),
         )
         assertEquals(
-            RendererBackend.DXVK_MODERN,
+            RendererBackend.DXVK_SAREK,
             GameLibraryRepository.resolveD3d9DxvkBackfillTarget(
                 engineId = "ai6win",
                 currentRenderer = RendererBackend.WINED3D.name,
@@ -370,6 +370,165 @@ class AppV0211Test {
                 alreadyMigratedIds = emptySet(),
                 entryId = "entry-ddraw",
             ),
+        )
+    }
+
+    @Test
+    fun resolveSystemNnnCncAndD3d9SarekBackfillsRespectManualEditsAndScope() {
+        val pureGdiPe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32)
+        val d3d9Pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, usesDirect3d9 = true)
+        val d3d11Pe32 = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, usesDirect3d11 = true)
+        val d3d11Pe64 = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_64, usesDirect3d11 = true)
+        val packedAi6Pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, isPacked = true)
+
+        // SystemNNN legacy WINED3D migrates once to CNC_DDRAW and skips manual/prior/D3D/helper entries.
+        assertEquals(
+            RendererBackend.CNC_DDRAW,
+            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
+                engineId = "systemnnn",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = pureGdiPe,
+                isRegistryHelper = false,
+                alreadyMigratedIds = emptySet(),
+                priorManualOrBackfilledIds = emptySet(),
+                entryId = "sys-1",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
+                engineId = "systemnnn",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = pureGdiPe,
+                isRegistryHelper = false,
+                alreadyMigratedIds = setOf("sys-1"),
+                entryId = "sys-1",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
+                engineId = "systemnnn",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = pureGdiPe,
+                isRegistryHelper = false,
+                alreadyMigratedIds = emptySet(),
+                priorManualOrBackfilledIds = setOf("sys-manual"),
+                entryId = "sys-manual",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
+                engineId = "systemnnn",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = pureGdiPe,
+                isRegistryHelper = false,
+                isChromium = true,
+                alreadyMigratedIds = emptySet(),
+                entryId = "sys-chromium",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
+                engineId = "systemnnn",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                alreadyMigratedIds = emptySet(),
+                entryId = "sys-d3d9",
+            ),
+        )
+
+        // Legacy 32-bit pure D3D9 / packed ai6win on DXVK_MODERN migrates once to DXVK_SAREK on Adreno,
+        // while entries carrying the legacy v0.3.0 manual/backfill marker retain DXVK_MODERN.
+        assertEquals(
+            RendererBackend.DXVK_SAREK,
+            GameLibraryRepository.resolveD3d9SarekBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.DXVK_MODERN.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                priorManualOrBackfilledIds = emptySet(),
+                entryId = "d3d9-1",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9SarekBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.DXVK_MODERN.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                priorManualOrBackfilledIds = setOf("d3d9-1"),
+                entryId = "d3d9-1",
+            ),
+        )
+        assertEquals(
+            RendererBackend.DXVK_SAREK,
+            GameLibraryRepository.resolveD3d9SarekBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.DXVK_MODERN.name,
+                pe = packedAi6Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 735",
+                alreadyMigratedIds = emptySet(),
+                entryId = "d3d9-packed",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9SarekBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.DXVK_MODERN.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = setOf("d3d9-1"),
+                entryId = "d3d9-1",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9SarekBackfillTarget(
+                engineId = "generic-win32",
+                currentRenderer = RendererBackend.DXVK_MODERN.name,
+                pe = d3d11Pe32,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                entryId = "d3d11-32",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9SarekBackfillTarget(
+                engineId = "unity",
+                currentRenderer = RendererBackend.DXVK_MODERN.name,
+                pe = d3d11Pe64,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                entryId = "d3d11-64",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveD3d9SarekBackfillTarget(
+                engineId = "ai6win",
+                currentRenderer = RendererBackend.WINED3D.name,
+                pe = d3d9Pe,
+                isRegistryHelper = false,
+                gpuRenderer = "Adreno (TM) 740",
+                alreadyMigratedIds = emptySet(),
+                entryId = "manual-wined3d",
+            ),
+        )
+
+        // env_snapshot.txt hotfix status formatter.
+        assertEquals(
+            "hotfixRulesVersion=2026122502 builtinBaseline=2026122501 quarantinedVersion=none",
+            GameLibraryRepository.formatHotfixRulesStatusLine(2026122502L, 2026122501L, null),
+        )
+        assertEquals(
+            "hotfixRulesVersion=builtin builtinBaseline=2026122501 quarantinedVersion=2026122509",
+            GameLibraryRepository.formatHotfixRulesStatusLine(null, 2026122501L, 2026122509L),
         )
     }
 }

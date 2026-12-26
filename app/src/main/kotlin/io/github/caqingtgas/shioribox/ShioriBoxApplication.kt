@@ -68,7 +68,7 @@ class ShioriBoxApplication : Application() {
         preferences = AppPreferences(this)
         runtimeManager = ShioriRuntimeManager(this)
         launchOrchestrator = ShioriLaunchOrchestrator(this, runtimeManager)
-        repository = GameLibraryRepository(this, database.gameDao(), runtimeManager)
+        repository = GameLibraryRepository(this, database.gameDao(), runtimeManager, hotfixRulesStore)
         telemetryCoordinator = TelemetryCoordinator(this, preferences, runtimeManager, repository)
         appUpdateChecker = AppUpdateChecker(this)
         appUpdateDownloader = AppUpdateDownloader()

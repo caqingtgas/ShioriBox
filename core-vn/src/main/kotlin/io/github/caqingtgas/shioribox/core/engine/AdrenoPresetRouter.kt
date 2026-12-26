@@ -48,8 +48,12 @@ object AdrenoPresetRouter {
         val legacyDraw = (pe.usesDirectDraw || engine.preferredRenderer == RendererBackend.CNC_DDRAW) &&
             !usesDirect3d
         val preferDxvk = !isChromiumEngine && (modern64 || usesDirect3d)
+        val preferDxvkSarek = preferDxvk && (
+            gpu == AdrenoGeneration.ADRENO_6XX ||
+                (pe.architecture == PeArchitecture.X86_32 && !pe.usesDirect3d11)
+            )
         val renderer = when {
-            preferDxvk && gpu == AdrenoGeneration.ADRENO_6XX -> RendererBackend.DXVK_SAREK
+            preferDxvkSarek && gpu != AdrenoGeneration.OTHER_GPU -> RendererBackend.DXVK_SAREK
             preferDxvk && gpu != AdrenoGeneration.OTHER_GPU -> RendererBackend.DXVK_MODERN
             legacyDraw -> RendererBackend.CNC_DDRAW
             else -> RendererBackend.WINED3D

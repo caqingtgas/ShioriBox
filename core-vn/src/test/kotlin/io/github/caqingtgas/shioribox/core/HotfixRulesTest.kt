@@ -137,7 +137,13 @@ class HotfixRulesTest {
             signatureBase64 = sigB64,
             appVersionCode = 21,
         )
-        assertTrue(valid is RulesVerifyResult.Valid, "Expected Valid but got $valid")
+        assertTrue(valid is RulesVerifyResult.Valid, "Expected Valid for v0.3.0 (21) but got $valid")
+        val validV031 = HotfixRulesVerifier.parseAndValidate(
+            rawJsonBytes = rawBytes,
+            signatureBase64 = sigB64,
+            appVersionCode = 22,
+        )
+        assertTrue(validV031 is RulesVerifyResult.Valid, "Expected Valid for v0.3.1 (22) but got $validV031")
         val parsed = (valid as RulesVerifyResult.Valid).bundle
         assertEquals(HotfixRulesConstants.SUPPORTED_SCHEMA_VERSION, parsed.schemaVersion)
         assertTrue(
@@ -161,7 +167,20 @@ class HotfixRulesTest {
             gpuRenderer = "Adreno (TM) 740",
             hotfixRules = parsed,
         )
-        assertEquals(RendererBackend.DXVK_MODERN, systemNnnD3d9Preset.renderer)
+        assertEquals(RendererBackend.DXVK_SAREK, systemNnnD3d9Preset.renderer)
+
+        // BOX64_NODYNAREC strict hex range whitelist & BOX64_NODYNAREC_DELAY forbidden lock.
+        assertTrue(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", "0x401000-0x402000"))
+        assertTrue(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", "0x400000-0x410000"))
+        assertTrue(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", null))
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", "0x0-0x1000"))
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", "0x402000-0x401000"))
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", "0x401000-0x401000"))
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", "0x400000-0x4400000"))
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", "401000-402000"))
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC", "0x401000-0x402000;echo"))
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC_DELAY", "1"))
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_NODYNAREC_DELAY", null))
 
         val dxvkAllocFindings = CrashDoctorEngine.diagnose(
             logText = "[22:45:37.791] err:   DxvkMemoryAllocator: Memory allocation failed\n[22:45:37.802] terminate called after throwing an instance of 'dxvk::DxvkError'",

@@ -547,6 +547,91 @@ class ObservabilityV0210Test {
         assertFalse(quietSnap.contains("HotFds "))
     }
 
+    @Test
+    fun captureLiveThreadSnapshotDualSamplesGameAndBlockedWineserverWithLoweredThreshold() {
+        assertEquals(150L, WineProcessScope.HOT_CS_DELTA_THRESHOLD)
+
+        val base = temp.newFolder("container-dual")
+        val proc = temp.newFolder("proc-dual")
+        val container = WineContainer(false, File(base, "wine"), File(base, "fs"), base)
+        val storageRoot = temp.newFolder("storage-dual")
+        val saveSubdir = File(storageRoot, "SaveData.arc").apply { mkdirs() }
+        val arcFile = File(storageRoot, "effect.arc").apply { writeBytes(ByteArray(1024)) }
+
+        val gameProc = File(proc, "30").apply {
+            mkdir()
+            File(this, "stat").writeText("30 (sample_vn.exe) S " + (List(18) { "0" } + 110L).joinToString(" "))
+            File(this, "cmdline").writeText("D:\\Games\\Sample\\sample_vn.exe\u0000")
+            File(this, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+            File(this, "io").writeText("rchar: 1000\nwchar: 0\nsyscr: 10\nsyscw: 0\n")
+            val td = File(this, "task/31").apply { mkdirs() }
+            File(td, "comm").writeText("MainThread\n")
+            File(td, "stat").writeText("31 (MainThread) S 0 0 0 0 0 0 0 0 0 0 120 80 0 0 0 0 0 0 110\n")
+            File(td, "wchan").writeText("pipe_read\n")
+            File(td, "syscall").writeText("63 0x6 0x100 0x40 0x0 0x0 0x0 0x7ff000 0x70001000\n")
+            File(td, "status").writeText("voluntary_ctxt_switches:\t500\nnonvoluntary_ctxt_switches:\t10\n")
+            val fdDir = File(this, "fd").apply { mkdir() }
+            Files.createSymbolicLink(File(fdDir, "8").toPath(), arcFile.toPath())
+        }
+
+        val serverProc = File(proc, "40").apply {
+            mkdir()
+            File(this, "stat").writeText("40 (wineserver) S " + (List(18) { "0" } + 101L).joinToString(" "))
+            File(this, "cmdline").writeText("${container.wineServerBin.absolutePath}\u0000")
+            File(this, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+            File(this, "io").writeText("rchar: 2000\nwchar: 0\nsyscr: 20\nsyscw: 0\n")
+            val td = File(this, "task/40").apply { mkdirs() }
+            File(td, "comm").writeText("wineserver\n")
+            File(td, "stat").writeText("40 (wineserver) S 0 0 0 0 0 0 0 0 0 0 10 15 0 0 0 0 0 0 101\n")
+            File(td, "wchan").writeText("fuse_simple_request\n")
+            File(td, "syscall").writeText("56 0x3 0x200 0x0 0x0 0x0 0x0 0x7ff000 0x70002000\n")
+            File(td, "status").writeText("voluntary_ctxt_switches:\t300\nnonvoluntary_ctxt_switches:\t2\n")
+            val fdDir = File(this, "fd").apply { mkdir() }
+            Files.createSymbolicLink(File(fdDir, "11").toPath(), arcFile.toPath())
+            Files.createSymbolicLink(File(fdDir, "12").toPath(), saveSubdir.toPath())
+        }
+
+        val scope = WineProcessScope(container, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 })
+        var deltaWaitCalls = 0
+        val snap = scope.captureLiveThreadSnapshot(
+            maxProcesses = 4,
+            maxThreadsPerProcess = 8,
+            sampleDeltaMs = 100L,
+            onDeltaWait = {
+                deltaWaitCalls++
+                // Game spikes +210 cs (above new 150 threshold, below old 500 threshold).
+                atomicWriteText(
+                    File(gameProc, "task/31/status"),
+                    "voluntary_ctxt_switches:\t700\nnonvoluntary_ctxt_switches:\t20\n",
+                )
+                atomicWriteText(
+                    File(gameProc, "io"),
+                    "rchar: 14000\nwchar: 0\nsyscr: 210\nsyscw: 0\n",
+                )
+                // Server stays blocked in fuse_simple_request with small cs delta (+20) and still captures IO/FDs.
+                atomicWriteText(
+                    File(serverProc, "task/40/status"),
+                    "voluntary_ctxt_switches:\t318\nnonvoluntary_ctxt_switches:\t4\n",
+                )
+                atomicWriteText(
+                    File(serverProc, "io"),
+                    "rchar: 6000\nwchar: 0\nsyscr: 45\nsyscw: 0\n",
+                )
+            },
+        )
+
+        assertEquals("Dual capture must share a single delta wait window", 1, deltaWaitCalls)
+        assertTrue("Expected game HotDelta:\n$snap", snap.contains("HotDelta(100ms) pid=30 tid=31"))
+        assertTrue("Expected game HotIo at dCs=+210 (>150):\n$snap", snap.contains("HotIo(100ms) pid=30 dCs=+210 dRchar=+13000 dSyscr=+200"))
+        assertTrue("Expected game HotFds:\n$snap", snap.contains("HotFds pid=30 storageFds=1 [fd8=storage-dual/effect.arc(1024B)]"))
+        assertTrue("Expected wineserver HotDelta:\n$snap", snap.contains("HotDelta(100ms) pid=40 tid=40 state=S dU=+0 dS=+0 wchan=fuse_simple_request"))
+        assertTrue("Expected wineserver HotIo:\n$snap", snap.contains("HotIo(100ms) pid=40 dCs=+20 dRchar=+4000 dSyscr=+25"))
+        assertTrue(
+            "Expected wineserver HotFds including file and dir:\n$snap",
+            snap.contains("HotFds pid=40 storageFds=2 [fd11=storage-dual/effect.arc(1024B), fd12=storage-dual/SaveData.arc/(dir)]"),
+        )
+    }
+
     private fun solidBgraBuffer(width: Int, height: Int, stride: Int, b: Int, g: Int, r: Int): ByteBuffer {
         val buf = ByteBuffer.allocateDirect(stride * height * 4)
         val bb = b.toByte()

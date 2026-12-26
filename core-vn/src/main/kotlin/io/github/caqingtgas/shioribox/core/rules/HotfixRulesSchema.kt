@@ -30,6 +30,7 @@ object HotfixRulesConstants {
     val ALLOWED_ENV_EXACT = setOf(
         "WINE_D3D_CONFIG",
         "BOX64_MMAP32",
+        "BOX64_NODYNAREC",
     )
     val FORBIDDEN_ENV_KEYS = setOf(
         "LD_PRELOAD",
@@ -43,6 +44,7 @@ object HotfixRulesConstants {
         "WINEDLLOVERRIDES",
         "WINE_NO_DUPLICATE_EXPLORER",
         "WRAPPER_DISABLE_PLACED",
+        "BOX64_NODYNAREC_DELAY",
         "TMPDIR",
         "HOME",
         "PREFIX",

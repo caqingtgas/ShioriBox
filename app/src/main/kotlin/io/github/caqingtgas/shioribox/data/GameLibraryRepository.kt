@@ -22,6 +22,9 @@ import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.pe.PeIconExtractor
 import io.github.caqingtgas.shioribox.core.pe.PeInspector
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesConstants
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesStore
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManager
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManifest
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
@@ -57,6 +60,7 @@ class GameLibraryRepository(
     private val context: Context,
     private val gameDao: GameEntryDao,
     private val runtimeManager: ShioriRuntimeManager,
+    private val hotfixRulesStore: HotfixRulesStore? = null,
 ) {
     private val json = Json { prettyPrint = true; ignoreUnknownKeys = true }
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -321,31 +325,80 @@ class GameLibraryRepository(
             rendererMigrationMutex.withLock {
                 val latestRenderer = runCatching { gameDao.getById(entry.id)?.rendererBackend }.getOrNull()
                     ?: entry.rendererBackend
-                val alreadyMigrated = readD3d9DxvkBackfilledIds()
-                if (latestRenderer.equals(RendererBackend.WINED3D.name, ignoreCase = true) &&
-                    entry.id !in alreadyMigrated &&
-                    !GameDirectoryScanner.isRegistryHelper(canonExe)
-                ) {
+                val d3d9Migrated = readD3d9DxvkBackfilledIds()
+                val systemNnnMigrated = readSystemNnnCncBackfilledIds()
+                val d3d9SarekMigrated = readD3d9SarekBackfilledIds()
+                val isRegHelper = GameDirectoryScanner.isRegistryHelper(canonExe)
+                val eligibleForWineD3dMigration = latestRenderer.equals(RendererBackend.WINED3D.name, ignoreCase = true) &&
+                    (entry.id !in d3d9Migrated || entry.id !in systemNnnMigrated)
+                val eligibleForSarekMigration = latestRenderer.equals(RendererBackend.DXVK_MODERN.name, ignoreCase = true) &&
+                    entry.id !in d3d9SarekMigrated &&
+                    entry.id !in d3d9Migrated
+                if (!isRegHelper && (eligibleForWineD3dMigration || eligibleForSarekMigration)) {
                     val peForRouting = inspectedPe ?: PeInspector.inspect(canonExe)
                     val exeDir = canonExe.parentFile ?: canonDir
                     val isChromium = EngineFingerprinter.isChromiumBasedEngine(newEngineId, canonDir, peForRouting) ||
                         (exeDir != canonDir && EngineFingerprinter.isChromiumBasedEngine(newEngineId, exeDir, peForRouting))
-                    val targetRenderer = resolveD3d9DxvkBackfillTarget(
-                        engineId = newEngineId,
-                        currentRenderer = latestRenderer,
-                        pe = peForRouting,
-                        isRegistryHelper = false,
-                        isChromium = isChromium,
-                        gpuRenderer = gpuRenderer,
-                        alreadyMigratedIds = alreadyMigrated,
-                        entryId = entry.id,
-                    )
-                    if (targetRenderer != null) {
-                        val updated = runCatching {
-                            gameDao.updateRenderer(entry.id, targetRenderer.name)
-                        }.isSuccess
-                        if (updated) {
-                            markD3d9DxvkBackfilled(entry.id)
+                    if (eligibleForWineD3dMigration) {
+                        val d3d9Target = resolveD3d9DxvkBackfillTarget(
+                            engineId = newEngineId,
+                            currentRenderer = latestRenderer,
+                            pe = peForRouting,
+                            isRegistryHelper = false,
+                            isChromium = isChromium,
+                            gpuRenderer = gpuRenderer,
+                            alreadyMigratedIds = d3d9Migrated,
+                            entryId = entry.id,
+                        )
+                        if (d3d9Target != null) {
+                            val updated = runCatching {
+                                gameDao.updateRenderer(entry.id, d3d9Target.name)
+                            }.isSuccess
+                            if (updated) {
+                                markD3d9DxvkBackfilled(entry.id)
+                                if (d3d9Target == RendererBackend.DXVK_SAREK) {
+                                    markD3d9SarekBackfilled(entry.id)
+                                }
+                            }
+                        } else {
+                            val systemNnnTarget = resolveSystemNnnCncBackfillTarget(
+                                engineId = newEngineId,
+                                currentRenderer = latestRenderer,
+                                pe = peForRouting,
+                                isRegistryHelper = false,
+                                isChromium = isChromium,
+                                alreadyMigratedIds = systemNnnMigrated,
+                                priorManualOrBackfilledIds = d3d9Migrated,
+                                entryId = entry.id,
+                            )
+                            if (systemNnnTarget != null) {
+                                val updated = runCatching {
+                                    gameDao.updateRenderer(entry.id, systemNnnTarget.name)
+                                }.isSuccess
+                                if (updated) {
+                                    markSystemNnnCncBackfilled(entry.id)
+                                }
+                            }
+                        }
+                    } else if (eligibleForSarekMigration) {
+                        val sarekTarget = resolveD3d9SarekBackfillTarget(
+                            engineId = newEngineId,
+                            currentRenderer = latestRenderer,
+                            pe = peForRouting,
+                            isRegistryHelper = false,
+                            isChromium = isChromium,
+                            gpuRenderer = gpuRenderer,
+                            alreadyMigratedIds = d3d9SarekMigrated,
+                            priorManualOrBackfilledIds = d3d9Migrated,
+                            entryId = entry.id,
+                        )
+                        if (sarekTarget != null) {
+                            val updated = runCatching {
+                                gameDao.updateRenderer(entry.id, sarekTarget.name)
+                            }.isSuccess
+                            if (updated) {
+                                markD3d9SarekBackfilled(entry.id)
+                            }
                         }
                     }
                 }
@@ -366,16 +419,42 @@ class GameLibraryRepository(
         }
     }
 
-    private fun readD3d9DxvkBackfilledIds(): Set<String> = synchronized(legacyMigrationLock) {
+    private fun readD3d9DxvkBackfilledIds(): Set<String> = readMigrationIdSet(KEY_D3D9_DXVK_BACKFILLED_IDS)
+
+    private fun markD3d9DxvkBackfilled(gameId: String) = markMigrationId(KEY_D3D9_DXVK_BACKFILLED_IDS, gameId)
+
+    private fun readSystemNnnCncBackfilledIds(): Set<String> = readMigrationIdSet(KEY_SYSTEMNNN_CNC_BACKFILLED_IDS)
+
+    private fun markSystemNnnCncBackfilled(gameId: String) = markMigrationId(KEY_SYSTEMNNN_CNC_BACKFILLED_IDS, gameId)
+
+    private fun readD3d9SarekBackfilledIds(): Set<String> = readMigrationIdSet(KEY_D3D9_SAREK_BACKFILLED_IDS)
+
+    private fun markD3d9SarekBackfilled(gameId: String) = markMigrationId(KEY_D3D9_SAREK_BACKFILLED_IDS, gameId)
+
+    private fun markAllRendererMigrationsDone(gameId: String) = synchronized(legacyMigrationLock) {
         val prefs = context.getSharedPreferences(PREFS_LEGACY_MIGRATIONS, Context.MODE_PRIVATE)
-        prefs.getStringSet(KEY_D3D9_DXVK_BACKFILLED_IDS, emptySet())?.toSet().orEmpty()
+        val editor = prefs.edit()
+        var dirty = false
+        for (key in ALL_RENDERER_MIGRATION_KEYS) {
+            val next = HashSet(prefs.getStringSet(key, emptySet()).orEmpty())
+            if (next.add(gameId)) {
+                editor.putStringSet(key, next)
+                dirty = true
+            }
+        }
+        if (dirty) editor.apply()
     }
 
-    private fun markD3d9DxvkBackfilled(gameId: String) = synchronized(legacyMigrationLock) {
+    private fun readMigrationIdSet(key: String): Set<String> = synchronized(legacyMigrationLock) {
         val prefs = context.getSharedPreferences(PREFS_LEGACY_MIGRATIONS, Context.MODE_PRIVATE)
-        val next = HashSet(prefs.getStringSet(KEY_D3D9_DXVK_BACKFILLED_IDS, emptySet()).orEmpty())
+        prefs.getStringSet(key, emptySet())?.toSet().orEmpty()
+    }
+
+    private fun markMigrationId(key: String, gameId: String) = synchronized(legacyMigrationLock) {
+        val prefs = context.getSharedPreferences(PREFS_LEGACY_MIGRATIONS, Context.MODE_PRIVATE)
+        val next = HashSet(prefs.getStringSet(key, emptySet()).orEmpty())
         if (next.add(gameId)) {
-            prefs.edit().putStringSet(KEY_D3D9_DXVK_BACKFILLED_IDS, next).apply()
+            prefs.edit().putStringSet(key, next).apply()
         }
     }
 
@@ -444,7 +523,7 @@ class GameLibraryRepository(
 
     suspend fun updateRenderer(gameId: String, renderer: RendererBackend) = withContext(Dispatchers.IO) {
         rendererMigrationMutex.withLock {
-            markD3d9DxvkBackfilled(gameId)
+            markAllRendererMigrationsDone(gameId)
             gameDao.updateRenderer(gameId, renderer.name)
         }
     }
@@ -525,7 +604,7 @@ class GameLibraryRepository(
                 RepairActionType.ENABLE_HOOK_DLLS -> gameDao.updateDisabledHookDlls(gameId, "[]")
                 RepairActionType.ENABLE_VIDEO_SAFE_MODE -> gameDao.updateVideoSafeMode(gameId, true)
                 RepairActionType.SWITCH_RENDERER_WINED3D -> rendererMigrationMutex.withLock {
-                    markD3d9DxvkBackfilled(gameId)
+                    markAllRendererMigrationsDone(gameId)
                     gameDao.updateRenderer(gameId, RendererBackend.WINED3D.name)
                 }
                 RepairActionType.SWITCH_DRIVER_SYSTEM -> gameDao.updateVulkanDriver(gameId, VulkanDriverMode.SYSTEM.name)
@@ -921,6 +1000,13 @@ class GameLibraryRepository(
         appendLine("=== Runtime Status ===")
         appendLine("ready=${status.isReadyToLaunch} prefixInit=${status.prefixInitialized} installed=${status.installedIds.sorted()}")
         appendLine("missing=${status.missingRequiredIds} wine=${status.wineBinaryPath} box64=${status.box64BinaryPath}")
+        appendLine(
+            formatHotfixRulesStatusLine(
+                activeVersion = HotfixRulesHolder.current()?.rulesVersion,
+                builtinBaseline = HotfixRulesConstants.BUILTIN_RULES_VERSION,
+                quarantinedVersion = runCatching { hotfixRulesStore?.loadState()?.quarantinedVersion }.getOrNull(),
+            ),
+        )
         appendLine("userDx9Dlls=${status.userDirectX9Dlls.size} files=${status.userDirectX9FileCount}")
         appendLine("nativeLibraryDir=${context.applicationInfo.nativeLibraryDir}")
         appendLine("filesDir=${context.filesDir.absolutePath}")
@@ -1110,6 +1196,22 @@ class GameLibraryRepository(
         private const val PREFS_LEGACY_MIGRATIONS = "shioribox_legacy_migrations"
         private const val KEY_UNITY_VD_BACKFILLED_IDS = "unity_vd_backfilled_ids"
         private const val KEY_D3D9_DXVK_BACKFILLED_IDS = "d3d9_dxvk_backfilled_ids"
+        private const val KEY_SYSTEMNNN_CNC_BACKFILLED_IDS = "systemnnn_cnc_backfilled_ids"
+        private const val KEY_D3D9_SAREK_BACKFILLED_IDS = "d3d9_sarek_backfilled_ids"
+        private val ALL_RENDERER_MIGRATION_KEYS = listOf(
+            KEY_D3D9_DXVK_BACKFILLED_IDS,
+            KEY_SYSTEMNNN_CNC_BACKFILLED_IDS,
+            KEY_D3D9_SAREK_BACKFILLED_IDS,
+        )
+
+        internal fun formatHotfixRulesStatusLine(
+            activeVersion: Long?,
+            builtinBaseline: Long = HotfixRulesConstants.BUILTIN_RULES_VERSION,
+            quarantinedVersion: Long? = null,
+        ): String =
+            "hotfixRulesVersion=${activeVersion ?: "builtin"} " +
+                "builtinBaseline=$builtinBaseline " +
+                "quarantinedVersion=${quarantinedVersion ?: "none"}"
 
         internal fun shouldBackfillUnityVirtualDesktop(
             engineId: String,
@@ -1146,6 +1248,47 @@ class GameLibraryRepository(
             return recommended.takeIf {
                 it == RendererBackend.DXVK_MODERN || it == RendererBackend.DXVK_SAREK
             }
+        }
+
+        internal fun resolveSystemNnnCncBackfillTarget(
+            engineId: String,
+            currentRenderer: String,
+            pe: PeInspectionResult,
+            isRegistryHelper: Boolean,
+            isChromium: Boolean = false,
+            alreadyMigratedIds: Set<String>,
+            priorManualOrBackfilledIds: Set<String> = emptySet(),
+            entryId: String,
+        ): RendererBackend? {
+            if (isRegistryHelper || isChromium) return null
+            if (!engineId.equals("systemnnn", ignoreCase = true)) return null
+            if (!currentRenderer.equals(RendererBackend.WINED3D.name, ignoreCase = true)) return null
+            if (entryId in alreadyMigratedIds || entryId in priorManualOrBackfilledIds) return null
+            if (pe.usesDirect3d9 || pe.usesDirect3d11 || pe.requiresD3dx9) return null
+            return RendererBackend.CNC_DDRAW
+        }
+
+        internal fun resolveD3d9SarekBackfillTarget(
+            engineId: String,
+            currentRenderer: String,
+            pe: PeInspectionResult,
+            isRegistryHelper: Boolean,
+            isChromium: Boolean = false,
+            gpuRenderer: String?,
+            alreadyMigratedIds: Set<String>,
+            priorManualOrBackfilledIds: Set<String> = emptySet(),
+            entryId: String,
+        ): RendererBackend? {
+            if (isRegistryHelper || isChromium) return null
+            if (!currentRenderer.equals(RendererBackend.DXVK_MODERN.name, ignoreCase = true)) return null
+            if (entryId in alreadyMigratedIds || entryId in priorManualOrBackfilledIds) return null
+            if (pe.architecture != PeArchitecture.X86_32 || pe.usesDirect3d11) return null
+            val recommended = AdrenoPresetRouter.recommendPreset(
+                engine = EngineMatch(engineId = engineId, displayName = engineId, confidence = 100, matchedSignals = emptyList()),
+                pe = pe,
+                gpuRenderer = gpuRenderer,
+            ).renderer
+            return recommended.takeIf { it == RendererBackend.DXVK_SAREK }
         }
 
         private val BUILTIN_SOFTWARE_ROOTS = setOf(

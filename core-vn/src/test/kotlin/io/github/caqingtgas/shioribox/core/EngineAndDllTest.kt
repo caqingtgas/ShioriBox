@@ -125,25 +125,40 @@ class EngineAndDllTest {
         assertEquals(WineRuntimeMode.WOW64_BOX64, generic32.wineRuntime)
         assertFalse(generic32.virtualDesktop)
         val unity32 = AdrenoPresetRouter.recommendPreset(unity, x86.copy(usesDirect3d9 = true), "Adreno 740")
-        assertEquals(RendererBackend.DXVK_MODERN, unity32.renderer)
+        assertEquals(RendererBackend.DXVK_SAREK, unity32.renderer)
         assertEquals(WineRuntimeMode.WOW64_BOX64, unity32.wineRuntime)
         assertTrue(unity32.virtualDesktop)
 
-        // 32-bit D3D9 / D3DX9 / D3D11 and packed ai6win default to DXVK on Adreno and WineD3D on Mali.
+        // Built-in systemnnn fingerprint routes to CNC_DDRAW natively even without cloud hotfix rules.
+        val systemNnnDir = temp.resolve("sysnnn-native").toFile().apply {
+            mkdir()
+            File(this, "spt/sys.spt").apply { parentFile.mkdirs(); writeText("") }
+        }
+        val systemNnnMatch = EngineFingerprinter.identify(systemNnnDir, x86, hotfixRules = null)
+        assertEquals("systemnnn", systemNnnMatch.engineId)
+        assertEquals(RendererBackend.CNC_DDRAW, systemNnnMatch.preferredRenderer)
+        assertEquals(
+            RendererBackend.CNC_DDRAW,
+            AdrenoPresetRouter.recommendPreset(systemNnnMatch, x86, "Adreno (TM) 740", hotfixRules = null).renderer,
+        )
+
+        // 32-bit pure D3D9 / D3DX9 and packed ai6win default to DXVK_SAREK on all Adreno GPUs and WineD3D on Mali;
+        // 32-bit D3D11 stays on DXVK_MODERN on Adreno 7xx/8xx.
         val d3d9Game = x86.copy(usesDirect3d9 = true, requiresD3dx9 = true)
-        assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno (TM) 735").renderer)
+        assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno (TM) 735").renderer)
+        assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno (TM) 830").renderer)
         assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno(TM) 650").renderer)
         assertEquals(RendererBackend.WINED3D, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Mali-G715").renderer)
         assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(generic, x86.copy(usesDirect3d11 = true), "Adreno 740").renderer)
-        assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(generic, x86.copy(requiresD3dx9 = true), "Adreno 740").renderer)
+        assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, x86.copy(requiresD3dx9 = true), "Adreno 740").renderer)
         assertEquals(
-            RendererBackend.DXVK_MODERN,
+            RendererBackend.DXVK_SAREK,
             AdrenoPresetRouter.recommendPreset(generic, x86.copy(usesDirectDraw = true, usesDirect3d9 = true), "Adreno 740").renderer,
         )
 
         val ai6win = EngineMatch("ai6win", "AI6WIN / elf", 96, listOf("ai6win.exe"))
         val packed32 = PeInspectionResult(isValidPe = false, architecture = PeArchitecture.X86_32)
-        assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(ai6win, packed32, "Adreno (TM) 735").renderer)
+        assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(ai6win, packed32, "Adreno (TM) 735").renderer)
         assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(ai6win, packed32, "Adreno 650").renderer)
         assertEquals(RendererBackend.WINED3D, AdrenoPresetRouter.recommendPreset(ai6win, packed32, "Mali-G78").renderer)
 
@@ -158,7 +173,7 @@ class EngineAndDllTest {
         }
 
         // Registry helper inside an ai6win directory must remain on WINED3D even when packed/unparseable,
-        // while a valid parseable packed PE32 ai6win binary with no static D3D imports routes to DXVK.
+        // while a valid parseable packed PE32 ai6win binary with no static D3D imports routes to DXVK_SAREK.
         val ai6Dir = temp.resolve("ai6-sample").toFile().apply { mkdir() }
         val packedMain = File(ai6Dir, "AI6WIN.exe").apply { writeBytes(buildMinimalPe32WithSection("UPX0")) }
         val regHelper = File(ai6Dir, "regfix.exe").apply { writeBytes(buildMinimalPe32WithSection(".enigma1")) }
@@ -171,7 +186,7 @@ class EngineAndDllTest {
             GameDirectoryScanner.inspectGame(ai6Dir, regHelper, "Adreno (TM) 740").recommendedPreset.renderer,
         )
         assertEquals(
-            RendererBackend.DXVK_MODERN,
+            RendererBackend.DXVK_SAREK,
             GameDirectoryScanner.inspectGame(ai6Dir, packedMain, "Adreno (TM) 740").recommendedPreset.renderer,
         )
         assertEquals(

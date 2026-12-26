@@ -19,6 +19,7 @@ class PeInspectorTest {
         val result = PeInspector.inspect(bytes)
         assertTrue(result.isValidPe, result.errorMessage)
         assertEquals(PeArchitecture.X86_32, result.architecture)
+        assertEquals(0x402000L, result.entryPointVa)
         assertEquals(listOf("d3d9.dll", "msvcp140.dll", "ddraw.dll", "d3dx9_43.dll", "vcruntime140_1.dll"), result.importedDlls)
         assertTrue(result.requiresVcRedist && result.requiresD3dx9 && result.usesDirect3d9 && result.usesDirectDraw)
         assertFalse(result.isDotNet || result.usesDirect3d11)
@@ -31,6 +32,7 @@ class PeInspectorTest {
         val result = PeInspector.inspect(pe(64, 0x8664, listOf("D3D11.DLL", "UnityPlayer.dll"), clr = true))
         assertTrue(result.isValidPe, result.errorMessage)
         assertEquals(PeArchitecture.X86_64, result.architecture)
+        assertEquals(0x1_4000_2000L, result.entryPointVa)
         assertTrue(result.isDotNet && result.usesDirect3d11)
         assertFalse(result.usesDirect3d9 || result.requiresVcRedist)
         assertEquals(PeArchitecture.ARM64, PeInspector.inspect(pe(64, 0xaa64)).architecture)
@@ -74,6 +76,7 @@ class PeInspectorTest {
         val res32 = PeInspector.inspect(patched32)
         assertFalse(res32.isValidPe)
         assertEquals(PeArchitecture.X86_32, res32.architecture)
+        assertEquals(0x402000L, res32.entryPointVa)
 
         val mismatched = pe(bits = 32, machine = 0x014c).also { bytes ->
             ByteBuffer.wrap(bytes).order(LITTLE_ENDIAN).putShort(0x80 + 24, 0x020b.toShort())
@@ -81,6 +84,7 @@ class PeInspectorTest {
         val resMismatch = PeInspector.inspect(mismatched)
         assertFalse(resMismatch.isValidPe)
         assertEquals(PeArchitecture.UNKNOWN, resMismatch.architecture)
+        assertNull(resMismatch.entryPointVa)
     }
 
     private fun assertInvalid(bytes: ByteArray) {

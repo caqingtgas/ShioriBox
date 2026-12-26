@@ -66,6 +66,7 @@ object PeInspector {
             architecture = e.architecture,
             errorMessage = e.message,
             isPacked = e.isPacked,
+            entryPointVa = e.entryPointVa,
         )
     } catch (_: IOException) {
         PeInspectionResult(isValidPe = false, errorMessage = "unable to read complete PE data")
@@ -103,9 +104,14 @@ object PeInspector {
             else -> malformed("unrecognized optional header magic")
         }
         checkPe(optionalSize >= dirOffset, "truncated optional header")
-        // Header + machine/PE magic are mutually validated; preserve architecture if later
-        // section/import-table checks reject a fan-patched or packed binary.
+        // Header + machine/PE magic are mutually validated; preserve architecture and entry point VA
+        // if later section/import-table checks reject a fan-patched or packed binary.
         val verifiedArch = arch
+        val entryPointRva = optional.u32(16)
+        val imageBase = if (dirOffset == 112) optional.u64(24) else optional.u32(28)
+        val verifiedEntryPointVa = if (entryPointRva > 0L && imageBase > 0L && entryPointRva <= Long.MAX_VALUE - imageBase) {
+            imageBase + entryPointRva
+        } else null
         var detectedPacked = false
         try {
             val dirCount = optional.u32(dirOffset - 4)
@@ -173,10 +179,11 @@ object PeInspector {
                 usesDirectDraw = "ddraw.dll" in imports,
                 usesDirect3d9 = "d3d9.dll" in imports,
                 usesDirect3d11 = "d3d11.dll" in imports,
-                isPacked = detectedPacked
+                isPacked = detectedPacked,
+                entryPointVa = verifiedEntryPointVa,
             )
         } catch (e: MalformedPe) {
-            throw MalformedPe(e.message ?: "malformed PE structure", verifiedArch, detectedPacked)
+            throw MalformedPe(e.message ?: "malformed PE structure", verifiedArch, detectedPacked, verifiedEntryPointVa)
         }
     }
 
@@ -272,12 +279,14 @@ object PeInspector {
     private fun ByteArray.u8(at: Int) = this[at].toInt() and 0xff
     private fun ByteArray.u16(at: Int) = u8(at) or (u8(at + 1) shl 8)
     private fun ByteArray.u32(at: Int) = u16(at).toLong() or (u16(at + 2).toLong() shl 16)
+    private fun ByteArray.u64(at: Int) = u32(at) or (u32(at + 4) shl 32)
     private fun checkPe(condition: Boolean, reason: String) { if (!condition) malformed(reason) }
     private fun malformed(reason: String): Nothing = throw MalformedPe(reason)
     private class MalformedPe(
         reason: String,
         val architecture: PeArchitecture = PeArchitecture.UNKNOWN,
         val isPacked: Boolean = false,
+        val entryPointVa: Long? = null,
     ) : RuntimeException(reason)
 
     private const val RVA_SPACE = 0x1_0000_0000L
