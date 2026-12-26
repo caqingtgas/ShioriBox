@@ -4,6 +4,8 @@ import com.winlator.cmod.xserver.XServer
 import io.github.caqingtgas.shioribox.core.doctor.DiagnosticFinding
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
+import io.github.caqingtgas.shioribox.core.model.LaunchTrack
+import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
@@ -27,6 +29,13 @@ data class RuntimeInstallStatus(
     val unverifiedCustomIds: Set<String> = emptySet(),
     val userDirectX9Dlls: List<String> = emptyList(),
     val userDirectX9FileCount: Int = 0,
+    val hasArm64EcStack: Boolean = arm64EcInstalled,
+    val hasWow64Stack: Boolean = (wineBinaryPath != null && box64BinaryPath != null),
+    val turnipInstalled: Boolean = false,
+    val turnipLibraryName: String? = null,
+    val openSourceFontsReady: Boolean = notoFontInstalled,
+    val installedFontIds: Set<String> = emptySet(),
+    val lavRegisteredArchs: Set<String> = emptySet(),
 )
 
 data class DirectX9ImportSummary(
@@ -60,6 +69,10 @@ data class VnLaunchRequest(
     val engineId: String = "",
     val chromiumSoftwareMode: Boolean = true,
     val mountVirtualCdRom: Boolean = false,
+    val peArchitecture: PeArchitecture = PeArchitecture.UNKNOWN,
+    val workKey: String = "",
+    val launchTrack: LaunchTrack = LaunchTrack.WINDOWS_WINE,
+    val delayImportedDlls: List<String> = emptyList(),
 )
 
 data class PreparedLaunchPlan(
@@ -70,6 +83,9 @@ data class PreparedLaunchPlan(
     val wineDllOverrides: String,
     val fontsConfPath: File,
     val warmServerReused: Boolean = false,
+    val effectivePrefixDir: File? = null,
+    val effectiveWineRuntime: WineRuntimeMode? = null,
+    val effectiveVulkanDriver: VulkanDriverMode? = null,
 )
 
 data class CanvasFrameSnapshot(
@@ -134,16 +150,22 @@ data class VnSessionOutcome(
     val lastThreadSnapshot: String? = null,
     val runtimeStatusAtExit: RuntimeInstallStatus? = null,
     val prefixGenerationAtExit: Long = -1L,
+    val launcherExitCode: Int? = null,
+    val effectivePrefixDir: File? = null,
+    val presentationMetricsSummary: String? = null,
+    val audioMetricsSummary: String? = null,
 )
 
 data class TouchGestureConfig(
     val directTouchEnabled: Boolean = true,
     val twoFingerTapRightClick: Boolean = true,
     val twoFingerVerticalScroll: Boolean = true,
-    val longPressCtrlSkip: Boolean = true,
-    val longPressThresholdMs: Long = 450L,
+    val longPressCtrlSkip: Boolean = false,
+    val longPressThresholdMs: Long = 600L,
     val precisionTrackpadMode: Boolean = false,
     val autoFitActiveWindow: Boolean = true,
+    val tapDebounceMs: Long = 140L,
+    val enableSliderDrag: Boolean = true,
 )
 
 interface VnDisplaySurfaceHost {
