@@ -3,7 +3,7 @@ schema: spec-driven
 context: |
   正文使用自然中文，保留 OpenSpec 结构标题与 SHALL/MUST、WHEN/THEN 关键词。
   本项目 **ShioriBox（栞匣）**（公开 MIT 仓库 `caqingtgas/ShioriBox`，正式包名 `io.github.caqingtgas.shioribox`）为面向一般主流骁龙 Android 手机与正常日用安卓平板的视觉小说（Visual Novel / Galgame）专用本地运行平台。
-  权威规范路由：先读 README.md、docs/意图与产品蓝图.md（当前冻结 `intent-v0.4-overhaul`）、docs/ADR-001-架构决策记录.md（历史基线）、docs/ADR-002-统一签名发布与双轨更新架构.md、docs/MODULE-CONTRACTS.md、docs/路线图与里程碑.md 与 THIRD_PARTY_NOTICES.md（本地工作区三主协作细则以隔离文件 AGENTS.md 为准；Phase 1 生态调研文档作为历史只读参考留存）。
+  权威规范路由：先读 README.md、docs/意图与产品蓝图.md（当前冻结 `intent-v0.4-overhaul`）、docs/ADR-001-架构决策记录.md（历史基线）、docs/ADR-002-统一签名发布与双轨更新架构.md、docs/ADR-003-现代隔离架构与双轨运行重构.md、docs/MODULE-CONTRACTS.md（`contract-v4.0`）、docs/路线图与里程碑.md 与 THIRD_PARTY_NOTICES.md（本地工作区三主协作细则以隔离文件 AGENTS.md 为准；Phase 1 生态调研文档作为历史只读参考留存）。
   核心架构与产品约束：
   - 统一书架双轨运行架构：Windows 原生视觉小说走满血现代 Android Bionic Windows 兼容层主轨（双架构隔离模板 ARM64EC + WoW64、每游戏独立轻量档案、硬件零拷贝直显、Vulkan Wrapper + Turnip 智能路由）；网页内核作品（TyranoScript、RPG Maker MV/MZ、HTML5、标准非加密 Electron `app.asar`）自动分流至内置原生 Android WebView 轻运行舱，遇 Windows 原生插件或加密封包无缝回落 Windows 兼容层；
   - 面向主流骁龙手机与正常日用安卓平板双端一等交付：追求最大性能、最完整运行能力、现代架构与高工程性，复杂度收在后台，前台极致清爽零黑话，双端多视口深浅双色截图须经目视验收；
