@@ -18,4 +18,9 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    inputs.files(
+        rootProject.file("THIRD_PARTY_NOTICES.md"),
+        rootProject.file("app/src/main/assets/THIRD_PARTY_NOTICES.txt"),
+        rootProject.file("scripts/fetch-runtime-pack.sh"),
+    )
 }

@@ -11,7 +11,7 @@ import java.util.Locale
 /** Sections are paths relative to the hive (e.g. Software\Wine). DELETE ignores [value]. */
 data class WineRegistryEntry(val section: String, val name: String, val value: String, val type: RegValueType = RegValueType.SZ)
 
-enum class RegValueType { SZ, DWORD, MULTI_SZ, DELETE }
+enum class RegValueType { SZ, DWORD, MULTI_SZ, DELETE, BINARY }
 
 /** Patches Wine's prefix files, not the Windows Regedit export format. Run while wineserver is stopped. */
 object WineRegistryPatcher {
@@ -272,6 +272,12 @@ object WineRegistryPatcher {
                 }
                 require(number != null && number in 0L..0xffff_ffffL) { "invalid Wine registry DWORD" }
                 "dword:" + number.toString(16).padStart(8, '0')
+            }
+            RegValueType.BINARY -> {
+                val hex = patch.value.trim().lowercase(Locale.ROOT).removePrefix("hex:")
+                val bytes = if (',' in hex) hex.split(',').map { it.trim() } else hex.chunked(2)
+                require(bytes.all { it.length == 2 && it.all { ch -> ch in digits } }) { "invalid REG_BINARY hex bytes" }
+                bytes.joinToString(",", prefix = "hex:")
             }
             RegValueType.MULTI_SZ -> {
                 // The contract carries strings separated by NUL, with newline also accepted for callers.

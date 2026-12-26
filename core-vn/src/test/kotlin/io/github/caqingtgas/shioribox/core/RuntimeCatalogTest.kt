@@ -1,5 +1,6 @@
 package io.github.caqingtgas.shioribox.core
 
+import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
 import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
@@ -14,21 +15,38 @@ class RuntimeCatalogTest {
     @Test
     fun catalogIdsMatchOfflinePackAndRendererPresets() {
         val catalog = RuntimeCatalog.defaultComponents()
-        assertEquals(14, catalog.size)
-        assertEquals(14, catalog.map { it.id }.toSet().size)
+        assertEquals(19, catalog.size)
+        assertEquals(19, catalog.map { it.id }.toSet().size)
         val required = catalog.filter { it.requiredForMvp }.map { it.id }.toSet()
         assertEquals(
             setOf(
                 "bionic-imagefs",
-                "proton-10.0-4-x86_64",
-                "box64-0.4.4",
                 "noto-sans-cjk",
+                "noto-serif-cjk",
+                "biz-ud-gothic",
+                "biz-udp-gothic",
+                "biz-ud-mincho",
+                "biz-udp-mincho",
                 "lavfilters-0.79.2-x86",
                 "vulkan-wrapper",
                 "mesa-zink-gl",
             ),
             required,
         )
+        assertEquals(RuntimeCatalog.REQUIRED_BASE_IDS, required)
+        assertEquals(setOf("proton-wine-11.0-7-arm64ec", "fexcore-2605"), RuntimeCatalog.ARM64EC_STACK_IDS)
+        assertEquals(setOf("proton-10.0-4-x86_64", "box64-0.4.4"), RuntimeCatalog.WOW64_STACK_IDS)
+        assertFalse(RuntimeCatalog.isWindowsRuntimeReady(required))
+        assertFalse(RuntimeCatalog.isWindowsRuntimeReady(required + "fexcore-2605" + "proton-10.0-4-x86_64"))
+        for (stack in listOf(RuntimeCatalog.ARM64EC_STACK_IDS, RuntimeCatalog.WOW64_STACK_IDS)) {
+            assertTrue(RuntimeCatalog.isWindowsRuntimeReady(required + stack))
+            assertFalse(RuntimeCatalog.isWindowsRuntimeReady(required + stack - "vulkan-wrapper"))
+        }
+        val fonts = catalog.filter { it.type == RuntimeComponentType.FONT_CJK }
+        assertEquals(CjkProfileGenerator.OPEN_SOURCE_FONT_FILES, fonts.associate { it.id to it.urls.single().substringAfterLast('/') })
+        assertTrue(fonts.all { it.requiredForMvp && it.licenseSpdx == "OFL-1.1" })
+        assertEquals("1.11.0-sarek", catalog.single { it.id == "dxvk-1.11.1-sarek" }.version)
+        assertEquals("tar-zst", catalog.single { it.id == "turnip" }.archiveFormat)
         val imagefs = catalog.single { it.type == RuntimeComponentType.IMAGEFS }
         assertEquals("split-tar-zst", imagefs.archiveFormat)
         assertTrue(imagefs.urls[0].endsWith(".00") && imagefs.urls[1].endsWith(".01"))
@@ -49,9 +67,9 @@ class RuntimeCatalogTest {
         assertEquals("Proprietary (Microsoft)", dx9.licenseSpdx)
         assertEquals("dx9-redist-exe", dx9.archiveFormat)
 
-        // All other 13 open-source components stay strictly free of microsoft.com URLs and proprietary licenses.
+        // The separate Microsoft download is never part of the offline package.
         val openSource = catalog.filter { it.type != RuntimeComponentType.DIRECTX9 }
-        assertEquals(13, openSource.size)
+        assertEquals(18, openSource.size)
         assertTrue(openSource.flatMap { it.urls }.all { it.startsWith("https://") && "microsoft.com" !in it })
         assertTrue(openSource.none { "Proprietary" in it.licenseSpdx })
         assertEquals(setOf("dxvk-1.11.1-sarek", "dxvk-2.4.1"), catalog.filter { it.type == RuntimeComponentType.DXVK }.map { it.id }.toSet())

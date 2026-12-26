@@ -2,8 +2,12 @@ package io.github.caqingtgas.shioribox.core
 
 import io.github.caqingtgas.shioribox.core.doctor.*
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import io.github.caqingtgas.shioribox.core.rules.HotfixCrashDoctorRule
+import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
 import java.io.RandomAccessFile
 import java.nio.file.Path
 import java.util.zip.ZipFile
@@ -58,7 +62,7 @@ class CrashDoctorTest {
             RepairActionType.INSTALL_VC_REDIST, RepairActionType.ENABLE_HOOK_DLLS,
             RepairActionType.ENABLE_VIDEO_SAFE_MODE, RepairActionType.SWITCH_LOCALE_JP,
             RepairActionType.SWITCH_DRIVER_SYSTEM, RepairActionType.SWITCH_WINE_WOW64_BOX64,
-            RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE
+            RepairActionType.OPEN_RUNTIME_DX9
         ), results.map { it.actionType }.toSet())
         assertEquals("缺少 Visual C++ 2015–2022 运行库", results.first().titleZh)
         assertFalse(results.any { "My Folder" in it.matchedEvidence })
@@ -73,6 +77,7 @@ class CrashDoctorTest {
             unrevealing,
         )
         assertEquals("wine-prefix-incomplete", prefixCrash.first().ruleId)
+        assertEquals(RepairActionType.OPEN_RUNTIME_PREFIX, prefixCrash.first().actionType)
         assertTrue("<WIN_SYS>/wow64.dll" in prefixCrash.first().matchedEvidence)
     }
 
@@ -85,11 +90,77 @@ class CrashDoctorTest {
             val finding = CrashDoctorEngine.diagnose(log, launch).single()
             assertEquals("vulkan-null-pnext", finding.ruleId)
             assertEquals(RepairActionType.SWITCH_RENDERER_WINED3D, finding.actionType)
-            assertTrue("DXVK 1.11.1 Sarek" in finding.explanationZh)
+            assertTrue("DXVK 1.11.0 Sarek" in finding.explanationZh)
             assertTrue("底座" in finding.explanationZh)
         }
         assertTrue(CrashDoctorEngine.diagnose(exact, launch.copy(exitCode = 0, runDurationMs = 30_000)).isEmpty())
         assertTrue(CrashDoctorEngine.diagnose(exact, launch.copy(terminatedByUser = true)).isEmpty())
+    }
+
+    @Test
+    fun excludesLauncherMetadataFromAllCorrelatedEvidence() {
+        val launch = context.copy(detectedDisabledHookDlls = emptyList(), runDurationMs = 20_000)
+        val appHeaders = """
+            # ENV BOX64_UNITYPLAYER=1
+            # ENV GALLIUM_DRIVER=zink
+            # Header: could not load kernel32.dll
+            # Command: 32-bit FEX error
+            # ENV DXVK_HUD=full
+        """.trimIndent()
+        assertTrue(CrashDoctorEngine.diagnose("$appHeaders\nno frames presented", launch).isEmpty())
+        val loss = CrashDoctorEngine.diagnose("$appHeaders\nVK_ERROR_DEVICE_LOST", launch)
+        assertTrue(loss.none { it.ruleId == "zink-device-lost" || it.matchedEvidence.startsWith("#") })
+        assertTrue(CrashDoctorEngine.diagnose("$appHeaders\nUnityPlayer: black screen", launch)
+            .any { it.ruleId == "unity-dxvk-blackscreen" })
+        assertTrue(CrashDoctorEngine.diagnose("$appHeaders\nZink\nVK_ERROR_DEVICE_LOST", launch)
+            .any { it.ruleId == "zink-device-lost" })
+    }
+
+    @Test
+    fun disablesSafeModeForBrokenMediaChainAndNeverOffersAnOpposingRepair() {
+        val launch = context.copy(videoSafeMode = true, detectedDisabledHookDlls = emptyList())
+        val policy = HotfixRulesBundle(crashDoctorRules = listOf(HotfixCrashDoctorRule(
+            "old-media", titleZh = "旧规则", explanationZh = "测试", actionLabelZh = "启用",
+            actionType = RepairActionType.ENABLE_VIDEO_SAFE_MODE, containsAny = listOf("quartz"),
+        )))
+        for (marker in listOf("DelayLoadFailureHook", "winegstreamer_create_wm_sync_reader", "0x80000100")) {
+            val log = "err:quartz failed\n$marker"
+            val result = CrashDoctorEngine.diagnose(log, launch, policy).single()
+            assertEquals(RepairActionType.DISABLE_VIDEO_SAFE_MODE, result.actionType)
+            assertTrue("恢复完整媒体链" in result.explanationZh)
+            assertTrue(CrashDoctorEngine.diagnose(log, launch.copy(videoSafeMode = false), policy)
+                .none { it.actionType == RepairActionType.ENABLE_VIDEO_SAFE_MODE || it.actionType == RepairActionType.DISABLE_VIDEO_SAFE_MODE })
+            assertTrue(CrashDoctorEngine.diagnose(log, launch.copy(exitCode = 0)).isEmpty())
+        }
+    }
+
+    @Test
+    fun offersDirectRepairsOnlyWhenTheAlternateTrackOrDriveIsAvailable() {
+        val probe = WebGameProbeResult(canRunInNativeWebView = true, entryRelativePath = "www/index.html")
+        val windows = context.copy(detectedDisabledHookDlls = emptyList(), webProbe = probe)
+        assertEquals(RepairActionType.SWITCH_TRACK_WEBVIEW, CrashDoctorEngine.diagnose("fatal chromium", windows).single().actionType)
+        val web = windows.copy(launchTrack = LaunchTrack.NATIVE_WEBVIEW)
+        assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, CrashDoctorEngine.diagnose("net::ERR_FAILED", web).single().actionType)
+        assertEquals(RepairActionType.SWITCH_TRACK_WINDOWS,
+            CrashDoctorEngine.diagnose("net::ERR_FAILED", web.copy(hasWindowsExecutable = true)).single().actionType)
+        assertEquals(RepairActionType.ENABLE_VIRTUAL_CDROM,
+            CrashDoctorEngine.diagnose("no CD-ROM", windows).first().actionType)
+        assertFalse(CrashDoctorEngine.diagnose("no CD-ROM", windows.copy(mountVirtualCdRom = true))
+            .any { it.actionType == RepairActionType.ENABLE_VIRTUAL_CDROM })
+    }
+
+    @Test
+    fun genericAllocatorRuleCannotHideSpecificMappingFailure() {
+        val launch = context.copy(detectedDisabledHookDlls = emptyList(), wineRuntime = WineRuntimeMode.WOW64_BOX64)
+        val line = "DxvkMemoryAllocator: Memory allocation failed"
+        assertEquals("dxvk-memory-alloc-failed", CrashDoctorEngine.diagnose(line, launch).single().ruleId)
+        val policy = HotfixRulesBundle(crashDoctorRules = listOf(HotfixCrashDoctorRule(
+            "dxvk-memory-alloc-failed", titleZh = "分配失败", explanationZh = "测试", actionLabelZh = "导出",
+            actionType = RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, containsAny = listOf(line),
+            suppressRuleIds = listOf("dxvk-memory-map-oom"),
+        )))
+        val detailed = "$line\nDxvkMemoryAllocator: Mapping memory failed with VK_ERROR_OUT_OF_HOST_MEMORY"
+        assertEquals("dxvk-memory-map-oom", CrashDoctorEngine.diagnose(detailed, launch, policy).single().ruleId)
     }
 
     @Test
@@ -298,7 +369,7 @@ class CrashDoctorTest {
     }
 
     @Test
-    fun diagnosesWineD3dCompilerShaderFailureWithoutProprietaryGuidance() {
+    fun pointsShaderFailuresToOptionalDx9Component() {
         val log = "0124:err:d3dcompiler:D3DCompile2 Failed to compile shader, vkd3d result -4"
         val launch = context.copy(
             wineRuntime = WineRuntimeMode.WOW64_BOX64,
@@ -309,8 +380,8 @@ class CrashDoctorTest {
         assertEquals("d3dcompiler-shader-error", finding.ruleId)
         assertEquals(DiagnosisSeverity.MEDIUM, finding.severity)
         assertEquals("内置着色器编译器无法解析游戏 HLSL 特效", finding.titleZh)
-        assertEquals("导出诊断包", finding.actionLabelZh)
-        assertEquals(RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, finding.actionType)
+        assertEquals("查看 DirectX 9 组件", finding.actionLabelZh)
+        assertEquals(RepairActionType.OPEN_RUNTIME_DX9, finding.actionType)
         assertTrue("d3dcompiler" in finding.explanationZh)
         assertTrue("渲染后端" in finding.explanationZh)
         assertTrue("Microsoft DirectX 9.0c (D3DX9)" in finding.explanationZh)

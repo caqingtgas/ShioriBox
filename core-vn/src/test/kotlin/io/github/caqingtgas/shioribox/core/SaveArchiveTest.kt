@@ -8,12 +8,14 @@ import java.nio.file.Path
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 
 class SaveArchiveTest {
     @TempDir lateinit var temp: Path
+    private val manifestJson = Json { encodeDefaults = true }
 
     @Test
     fun discoversFiveRootsAndDoesNotCollectOtherGames() {
@@ -33,12 +35,95 @@ class SaveArchiveTest {
         }
         user.resolve("AppData/Roaming/Unrelated/game.sav").toFile().apply { parentFile.mkdirs(); writeText("unrelated") }
         val found = SaveLocator.locateSaves(game.toFile(), driveC.toFile(), extraHints = listOf("Studio/VendorGame"))
-        assertEquals(SaveRootType.entries.toSet(), found.map { it.rootType }.toSet())
+        assertEquals(setOf(SaveRootType.GAME_DIR, SaveRootType.APPDATA_LOCAL, SaveRootType.APPDATA_ROAMING,
+            SaveRootType.DOCUMENTS, SaveRootType.SAVED_GAMES), found.map { it.rootType }.toSet())
         assertEquals(6, found.sumOf { it.fileCount })
         assertEquals(21L, found.sumOf { it.totalBytes })
         assertEquals(60_000L, found.maxOf { it.lastModifiedMs })
         assertEquals("Studio/VendorGame", found.single { it.rootType == SaveRootType.APPDATA_ROAMING }.relativePath)
         assertEquals(2, found.single { it.rootType == SaveRootType.GAME_DIR }.fileCount)
+    }
+
+    @Test
+    fun titleAliasCannotCollectGameDataAndTypedHintsStayInTheirRoot() {
+        val game = temp.resolve("data").toFile()
+        val drive = temp.resolve("drive_c").toFile()
+        File(game, "Data/scene.pack").writeCreatingParents("resources")
+        File(game, "Data/Save/slot.sav").writeCreatingParents("progress")
+        File(game, "Data/Save/.shiori_fast_meta.json").writeCreatingParents("private")
+        File(game, "chs/custom/progress.bin").writeCreatingParents("progress")
+        File(game, "Sample_Data/globalgamemanagers").writeCreatingParents("unity")
+        File(drive, "Users/xuser/AppData/LocalLow/Studio/Sample/state.bin").writeCreatingParents("progress")
+        File(drive, "Users/xuser/AppData/Local/Unrelated/custom/file").writeCreatingParents("unrelated")
+        val saves = SaveLocator.locateSaves(game, drive, extraHints = listOf("data", "GAME_DIR:chs/custom"))
+        assertEquals(setOf("Data/Save", "chs/custom"), saves.filter { it.rootType == SaveRootType.GAME_DIR }
+            .map { it.relativePath }.toSet())
+        assertEquals("Studio/Sample", saves.single { it.rootType == SaveRootType.APPDATA_LOCALLOW }.relativePath)
+        assertEquals(3, saves.sumOf { it.fileCount })
+    }
+
+    @Test
+    fun webViewFilesRoundTripOnlyUnderTheSpecifiedWorkRoot() {
+        val web = temp.resolve("web-source").toFile()
+        File(web, "localStorage.json").writeCreatingParents("progress")
+        File(web, ".progress.json").writeCreatingParents("hidden save")
+        File(web, "save/slot.rpgsave").writeCreatingParents("slot")
+        val locations = SaveLocator.locateSaves(temp.resolve("game").toFile(), temp.resolve("drive").toFile(),
+            webViewDataDir = web)
+        assertEquals(3, locations.size)
+        assertTrue(locations.all { it.rootType == SaveRootType.WEBVIEW_DATA })
+        val archive = temp.resolve("web.zip").toFile()
+        SaveArchiveManager.exportZip(archive, "title", "Sample", "source", locations, mapOf(SaveRootType.WEBVIEW_DATA to web))
+        val target = temp.resolve("web-target").toFile()
+        SaveArchiveManager.importZip(archive, mapOf(SaveRootType.WEBVIEW_DATA to target), temp.resolve("backups").toFile())
+        assertEquals("slot", File(target, "save/slot.rpgsave").readText())
+        assertEquals("progress", File(target, "localStorage.json").readText())
+        assertEquals("hidden save", File(target, ".progress.json").readText())
+    }
+
+    @Test
+    fun refusesProgramAndMetadataEvenWithValidChecksumsBeforeAnyBackupOrWrite() {
+        val game = temp.resolve("game").toFile()
+        val slot = File(game, "save/slot.sav").writeCreatingParents("original")
+        val backup = temp.resolve("backup").toFile()
+        for (path in listOf("Game.EXE", "bin/Version.Dll", "save/kernel.sys", "x.ocx", "audio.AX",
+            ".shiori_fast_meta.json", "save/.SHIORI_template_meta.json", ".manifest", "save/.control.json")) {
+            val target = File(game, path).writeCreatingParents("keep")
+            val input = payloadArchive("save/slot.sav", path)
+            assertThrows(IllegalArgumentException::class.java) {
+                SaveArchiveManager.importZip(input, mapOf(SaveRootType.GAME_DIR to game), backup)
+            }
+            assertEquals("original", slot.readText())
+            assertEquals("keep", target.readText())
+            assertFalse(backup.exists())
+        }
+    }
+
+    @Test
+    fun rejectsPortableConflictsAndUpdatesAnExistingDecomposedFileInPlace() {
+        val root = temp.resolve("target").toFile()
+        val backup = temp.resolve("backup").toFile()
+        val roots = mapOf(SaveRootType.GAME_DIR to root)
+        for ((a, b) in listOf("Save/Slot.sav" to "save/SLOT.SAV", "é.sav" to "E\u0301.sav",
+            "café/slot1" to "cafe\u0301/slot2", "File" to "file/child")) {
+            assertThrows(IllegalArgumentException::class.java) { SaveArchiveManager.importZip(payloadArchive(a, b), roots, backup) }
+            assertFalse(root.exists())
+        }
+        val slot = File(root, "Save/E\u0301.SAV").writeCreatingParents("old")
+        SaveArchiveManager.importZip(payloadArchive("save/é.sav"), roots, backup)
+        assertEquals("new", slot.readText())
+        assertEquals(1, slot.parentFile.list()!!.size)
+        File(root, "Save/é.sav").writeText("conflict")
+        assertThrows(IllegalArgumentException::class.java) { SaveArchiveManager.importZip(payloadArchive("Save/é.sav"), roots, backup) }
+    }
+
+    private fun payloadArchive(vararg paths: String): File {
+        val data = "new".toByteArray()
+        val entries = paths.map { SaveArchiveEntry(SaveRootType.GAME_DIR, it, data.size.toLong(), Sha256Verifier.sha256Hex(data)) }
+        val manifest = SaveArchiveManifest(1, "id", "Title", 1, "source", entries)
+        val json = manifestJson.encodeToString(SaveArchiveManifest.serializer(), manifest)
+        return zip(temp.resolve("payload.zip").toFile(),
+            paths.associate { "saves/GAME_DIR/$it" to data } + ("manifest.json" to json.toByteArray()))
     }
 
     @Test

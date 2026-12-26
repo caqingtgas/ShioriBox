@@ -31,8 +31,8 @@ object EngineFingerprinter {
         Fingerprint("artemis", "Artemis", listOf(file(90, "root.pfs", "artemis.exe", "artemis.dll"), suffix(65, ".pfs"))),
         Fingerprint("bgi", "BGI / Ethornell", listOf(file(96, "bgi.exe", "bgi2.exe", "ethornell.exe"), file(45, "sysgrp.arc"), suffix(21, ".arc"))),
         Fingerprint("siglus", "SiglusEngine", listOf(file(95, "scene.pck", "siglusengine.exe"), file(77, "gameexe.dat"))),
-        Fingerprint("catsystem2", "CatSystem2", listOf(file(95, "cs2.exe", "cs2conf.dll", "cs2"), dir(91, "cs2"), suffix(51, ".int"))),
-        Fingerprint("qlie", "QLIE", listOf(file(96, "qlie.exe", "qlie.dll"), suffix(56, ".pack"))),
+        Fingerprint("catsystem2", "CatSystem2", listOf(file(95, "cs2.exe", "cs2conf.dll", "cs2"), dir(91, "cs2"), suffix(24, ".int"))),
+        Fingerprint("qlie", "QLIE", listOf(file(96, "qlie.exe", "qlie.dll"), suffix(24, ".pack"))),
         Fingerprint("yu-ris", "Yu-Ris", listOf(file(95, "yu-ris.exe", "yu-ris.dll"), suffix(72, ".ypf"), dir(35, "pac"),
             Signal(72) { under("pac") { it.isFile && it.name.endsWith(".ypf", true) } })),
         Fingerprint("avg32", "AVG32", listOf(
@@ -49,7 +49,7 @@ object EngineFingerprinter {
         )),
         Fingerprint("majiro", "Majiro", listOf(file(99, "majiro.exe", "majiro.dll", "majiro"), file(89, "scenario.arc", "scenario.mjo"),
             Signal(31) { rootFiles { it.matches(Regex("data[^/]*\\.arc")) } }, dir(70, "majiro"))),
-        Fingerprint("softpal", "SoftPAL", listOf(file(94, "softpal.exe", "pal.dll", "script.src"), file(52, "archive.dat"))),
+        Fingerprint("softpal", "SoftPAL", listOf(file(94, "softpal.exe", "pal.dll", "script.src"), file(24, "archive.dat"))),
         Fingerprint("cmvs", "CMVS / Purple Software", listOf(file(95, "script.cpz", "cmvs.exe", "cmvs32.exe", "cmvs64.exe"), suffix(69, ".cpz"))),
         Fingerprint("fvp", "FVP", listOf(file(95, "fvp.exe"), suffix(68, ".hcb"))),
         Fingerprint("system3", "AliceSoft System 3.x", listOf(suffix(72, ".ald"), file(93, "system3.exe", "system39.exe", "system3x.exe")),
@@ -90,13 +90,17 @@ object EngineFingerprinter {
             renderer = RendererBackend.CNC_DDRAW)
     )
 
-    private val chromiumEngineIds = setOf("tyrano", "rpg-maker-mv", "rpg-maker-mz")
+    private val chromiumEngineIds = setOf("tyrano", "rpg-maker-mv", "rpg-maker-mz", "electron-asar")
     private val chromiumMarkers = listOf(
         "chrome_elf.dll", "nw.dll", "electron.asar", "v8_context_snapshot.bin",
         "resources/app.asar", "resources/electron.asar", "resources/app/tyrano/tyrano.js"
     )
 
     fun listSupportedEngineIds(): List<String> = fingerprints.map { it.id }
+
+    internal fun isChromiumEngineId(engineId: String, hotfixRules: HotfixRulesBundle?): Boolean =
+        engineId.lowercase(Locale.ROOT) in chromiumEngineIds ||
+            hotfixRules?.chromiumEngineIds.orEmpty().any { it.trim().equals(engineId, ignoreCase = true) }
 
     @JvmOverloads
     fun isChromiumBasedEngine(
@@ -105,11 +109,7 @@ object EngineFingerprinter {
         pe: PeInspectionResult? = null,
         hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
     ): Boolean {
-        val normalizedId = engineId.lowercase(Locale.ROOT)
-        if (normalizedId in chromiumEngineIds) return true
-        if (hotfixRules?.chromiumEngineIds.orEmpty().any { it.trim().equals(engineId, ignoreCase = true) }) {
-            return true
-        }
+        if (isChromiumEngineId(engineId, hotfixRules)) return true
         if (!Files.isDirectory(gameDir.toPath(), NOFOLLOW_LINKS)) return false
         val inventory = Inventory(gameDir, pe)
         return chromiumMarkers.any { marker ->
@@ -137,7 +137,8 @@ object EngineFingerprinter {
             if (score < fingerprint.minimum) null else Match(fingerprint, score, best, hits.flatMap { it.second }.distinct())
         }.maxWithOrNull(compareBy<Match>({ it.score }, { it.best }, { it.engine.fromHotfix }))
         if (match == null) return EngineMatch(
-            "generic-win32", "通用 Windows 游戏", 0, emptyList(),
+            "generic-win32", "通用 Windows 游戏", 0,
+            inventory.rootFiles { it == "archive.dat" || it.endsWith(".int") || it.endsWith(".pack") },
             preferredRenderer = if (pe.usesDirectDraw && !pe.usesDirect3d9 && !pe.usesDirect3d11)
                 RendererBackend.CNC_DDRAW else RendererBackend.WINED3D
         )
@@ -188,7 +189,7 @@ object EngineFingerprinter {
                 .sortedWith(compareBy({ it.name.lowercase(Locale.ROOT) }, { it.name }))
         }
         val roots = entries(gameDir)
-        val imports = pe?.importedDlls.orEmpty().map { it.lowercase(Locale.ROOT) }.distinct()
+        val imports = (pe?.importedDlls.orEmpty() + pe?.delayImportedDlls.orEmpty()).map { it.lowercase(Locale.ROOT) }.distinct()
         fun relative(file: File) = file.relativeTo(gameDir).invariantSeparatorsPath
         fun child(dir: File, name: String) = entries(dir).firstOrNull { it.name.equals(name, true) }
         fun walk(root: File, path: String) = path.split('/').fold(root as File?) { parent, name ->

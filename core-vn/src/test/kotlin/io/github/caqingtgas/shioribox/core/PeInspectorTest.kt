@@ -87,6 +87,42 @@ class PeInspectorTest {
         assertNull(resMismatch.entryPointVa)
     }
 
+    private fun delayed(bits: Int, va: Boolean): ByteArray {
+        val bytes = pe(bits, if (bits == 64) 0x8664 else 0x14c, listOf("kernel32.dll"))
+        val b = ByteBuffer.wrap(bytes).order(LITTLE_ENDIAN)
+        val slot = 0x80 + 24 + (if (bits == 64) 112 else 96) + 13 * 8
+        b.putInt(slot, 0x2100).putInt(slot + 4, 32 * 5)
+        listOf("D3D9.DLL", "d3dx9_43.dll", "VCRUNTIME140.dll", "d3d9.dll").forEachIndexed { i, dll ->
+            b.putInt(0x700 + 32 * i, if (va) 0 else 1)
+            b.putInt(0x704 + 32 * i, (if (va) 0x402200 else 0x2200) + 32 * i)
+            dll.toByteArray().copyInto(bytes, 0x800 + 32 * i)
+        }
+        return bytes
+    }
+
+    @Test
+    fun separatesImportsAndCombinesDependencyFlagsForDelayRvaAndLegacyVa() {
+        for ((bits, va) in listOf(32 to true, 32 to false, 64 to false)) {
+            val result = PeInspector.inspect(delayed(bits, va))
+            assertTrue(result.isValidPe, result.errorMessage)
+            assertEquals(listOf("kernel32.dll"), result.importedDlls)
+            assertEquals(listOf("d3d9.dll", "d3dx9_43.dll", "vcruntime140.dll"), result.delayImportedDlls)
+            assertTrue(result.usesDirect3d9 && result.requiresD3dx9 && result.requiresVcRedist)
+        }
+    }
+
+    @Test
+    fun rejectsInvalidDelayVaAttributesAndTruncatedTerminatorWithoutLosingEntryPoint() {
+        for ((offset, value) in listOf(0x704 to 42, 0x700 to 2, 0x704 to -1, (0x98 + 96 + 13 * 8 + 4) to 128)) {
+            val bytes = delayed(32, true)
+            ByteBuffer.wrap(bytes).order(LITTLE_ENDIAN).putInt(offset, value)
+            val result = PeInspector.inspect(bytes)
+            assertFalse(result.isValidPe)
+            assertEquals(PeArchitecture.X86_32, result.architecture)
+            assertEquals(0x402000L, result.entryPointVa)
+        }
+    }
+
     private fun assertInvalid(bytes: ByteArray) {
         val result = PeInspector.inspect(bytes)
         assertFalse(result.isValidPe)

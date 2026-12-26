@@ -19,7 +19,10 @@ object FontConfigGenerator {
             add(wineFontsDir)
             addAll(extraFontDirs)
             if (includeSystemFonts) add(SYSTEM_FONTS_DIR)
-        }.filter { it.isNotBlank() && (includeSystemFonts || it != SYSTEM_FONTS_DIR) }.distinct()
+        }.filter { dir ->
+            val path = java.io.File(dir).normalize().invariantSeparatorsPath
+            dir.isNotBlank() && (includeSystemFonts || (path != SYSTEM_FONTS_DIR && !path.startsWith("$SYSTEM_FONTS_DIR/")))
+        }.distinct()
         return buildString {
             appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
             appendLine("<fontconfig>")
@@ -30,6 +33,16 @@ object FontConfigGenerator {
             appendLine("      <string>${xml(effective.fontconfigLang)}</string>")
             appendLine("    </edit>")
             appendLine("  </match>")
+            fun alias(name: String, families: List<String>) {
+                appendLine("""  <alias binding="strong">""")
+                appendLine("    <family>" + xml(name) + "</family>")
+                appendLine("    <prefer>")
+                for (family in families) appendLine("      <family>" + xml(family) + "</family>")
+                appendLine("    </prefer>")
+                appendLine("  </alias>")
+            }
+            CjkProfileGenerator.genericFamilies(effective).forEach { (name, families) -> alias(name, families) }
+            CjkProfileGenerator.buildFontReplacements(effective).forEach { (name, family) -> alias(name, listOf(family)) }
             appendLine("""  <match target="pattern">""")
             appendLine("""    <test name="lang" compare="contains">""")
             appendLine("      <string>${xml(effective.fontconfigLang)}</string>")

@@ -3,7 +3,7 @@ package io.github.caqingtgas.shioribox.core.saves
 import kotlinx.serialization.Serializable
 
 @Serializable
-enum class SaveRootType { GAME_DIR, APPDATA_ROAMING, APPDATA_LOCAL, DOCUMENTS, SAVED_GAMES }
+enum class SaveRootType { GAME_DIR, APPDATA_ROAMING, APPDATA_LOCAL, DOCUMENTS, SAVED_GAMES, APPDATA_LOCALLOW, WEBVIEW_DATA }
 
 @Serializable
 data class SaveLocationSummary(

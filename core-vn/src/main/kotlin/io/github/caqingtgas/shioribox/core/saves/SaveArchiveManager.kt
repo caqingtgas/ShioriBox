@@ -15,8 +15,6 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.FileVisitResult
 import java.nio.file.SimpleFileVisitor
 import java.security.MessageDigest
-import java.text.Normalizer
-import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -58,6 +56,7 @@ object SaveArchiveManager {
                 override fun visitFile(path: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (!attrs.isRegularFile || path == output) return FileVisitResult.CONTINUE
                     val relative = SavePaths.relative(root, path)
+                    if (SavePaths.isProtected(relative)) return FileVisitResult.CONTINUE
                     SavePaths.parts(relative)
                     val key = archiveName(location.rootType, relative)
                     if (key !in files) {
@@ -190,7 +189,7 @@ object SaveArchiveManager {
         for (entry in result.entries) {
             SavePaths.parts(entry.relativePath)
             val name = archiveName(entry.rootType, entry.relativePath)
-            require(described.add(name) && entry.sizeBytes in 0..MAX_FILE_BYTES && sha.matches(entry.sha256)) { "Invalid save manifest entry" }
+            require(described.add(portable(name)) && entry.sizeBytes in 0..MAX_FILE_BYTES && sha.matches(entry.sha256)) { "Invalid save manifest entry" }
             val actual = requireNotNull(candidates[name]) { "A manifest file is missing in the ZIP" }
             require(actual.checksum.bytes == entry.sizeBytes && actual.checksum.sha256.equals(entry.sha256, true)) {
                 "Save file size or SHA-256 mismatch"
@@ -201,7 +200,9 @@ object SaveArchiveManager {
                 parent = parent.substringBeforeLast('/', "")
             }
         }
-        require(described == candidates.keys && directories.all { it in declaredDirs }) { "Unlisted entries in save archive" }
+        require(described == candidates.keys.mapTo(hashSetOf(), ::portable) && directories.all { it in declaredDirs }) {
+            "Unlisted entries in save archive"
+        }
         return result to candidates
     }
 
@@ -209,11 +210,13 @@ object SaveArchiveManager {
         manifest: SaveArchiveManifest, payloads: Map<String, Payload>, rootDirs: Map<SaveRootType, File>
     ): List<Target> {
         val files = hashSetOf<String>()
-        val dirs = hashSetOf<String>()
+        val dirs = mutableMapOf<String, Path>()
+        val directoryIndex = SavePaths.DirectoryIndex()
         val roots = mutableMapOf<SaveRootType, Path>()
         return manifest.entries.map { entry ->
+            require(!SavePaths.isProtected(entry.relativePath)) { "Cannot restore a program or control file from a save archive" }
             val root = roots.getOrPut(entry.rootType) { configuredRoot(rootDirs, entry.rootType) }
-            val path = SavePaths.guardedResolve(root, entry.relativePath)
+            val path = SavePaths.guardedResolve(root, entry.relativePath, directoryIndex)
             require(!Files.exists(path, NOFOLLOW_LINKS) || Files.isRegularFile(path, NOFOLLOW_LINKS)) {
                 "Save target is not a regular file"
             }
@@ -223,7 +226,8 @@ object SaveArchiveManager {
             while (parent != null) {
                 val parentKey = portable(parent.toString())
                 require(parentKey !in files) { "A save file conflicts with a destination directory" }
-                dirs.add(parentKey)
+                val previous = dirs.putIfAbsent(parentKey, parent)
+                require(previous == null || previous == parent) { "Ambiguous normalized save directory" }
                 parent = parent.parent
             }
             Target(root, path, entry, payloads.getValue(archiveName(entry.rootType, entry.relativePath)).file)
@@ -265,7 +269,7 @@ object SaveArchiveManager {
     }
 
     private fun archiveName(type: SaveRootType, relative: String): String = "saves/${type.name}/$relative"
-    private fun portable(name: String) = Normalizer.normalize(name, Normalizer.Form.NFC).lowercase(Locale.ROOT)
+    private fun portable(name: String) = SavePaths.portable(name)
 
     private fun transfer(source: InputStream, output: OutputStream, limit: Long, hash: Boolean = false): Checksum {
         val md = if (hash) MessageDigest.getInstance("SHA-256") else null

@@ -2,13 +2,17 @@ package io.github.caqingtgas.shioribox.core.engine
 
 import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
 import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
+import io.github.caqingtgas.shioribox.core.model.EngineMatch
 import io.github.caqingtgas.shioribox.core.model.GameInspectionReport
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.model.WebGameKind
+import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.pe.PeInspector
+import io.github.caqingtgas.shioribox.core.web.WebGameDetector
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -19,21 +23,34 @@ object GameDirectoryScanner {
         val gameName = gameDir.name.key()
         val root = children(gameDir)
         val dirs = root.filter(::isDirectory)
-        val firstLevels = listOf("bin", "binaries", "win32", "win64", "x64", "x86")
+        val launchDirs = mutableListOf(gameDir)
         val candidates = root.toMutableList()
         for (dir in dirs) {
-            if (dir.name.key() in firstLevels) {
-                val entries = children(dir)
+            val entries = children(dir)
+            if (isLaunchDir(dir)) {
+                launchDirs += dir
                 candidates.addAll(entries)
-                candidates.addAll(entries.filter { isDirectory(it) && it.name.key() in firstLevels }.flatMap(::children))
-            } else {
-                // Packaged Unreal games often nest <game>/Binaries/Win64 alongside a stub.
-                val binaries = children(dir).firstOrNull { it.name.equals("binaries", true) && isDirectory(it) }
-                if (binaries != null) candidates.addAll(children(binaries)
-                    .filter { isDirectory(it) && it.name.key() in firstLevels }.flatMap(::children))
+            }
+            for (nested in entries.filter { isLaunchDir(it) && isDirectory(it) }) {
+                launchDirs += nested
+                candidates.addAll(children(nested))
+            }
+            // Preserve the explicit Unreal <game>/Binaries/Win64 exception to the two-level limit.
+            for (binaries in entries.filter { it.name.equals("binaries", true) && isDirectory(it) }) {
+                candidates.addAll(children(binaries)
+                    .filter { isDirectory(it) && it.name.key() in BINARY_DIRS }.flatMap(::children))
             }
         }
-        return candidates.filter { it.extension.equals("exe", true) && isFile(it) }
+        val executableFiles = candidates.filter { it.extension.equals("exe", true) && isFile(it) }
+        if (executableFiles.none { !isAuxiliaryName(it.nameWithoutExtension.key()) && !isRegistryHelper(it) }) {
+            for (dir in launchDirs) {
+                val probe = WebGameDetector.probe(dir)
+                if (!probe.canRunInNativeWebView) continue
+                val entry = probe.asarRelativePath ?: probe.entryRelativePath ?: continue
+                return listOf(File(dir, entry)) + executableFiles
+            }
+        }
+        return executableFiles
             .sortedWith(compareByDescending<File> { scoreExecutable(it, gameDir, gameName) }
                 .thenBy { it.relativeTo(gameDir).invariantSeparatorsPath.key() }
                 .thenBy { it.relativeTo(gameDir).invariantSeparatorsPath })
@@ -79,21 +96,23 @@ object GameDirectoryScanner {
 
         val launcherPe = pe ?: PeInspector.inspect(exe)
         if (!launcherPe.isValidPe || launcherPe.architecture != PeArchitecture.X86_32) return false
+        val imports = (launcherPe.importedDlls + launcherPe.delayImportedDlls).map { it.key() }
         val hasGraphicsImport = launcherPe.usesDirect3d9 ||
             launcherPe.usesDirect3d11 ||
             launcherPe.usesDirectDraw ||
             launcherPe.requiresD3dx9 ||
-            "opengl32.dll" in launcherPe.importedDlls
+            "opengl32.dll" in imports
         if (hasGraphicsImport) return false
 
-        val importsPsapi = "psapi.dll" in launcherPe.importedDlls
+        val importsPsapi = "psapi.dll" in imports
         val isSmallLauncher = exe.length() in 1L until CROSS_PROCESS_LAUNCHER_MAX_BYTES
-        if (!importsPsapi && !isSmallLauncher) return false
+        val namedLauncher = LAUNCHER_HINTS.any { exeStem.contains(it) }
+        if (listOf(importsPsapi, isSmallLauncher, namedLauncher).count { it } < 2) return false
 
         val selfCanon = runCatching { exe.canonicalPath }.getOrDefault(exe.absolutePath)
         var hasCompanionDll = false
         val siblingExes = mutableListOf<File>()
-        val entries = workingDir.listFiles().orEmpty()
+        val entries = children(workingDir)
         var scanned = 0
         for (child in entries) {
             if (scanned >= MAX_LAUNCHER_SIBLING_SCAN_ENTRIES) break
@@ -111,7 +130,10 @@ object GameDirectoryScanner {
             }
         }
         if (!hasCompanionDll || siblingExes.isEmpty()) return false
-        return siblingExes.any { sib -> PeInspector.inspect(sib).architecture == PeArchitecture.X86_32 }
+        return siblingExes.any { sib ->
+            val sibling = PeInspector.inspect(sib)
+            sibling.isValidPe && sibling.architecture == PeArchitecture.X86_32
+        }
     }
 
     fun findRegistryHelperName(vararg dirs: File): String? {
@@ -130,6 +152,7 @@ object GameDirectoryScanner {
 
     fun classifyExecutableLabel(executableFile: File, gameDir: File): String {
         val exe = resolveExecutable(gameDir, executableFile)
+        if (isWebEntry(exe)) return "网页入口"
         val stem = exe.nameWithoutExtension.key()
         if (isRegistryHelperName(stem)) return "注册表工具"
         if (isAuxiliaryName(stem)) return "配置工具"
@@ -156,18 +179,25 @@ object GameDirectoryScanner {
         val game = gameDir.canonicalFile
         val exe = resolveExecutable(gameDir, executableFile).canonicalFile
         require(exe.toPath() != game.toPath() && exe.toPath().startsWith(game.toPath())) { "executable must be inside the game directory" }
-        val pe = PeInspector.inspect(exe)
+        val webEntry = isWebEntry(exe)
+        val pe = if (webEntry) PeInspectionResult(isValidPe = false) else PeInspector.inspect(exe)
         val exeLocaleHint = CjkLocaleDetector.detectFromExecutableName(exe.name)
         val exeDir = exe.parentFile
         val rootEngine = EngineFingerprinter.identify(game, pe)
-        val engine = if (exeDir != game) {
+        val detected = if (exeDir != game) {
             val nested = EngineFingerprinter.identify(exeDir, pe)
             if (nested.confidence > rootEngine.confidence) nested else rootEngine
         } else rootEngine
+        val webProbe = probeForEntry(game, exe, rootEngine, detected)
+        val engine = if (detected.engineId == "generic-win32" && webProbe.canRunInNativeWebView) {
+            webProbe.asEngine() ?: detected
+        } else detected
         val isChromium = EngineFingerprinter.isChromiumBasedEngine(engine.engineId, game, pe) ||
             (exeDir != game && EngineFingerprinter.isChromiumBasedEngine(engine.engineId, exeDir, pe))
-        val isCrossProcLauncher = isCrossProcessLauncher(exe, game, pe)
-        val recommendedPreset = AdrenoPresetRouter.recommendPreset(engine, pe, gpuRenderer, localeOverride = exeLocaleHint).let { preset ->
+        val isCrossProcLauncher = !webEntry && isCrossProcessLauncher(exe, game, pe)
+        val recommendedPreset = AdrenoPresetRouter.recommendPreset(
+            engine, pe, gpuRenderer, localeOverride = exeLocaleHint, webProbe = webProbe,
+        ).let { preset ->
             var adjusted = if (isRegistryHelper(exe) || isChromium) preset.copy(renderer = RendererBackend.WINED3D) else preset
             if (isCrossProcLauncher && adjusted.wineRuntime == WineRuntimeMode.WOW64_BOX64) {
                 val note = "检测到 32 位跨进程启动器，优先使用 Proton ARM64EC + FEXCore（未安装时自动回退 Box64）。"
@@ -180,10 +210,11 @@ object GameDirectoryScanner {
         }
         return GameInspectionReport(
             gameDirPath = gameDir.absolutePath,
-            executableName = exe.name,
+            executableName = if (webEntry) exe.relativeTo(game).invariantSeparatorsPath else exe.name,
             pe = pe,
+            webProbe = webProbe,
             engine = engine,
-            hookDlls = HookDllScanner.scanDirectory(exeDir),
+            hookDlls = if (webEntry) emptyList() else HookDllScanner.scanDirectory(exeDir, pe.architecture),
             recommendedPreset = recommendedPreset,
             detectedCoverRelativePath = (findCover(game) ?: (if (exeDir != game) findCover(exeDir) else null))
                 ?.relativeTo(game)?.invariantSeparatorsPath,
@@ -193,7 +224,46 @@ object GameDirectoryScanner {
     }
 
     private fun resolveExecutable(gameDir: File, executableFile: File): File =
-        if (!executableFile.isAbsolute && executableFile.parent == null) File(gameDir, executableFile.path) else executableFile
+        if (executableFile.isAbsolute || executableFile.toPath().startsWith(gameDir.toPath())) executableFile
+        else File(gameDir, executableFile.path)
+
+    private fun isWebEntry(file: File) = file.name.equals("index.html", true) || file.name.equals("app.asar", true)
+
+    private fun probeForEntry(game: File, exe: File, rootEngine: EngineMatch, engine: EngineMatch): WebGameProbeResult {
+        if (isRegistryHelper(exe) || isAuxiliaryName(exe.nameWithoutExtension.key())) return WebGameProbeResult()
+        val root = WebGameDetector.probe(game, rootEngine)
+        if (exe.parentFile == game || root.canRunInNativeWebView || root.requiresWindowsFallback) return root
+        // Keep www/ and resources/app/ inside their enclosing dependency scan.
+        var dir = exe.parentFile
+        if (isWebEntry(exe)) {
+            if (dir.name.equals("www", true)) dir = dir.parentFile
+            if (dir != game && dir.name.equals("app", true)) dir = dir.parentFile
+            if (dir != game && dir.name.equals("resources", true)) dir = dir.parentFile
+        }
+        if (dir == game) return root
+        return WebGameDetector.probe(dir, engine).relativeToGame(dir.relativeTo(game).invariantSeparatorsPath)
+    }
+
+    private fun WebGameProbeResult.asEngine(): EngineMatch? {
+        val (id, title) = when (kind) {
+            WebGameKind.HTML5 -> "html5" to "HTML5"
+            WebGameKind.TYRANO -> "tyrano" to "TyranoScript"
+            WebGameKind.RPG_MAKER_MV -> "rpg-maker-mv" to "RPG Maker MV"
+            WebGameKind.RPG_MAKER_MZ -> "rpg-maker-mz" to "RPG Maker MZ"
+            WebGameKind.ELECTRON_ASAR -> "electron-asar" to "Electron"
+            WebGameKind.NONE -> return null
+        }
+        return EngineMatch(id, title, 100, listOfNotNull(asarRelativePath, entryRelativePath))
+    }
+
+    private fun WebGameProbeResult.relativeToGame(prefix: String): WebGameProbeResult {
+        if (prefix.isEmpty()) return this
+        if (asarRelativePath != null) return copy(asarRelativePath = "$prefix/$asarRelativePath")
+        return copy(
+            entryRelativePath = entryRelativePath?.let { "$prefix/$it" },
+            webRootRelativePath = webRootRelativePath?.let { if (it.isEmpty()) prefix else "$prefix/$it" },
+        )
+    }
 
     private fun scoreExecutable(file: File, root: File, gameName: String): Int {
         val name = file.nameWithoutExtension.key()
@@ -233,6 +303,7 @@ object GameDirectoryScanner {
     private fun String.key() = lowercase(Locale.ROOT)
     private fun isFile(file: File) = Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)
     private fun isDirectory(file: File) = Files.isDirectory(file.toPath(), NOFOLLOW_LINKS)
+    private fun isLaunchDir(dir: File) = dir.nameKey() in LAUNCH_DIRS || GENERIC_SUBDIR_REGEX.matches(dir.name)
     private fun children(dir: File) = dir.listFiles().orEmpty().sortedWith(compareBy({ it.nameKey() }, { it.name }))
     private val AUXILIARY = listOf(
         "unins", "uninstall", "redist", "crashhandler", "crashreport",
@@ -242,6 +313,12 @@ object GameDirectoryScanner {
     )
     private val REGISTRY_TOOLS = listOf("注册表", "註冊表", "regfix", "regrestore", "reg_fix", "reg_restore", "レジストリ")
     private val MENU_HELPERS = setOf("menu", "gamemenu", "launcher_menu")
+    private val LAUNCHER_HINTS = listOf("loader", "launcher", "patch", "inject", "启动器", "補丁", "补丁")
+    private val BINARY_DIRS = setOf("bin", "binaries", "win32", "win64", "x64", "x86")
+    private val LAUNCH_DIRS = BINARY_DIRS + setOf(
+        "chs", "cht", "cn", "jp", "en", "patch", "game", "main", "release", "原版", "本篇", "本体",
+        "汉化版", "漢化版", "中文版", "日文版", "游戏本体", "主程序", "硬盘版", "免安装版",
+    )
     private val GENERIC_SUBDIR_NAMES = setOf(
         "本篇", "本体", "游戏本体", "游戏", "中文版", "汉化版", "日文版", "原版", "硬盘版", "免安装版", "主程序",
         "game", "main", "bin", "binaries", "win", "win32", "win64", "x64", "x86", "pc", "data",

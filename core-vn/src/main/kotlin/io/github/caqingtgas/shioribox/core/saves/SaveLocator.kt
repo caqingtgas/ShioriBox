@@ -11,11 +11,13 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.util.Locale
 
 object SaveLocator {
+    @JvmOverloads
     fun locateSaves(
         gameDir: File,
         winePrefixDriveC: File,
         wineUser: String = "xuser",
-        extraHints: List<String> = emptyList()
+        extraHints: List<String> = emptyList(),
+        webViewDataDir: File? = null,
     ): List<SaveLocationSummary> {
         require(SavePaths.parts(wineUser).size == 1) { "Invalid Wine profile name" }
         val gameRoot = gameDir.canonicalFile.toPath()
@@ -26,12 +28,18 @@ object SaveLocator {
             val profilePaths = linkedMapOf(
                 SaveRootType.APPDATA_ROAMING to listOf("AppData", "Roaming"),
                 SaveRootType.APPDATA_LOCAL to listOf("AppData", "Local"),
+                SaveRootType.APPDATA_LOCALLOW to listOf("AppData", "LocalLow"),
                 SaveRootType.DOCUMENTS to listOf("Documents"),
                 SaveRootType.SAVED_GAMES to listOf("Saved Games")
             )
             for ((type, segments) in profilePaths) casePath(userRoot, segments)?.let { roots[type] = it }
         }
 
+        if (webViewDataDir != null && Files.isDirectory(webViewDataDir.toPath(), NOFOLLOW_LINKS)) {
+            roots[SaveRootType.WEBVIEW_DATA] = webViewDataDir.canonicalFile.toPath()
+        }
+        // Untyped single names are title aliases for profile lookup, never paths under the game.
+        val (aliasHints, paths) = extraHints.mapNotNull(::parseHint).partition { it.type == null && it.parts.size == 1 }
         val aliases = buildSet {
             add(gameDir.name.key())
             for (child in children(gameRoot)) {
@@ -40,17 +48,17 @@ object SaveLocator {
                     val alias = file.nameWithoutExtension.key()
                     if (alias !in GENERIC_EXE && alias.length >= 3) add(alias)
                 }
+                if (file.name.endsWith("_Data", true) && Files.isDirectory(child, NOFOLLOW_LINKS)) {
+                    val name = file.name.dropLast(5).key()
+                    if (name !in GENERIC_EXE && name.length >= 3) add(name)
+                }
             }
-            for (hint in extraHints) {
-                val path = parseHint(hint) ?: continue
-                if (path.parts.size == 1) add(path.parts.single().key())
-            }
+            for (hint in aliasHints) add(hint.parts.single().key())
         }.filter { it.isNotBlank() }.toSet()
-        val hints = extraHints.mapNotNull(::parseHint)
 
         return roots.flatMap { (type, root) ->
             val proposed = linkedSetOf<Path>()
-            for (hint in hints) if (hint.type == null || hint.type == type) {
+            for (hint in paths) if (hint.type == null || hint.type == type) {
                 casePath(root, hint.parts)?.let { proposed.add(it) }
             }
             when (type) {
@@ -65,6 +73,7 @@ object SaveLocator {
                         Files.isRegularFile(path, NOFOLLOW_LINKS) && path.toFile().extension.key() in SAVE_EXTENSIONS
                     }.forEach { proposed.add(it) }
                 }
+                SaveRootType.WEBVIEW_DATA -> proposed.addAll(children(root))
                 else -> scanProfile(root, aliases, proposed)
             }
             val unique = mutableListOf<Path>()
@@ -109,7 +118,7 @@ object SaveLocator {
         try {
             Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                    if (attrs.isRegularFile) {
+                    if (attrs.isRegularFile && !SavePaths.isProtected(SavePaths.relative(root, file))) {
                         files++
                         bytes += attrs.size()
                         modified = maxOf(modified, attrs.lastModifiedTime().toMillis())
@@ -123,7 +132,7 @@ object SaveLocator {
     }
 
     private fun casePath(root: Path, segments: List<String>): Path? = segments.fold(root as Path?) { current, piece ->
-        current?.let(::children)?.firstOrNull { it.fileName.toString().equals(piece, true) }
+        current?.let(::children)?.firstOrNull { it.fileName.toString().key() == piece.key() }
     }
 
     private fun children(dir: Path): List<Path> = try {
@@ -133,7 +142,7 @@ object SaveLocator {
         }
     } catch (_: IOException) { emptyList() }
 
-    private fun String.key() = lowercase(Locale.ROOT)
+    private fun String.key() = SavePaths.portable(this)
     private val REN_PY_SUFFIX = Regex("[-_][0-9]{6,}$")
     private val SAVE_DIR_NAMES = setOf("save", "saves", "savedata", "save_data", "save data", "userdata", "user_data", "saved games")
     private val SAVE_EXTENSIONS = setOf("sav", "save", "rpgsave", "rmmzsave", "rvdata", "rvdata2", "rxdata", "lsd", "ksd", "kdt")

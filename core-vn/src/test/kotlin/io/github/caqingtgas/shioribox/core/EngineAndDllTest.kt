@@ -55,8 +55,8 @@ class EngineAndDllTest {
             "artemis" to listOf("Root.pfs"),
             "bgi" to listOf("data.arc", "sysgrp.arc"),
             "siglus" to listOf("Scene.pck", "Gameexe.dat"),
-            "catsystem2" to listOf("scene.int"),
-            "qlie" to listOf("data0.pack"),
+            "catsystem2" to listOf("cs2conf.dll", "scene.int"),
+            "qlie" to listOf("qlie.exe", "data0.pack"),
             "yu-ris" to listOf("pac/game.ypf"),
             "reallive" to listOf("SEEN.TXT", "Gameexe.ini"),
             "avg32" to listOf("AVG3217.EXE", "SEEN.TXT"),
@@ -142,13 +142,14 @@ class EngineAndDllTest {
             AdrenoPresetRouter.recommendPreset(systemNnnMatch, x86, "Adreno (TM) 740", hotfixRules = null).renderer,
         )
 
-        // 32-bit pure D3D9 / D3DX9 and packed ai6win default to DXVK_SAREK on all Adreno GPUs and WineD3D on Mali;
-        // 32-bit D3D11 stays on DXVK_MODERN on Adreno 7xx/8xx.
+        // Pure 32-bit D3D9 uses Sarek independently of the Vulkan driver selection.
         val d3d9Game = x86.copy(usesDirect3d9 = true, requiresD3dx9 = true)
         assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno (TM) 735").renderer)
         assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno (TM) 830").renderer)
         assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Adreno(TM) 650").renderer)
-        assertEquals(RendererBackend.WINED3D, AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Mali-G715").renderer)
+        val other = AdrenoPresetRouter.recommendPreset(generic, d3d9Game, "Mali-G715")
+        assertEquals(RendererBackend.DXVK_SAREK, other.renderer)
+        assertEquals(VulkanDriverMode.SYSTEM, other.vulkanDriver)
         assertEquals(RendererBackend.DXVK_MODERN, AdrenoPresetRouter.recommendPreset(generic, x86.copy(usesDirect3d11 = true), "Adreno 740").renderer)
         assertEquals(RendererBackend.DXVK_SAREK, AdrenoPresetRouter.recommendPreset(generic, x86.copy(requiresD3dx9 = true), "Adreno 740").renderer)
         assertEquals(
@@ -278,6 +279,64 @@ class EngineAndDllTest {
         File(dirAuxOnly, "helper.dll").writeBytes(ByteArray(16))
         assertFalse(GameDirectoryScanner.isCrossProcessLauncher(smallGdiGame, dirAuxOnly))
         assertFalse(GameDirectoryScanner.isCrossProcessLauncher(configTool, dirAuxOnly))
+    }
+
+    @Test
+    fun weakFileExtensionsDoNotSelectEnginesAlone() {
+        val game = temp.toFile()
+        for (weak in listOf("scene.int", "data.pack", "archive.dat")) {
+            File(game, weak).writeText("data")
+            val result = EngineFingerprinter.identify(game, unknown)
+            assertEquals("generic-win32", result.engineId)
+            assertTrue(result.confidence < 50 && weak in result.matchedSignals)
+        }
+        File(game, "cs2.exe").writeText("data")
+        assertTrue("scene.int" in EngineFingerprinter.identify(game, unknown).matchedSignals)
+    }
+
+    @Test
+    fun scansOnlyTwoLaunchLevelsAndKeepsStableOrder() {
+        val game = temp.toFile()
+        val paths = listOf("原版/Game.exe", "汉化版/Game.exe", "jp/Game.exe", "Disc1/patch/Game.exe", "chs/Game.exe")
+        for (name in paths + listOf("Disc1/chs/bin/Game.exe", "unrelated/Game.exe")) {
+            File(game, name).apply { parentFile.mkdirs(); writeText("fixture") }
+        }
+        assertEquals(paths.sortedBy { it.lowercase() }, GameDirectoryScanner.discoverExecutables(game)
+            .map { it.relativeTo(game).invariantSeparatorsPath })
+    }
+
+    @Test
+    fun rejectsSmallNonLauncherAndSiblingWithKnownArchitectureButInvalidSections() {
+        val game = temp.toFile()
+        val exe = File(game, "story.exe")
+        val sibling = File(game, "game.exe")
+        File(game, "audio.dll").writeText("fixture")
+        exe.writeBytes(buildSyntheticPe32WithImports(listOf("user32.dll")))
+        sibling.writeBytes(buildSyntheticPe32WithImports(listOf("d3d9.dll")))
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(exe, game))
+        exe.writeBytes(buildSyntheticPe32WithImports(listOf("psapi.dll")))
+        assertTrue(GameDirectoryScanner.isCrossProcessLauncher(exe, game))
+        sibling.writeBytes(sibling.readBytes().copyOf(sibling.length().toInt() - 1))
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(exe, game))
+    }
+
+    @Test
+    fun checksProxyArchitectureAndRestrictsSingleDisableModeToManagedHelpers() {
+        val game = temp.toFile()
+        File(game, "version.dll").writeBytes(buildSyntheticPe32WithImports(listOf("user32.dll")))
+        val candidate = HookDllScanner.scanDirectory(game, PeArchitecture.X86_64).single()
+        assertEquals(PeArchitecture.X86_32, candidate.peArchitecture)
+        assertFalse(candidate.safeToAutoOverride)
+        assertTrue(HookDllScanner.scanDirectory(game, PeArchitecture.X86_32).single().safeToAutoOverride)
+        File(game, "winmm.dll").writeText("unknown")
+        assertFalse(HookDllScanner.scanDirectory(game, PeArchitecture.X86_32)
+            .single { it.dllBaseName == "winmm" }.safeToAutoOverride)
+        assertEquals("winedbg.exe=d", HookDllScanner.buildWineDllOverrides(
+            listOf(candidate), extraOverrides = mapOf(
+                "winedbg.exe" to "D", "d3d9" to "d", "kernel32" to "d", "*winedbg.exe" to "d",
+                "fake.exe" to "d", "conhost.exe.dll" to "d",
+            ),
+        ))
     }
 
     private fun buildSyntheticPe32WithImports(imports: List<String>): ByteArray {

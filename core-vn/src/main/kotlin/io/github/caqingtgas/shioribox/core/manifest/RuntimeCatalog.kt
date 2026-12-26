@@ -4,8 +4,28 @@ import io.github.caqingtgas.shioribox.core.rules.HotfixRulesBundle
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesVerifier
 
-/** Pinned runtime catalog: 13 open-source artifacts plus optional on-demand Microsoft DirectX 9.0c direct download (zero bundled proprietary files). */
+/** Pinned downloads. The shared base and either complete Wine stack are required for Windows games. */
 object RuntimeCatalog {
+    val REQUIRED_BASE_IDS: Set<String> = defaultComponents().filter { it.requiredForMvp }.map { it.id }.toSet()
+    val ARM64EC_STACK_IDS: Set<String> = setOf("proton-wine-11.0-7-arm64ec", "fexcore-2605")
+    val WOW64_STACK_IDS: Set<String> = setOf("proton-10.0-4-x86_64", "box64-0.4.4")
+    const val CLEAN_IMAGEFS_FILENAME = "imagefs-clean.tar.zst"
+    const val CLEAN_IMAGEFS_SHA256 = "e8f4bcdbd357cfb4b75c4afbd9d43510ea23c945bf521f45149db7c9af832439"
+
+    fun isWindowsRuntimeReady(installedIds: Set<String>): Boolean =
+        installedIds.containsAll(REQUIRED_BASE_IDS) &&
+            (installedIds.containsAll(ARM64EC_STACK_IDS) || installedIds.containsAll(WOW64_STACK_IDS))
+
+    /** Pass the SHA-256 computed from the actual offline file. Online downloads keep their original pin. */
+    fun matchesOfflineDigest(spec: RuntimeComponentSpec, fileName: String, sha256: String): Boolean {
+        if (spec.type == RuntimeComponentType.DIRECTX9) return false
+        if (spec.id == "bionic-imagefs" && fileName == CLEAN_IMAGEFS_FILENAME) {
+            return spec.expectedSha256 == defaultComponents().first { it.id == "bionic-imagefs" }.expectedSha256 &&
+                sha256.equals(CLEAN_IMAGEFS_SHA256, ignoreCase = true)
+        }
+        return sha256.equals(spec.expectedSha256, ignoreCase = true)
+    }
+
     @JvmOverloads
     fun effectiveComponents(
         hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
@@ -24,17 +44,9 @@ object RuntimeCatalog {
                 continue
             }
             if (existing != null) {
-                val mergedType = override.type ?: existing.type
-                val mergedRequired = if (mergedType == RuntimeComponentType.DIRECTX9) {
-                    false
-                } else {
-                    override.requiredForMvp ?: existing.requiredForMvp
-                }
                 merged[override.id] = existing.copy(
-                    type = mergedType,
                     displayNameZh = override.displayNameZh ?: existing.displayNameZh,
                     version = override.version ?: existing.version,
-                    requiredForMvp = mergedRequired,
                     urls = override.urls ?: existing.urls,
                     expectedSha256 = override.expectedSha256 ?: existing.expectedSha256,
                     approxSizeBytes = override.approxSizeBytes ?: existing.approxSizeBytes,
@@ -87,7 +99,7 @@ object RuntimeCatalog {
                 val tag = if (spec.id in defaultById) "热更覆盖" else "新增组件"
                 appendLine()
                 appendLine("[$tag] ${spec.displayNameZh} (${spec.id}) ${spec.version}")
-                appendLine("  开源许可：${spec.licenseSpdx}")
+                appendLine("  许可：${spec.licenseSpdx}")
                 appendLine("  下载源：${spec.urls.joinToString(" | ")}")
                 appendLine("  SHA-256：${spec.expectedSha256.orEmpty()}")
             }
@@ -99,17 +111,10 @@ object RuntimeCatalog {
         RuntimeComponentSpec(
             "bionic-imagefs", RuntimeComponentType.IMAGEFS, "Bionic 容器底座", "imagefs-v2", true,
             listOf(
-                "https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/main/imagefs.tar.zst.00",
-                "https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/main/imagefs.tar.zst.01",
+                "https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/6a08be6ea2d142c7739707a1aa5bbe1fac2c4c75/imagefs.tar.zst.00",
+                "https://raw.githubusercontent.com/Other-backup/winlator-imagefs-v2/6a08be6ea2d142c7739707a1aa5bbe1fac2c4c75/imagefs.tar.zst.01",
             ),
             "7838756e6a05c91afff68f4bf12aa2780f815877753f8dd354e203e99b9caf8a", 193_425_249L, "LicenseRef-ImageFS-Open-Source-Aggregate", "split-tar-zst"
-        ),
-        RuntimeComponentSpec(
-            "proton-10.0-4-x86_64", RuntimeComponentType.WINE_PROTON, "Proton 10.0-4 x86_64 WoW64", "10.0-4", true,
-            listOf(
-                "https://downloads.gamenative.app/proton-10.0-4-x86_64.wcp",
-            ),
-            "36a21542e053cf035b5d87aeeef4fb27a207a850d49001ea29e74ea41da97a1b", 200_296_768L, "LGPL-2.1-or-later", "wcp"
         ),
         // Upstream Zstandard repackage of the 11.0-7 .wcp.xz, preserving its TAR payload.
         RuntimeComponentSpec(
@@ -132,18 +137,48 @@ object RuntimeCatalog {
             archiveFormat = "tar-zst",
         ),
         RuntimeComponentSpec(
-            "box64-0.4.4", RuntimeComponentType.BOX64, "Box64 0.4.4 Bionic", "0.4.4", true,
+            "proton-10.0-4-x86_64", RuntimeComponentType.WINE_PROTON, "Proton 10.0-4 x86_64 WoW64", "10.0-4", false,
+            listOf(
+                "https://downloads.gamenative.app/proton-10.0-4-x86_64.wcp",
+            ),
+            "36a21542e053cf035b5d87aeeef4fb27a207a850d49001ea29e74ea41da97a1b", 200_296_768L, "LGPL-2.1-or-later", "wcp"
+        ),
+        RuntimeComponentSpec(
+            "box64-0.4.4", RuntimeComponentType.BOX64, "Box64 0.4.4 Bionic", "0.4.4", false,
             listOf(
                 "https://downloads.gamenative.app/box64-0.4.4.wcp",
             ),
             "2114616740833aebe8cf36a8406a3086db973b2fd389a25102f6ff5c4281d653", 3_653_712L, "MIT", "wcp"
         ),
         RuntimeComponentSpec(
-            "noto-sans-cjk", RuntimeComponentType.FONT_CJK, "Noto Sans CJK 全字形字体", "Sans 2.004", true,
-            listOf(
-                "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTC/NotoSansCJK-Regular.ttc",
-            ),
+            "noto-sans-cjk", RuntimeComponentType.FONT_CJK, "Noto Sans CJK", "Sans 2.004", true,
+            listOf("https://raw.githubusercontent.com/notofonts/noto-cjk/165c01b46ea533872e002e0785ff17e44f6d97d8/Sans/OTC/NotoSansCJK-Regular.ttc"),
             "b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a", 19_484_784L, "OFL-1.1", "ttc"
+        ),
+        RuntimeComponentSpec(
+            "noto-serif-cjk", RuntimeComponentType.FONT_CJK, "Noto Serif CJK", "Serif 2.003", true,
+            listOf("https://raw.githubusercontent.com/notofonts/noto-cjk/9b0f1436e455d902de067a2501422e5dc71ad16b/Serif/OTC/NotoSerifCJK-Regular.ttc"),
+            "5d9c31a059600193c9d7968a998bde886ccdc77e934006ad243b41794c496a7d", 26_411_360L, "OFL-1.1", "ttc"
+        ),
+        RuntimeComponentSpec(
+            "biz-ud-gothic", RuntimeComponentType.FONT_CJK, "BIZ UD Gothic", "1.051", true,
+            listOf("https://raw.githubusercontent.com/googlefonts/morisawa-biz-ud-gothic/965d8bbf9bc04dbac008adce48ba801ec09c8ecb/fonts/ttf/BIZUDGothic-Regular.ttf"),
+            "7d2b48d84ef4e65c9f85bcf65fb1fb41c92b134be641fab6a7141d597c9a92b0", 4_667_380L, "OFL-1.1", "ttf"
+        ),
+        RuntimeComponentSpec(
+            "biz-udp-gothic", RuntimeComponentType.FONT_CJK, "BIZ UDP Gothic", "1.051", true,
+            listOf("https://raw.githubusercontent.com/googlefonts/morisawa-biz-ud-gothic/965d8bbf9bc04dbac008adce48ba801ec09c8ecb/fonts/ttf/BIZUDPGothic-Regular.ttf"),
+            "258d7156c165f2ff774b6efee637c22c3b950de0d8a10e501137061bc8085d01", 4_669_688L, "OFL-1.1", "ttf"
+        ),
+        RuntimeComponentSpec(
+            "biz-ud-mincho", RuntimeComponentType.FONT_CJK, "BIZ UD Mincho", "1.06", true,
+            listOf("https://raw.githubusercontent.com/googlefonts/morisawa-biz-ud-mincho/6d243f7e38a37e8fe5c44edda192b380fb43c8f5/fonts/ttf/BIZUDMincho-Regular.ttf"),
+            "468ee6d9b149ca144809e03841bf18740ecf014e055a00da6ecaf1aaf4165af2", 6_153_932L, "OFL-1.1", "ttf"
+        ),
+        RuntimeComponentSpec(
+            "biz-udp-mincho", RuntimeComponentType.FONT_CJK, "BIZ UDP Mincho", "1.06", true,
+            listOf("https://raw.githubusercontent.com/googlefonts/morisawa-biz-ud-mincho/6d243f7e38a37e8fe5c44edda192b380fb43c8f5/fonts/ttf/BIZUDPMincho-Regular.ttf"),
+            "dbcea04578ac1e9d3484525e870ce491bd04361768f4d2ba4b827d96e20f891d", 6_156_444L, "OFL-1.1", "ttf"
         ),
         RuntimeComponentSpec(
             "lavfilters-0.79.2-x86", RuntimeComponentType.LAV_FILTERS, "LAV Filters 0.79.2 x86", "0.79.2", true,
@@ -153,11 +188,9 @@ object RuntimeCatalog {
             "489fa876fd160f7ebaf7f0f3d776bac37e510ca8db1a051ce604eea08b2cebae", 10_900_989L, "GPL-2.0-or-later", "zip"
         ),
         RuntimeComponentSpec(
-            "vulkan-wrapper", RuntimeComponentType.GRAPHICS_WRAPPER, "Adreno Vulkan 桥接层", "cmod-26f65e9", true,
-            listOf(
-                "https://raw.githubusercontent.com/Stredohori/Winlator-CMOD/26f65e9f82cc314a4c1f2656f2c76786c59bf68f/app/src/main/assets/graphics_driver/wrapper.tzst",
-            ),
-            "2005169d30ab7558b0c404ff8a3d781cddfde2f012531e097ccc95c423a706a5", 3_795_109L, "MIT", "tar-zst"
+            "vulkan-wrapper", RuntimeComponentType.GRAPHICS_WRAPPER, "Adreno Vulkan 桥接层", "wrapper-gamenative-20261212", true,
+            listOf("https://downloads.gamenative.app/graphics_driver/wrapper-gamenative-20261212.tzst"),
+            "a6fb9e2948d4133cb603a9138ea2e422a6c462f834ef384a2a4fd2ab571e2557", 1_163_691L, "MIT", "tar-zst"
         ),
         RuntimeComponentSpec(
             "mesa-zink-gl", RuntimeComponentType.GRAPHICS_WRAPPER, "Mesa Zink OpenGL 运行库", "cmod-26f65e9", true,
@@ -174,9 +207,9 @@ object RuntimeCatalog {
             "0b13ab89a64c9918189b1dadd449ef6ed3cb3b7b19cabd96d8adbd95505bb908", 2_688_079L, "MIT", "zip"
         ),
         RuntimeComponentSpec(
-            "dxvk-1.11.1-sarek", RuntimeComponentType.DXVK, "DXVK 1.11.1 Sarek", "1.11.1-sarek", false,
+            "dxvk-1.11.1-sarek", RuntimeComponentType.DXVK, "DXVK 1.11.0 Sarek", "1.11.0-sarek", false,
             listOf(
-                "https://raw.githubusercontent.com/utkarshdalal/GameNative/master/app/src/main/assets/dxwrapper/dxvk-1.11.1-sarek.tzst",
+                "https://raw.githubusercontent.com/utkarshdalal/GameNative/387824d30400261484c32c4266729e0d40fc32fd/app/src/main/assets/dxwrapper/dxvk-1.11.1-sarek.tzst",
             ),
             "ce37f7d779e1f9ec51bc01997a7bedc31ad5e5c16f96c26840f9389f034fe3f2", 3_645_431L, "Zlib", "tar-zst"
         ),
@@ -188,11 +221,9 @@ object RuntimeCatalog {
             "7b23db4e1386b5d9a3ec0d83daa8b06096b758639185c11a673373a5ae478d54", 9_276_868L, "Zlib", "tar-gz"
         ),
         RuntimeComponentSpec(
-            "turnip", RuntimeComponentType.TURNIP, "Mesa Turnip Vulkan 驱动", "26.08.28", false,
-            listOf(
-                "https://github.com/The412Banner/winlator-contents/releases/download/rutabaga-drivers-v1/Rutabaga-26.08.28.zip",
-            ),
-            "1a24b144cec7eef905060599b4e0db34a64c1ecafcfb5e75c6d2f22dca0ab3b7", 3_078_142L, "MIT", "zip"
+            "turnip", RuntimeComponentType.TURNIP, "Mesa Turnip Vulkan 驱动", "26.0.0-R8", false,
+            listOf("https://downloads.gamenative.app/graphics_driver/adrenotools-turnip26.0.0_R8.tzst"),
+            "a79e67a397f94e8e809676c7753580db77b390b7f7631368256af33d0654cd11", 2_618_849L, "MIT", "tar-zst"
         ),
         // Optional user-triggered direct fetch from Microsoft CDN (zero bundling/redistribution in APK or .shioripack).
         RuntimeComponentSpec(

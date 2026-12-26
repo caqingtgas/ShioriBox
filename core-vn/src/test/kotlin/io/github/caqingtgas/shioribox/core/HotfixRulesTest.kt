@@ -8,6 +8,7 @@ import io.github.caqingtgas.shioribox.core.engine.AdrenoPresetRouter
 import io.github.caqingtgas.shioribox.core.engine.EngineFingerprinter
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
+import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
 import io.github.caqingtgas.shioribox.core.model.AdrenoGeneration
 import io.github.caqingtgas.shioribox.core.model.EngineMatch
 import io.github.caqingtgas.shioribox.core.model.GameLocale
@@ -132,36 +133,22 @@ class HotfixRulesTest {
 
         assertTrue(HotfixRulesVerifier.verifySignature(rawBytes, sigB64))
 
-        val valid = HotfixRulesVerifier.parseAndValidate(
-            rawJsonBytes = rawBytes,
-            signatureBase64 = sigB64,
-            appVersionCode = 21,
-        )
-        assertTrue(valid is RulesVerifyResult.Valid, "Expected Valid for v0.3.0 (21) but got $valid")
-        val validV033 = HotfixRulesVerifier.parseAndValidate(
-            rawJsonBytes = rawBytes,
-            signatureBase64 = sigB64,
-            appVersionCode = 24,
-        )
-        assertTrue(validV033 is RulesVerifyResult.Valid, "Expected Valid for v0.3.3 (24) but got $validV033")
-        val parsed = (valid as RulesVerifyResult.Valid).bundle
+        // Preserve the historical signature and version-range fixture without allowing it on the new baseline.
+        assertEquals(2026122602L, HotfixRulesConstants.BUILTIN_RULES_VERSION)
+        for (version in listOf(21, 24, 25)) {
+            assertTrue(HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, version) is RulesVerifyResult.Rejected)
+        }
+        val historical = HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, 24, builtinBaselineVersion = 2026122501L)
+        assertTrue(historical is RulesVerifyResult.Valid)
+        val parsed = (historical as RulesVerifyResult.Valid).bundle
+        assertEquals(2026122601L, parsed.rulesVersion)
         assertEquals(HotfixRulesConstants.SUPPORTED_SCHEMA_VERSION, parsed.schemaVersion)
-        assertTrue(
-            parsed.rulesVersion >= HotfixRulesConstants.BUILTIN_RULES_VERSION,
-            "Expected rulesVersion >= ${HotfixRulesConstants.BUILTIN_RULES_VERSION} but got ${parsed.rulesVersion}",
-        )
         assertEquals(21, parsed.minAppVersionCode)
         assertEquals(24, parsed.maxAppVersionCode)
-
-        // Verify #2026122601 hotfix retired redundant presetRules & legacy DXVK env overrides while keeping diagnostics.
-        assertTrue(parsed.presetRules.isEmpty(), "Expected retired presetRules to be empty")
-        assertTrue(parsed.launchEnvPolicies.isEmpty(), "Expected retired launchEnvPolicies to be empty")
-        val tooNewApp = HotfixRulesVerifier.parseAndValidate(
-            rawJsonBytes = rawBytes,
-            signatureBase64 = sigB64,
-            appVersionCode = 25,
-        )
-        assertTrue(tooNewApp is RulesVerifyResult.Rejected, "Expected v0.4.0+ (25) to reject v0.3.x hotfix")
+        assertTrue(parsed.presetRules.isEmpty())
+        assertTrue(parsed.launchEnvPolicies.isEmpty())
+        assertTrue(HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, 25, builtinBaselineVersion = 2026122501L)
+            is RulesVerifyResult.Rejected)
 
         val systemNnnD3d9Preset = AdrenoPresetRouter.recommendPreset(
             engine = EngineMatch("systemnnn", "SystemNNN", 80, emptyList(), GameLocale.JA_JP, RendererBackend.CNC_DDRAW),
@@ -203,6 +190,7 @@ class HotfixRulesTest {
             rawJsonBytes = rawBytes,
             signatureBase64 = sigB64,
             appVersionCode = 20,
+            builtinBaselineVersion = 2026122501L,
         )
         assertTrue(tooOldApp is RulesVerifyResult.Rejected)
     }
@@ -282,8 +270,8 @@ class HotfixRulesTest {
         assertTrue(HotfixRulesVerifier.isAllowedHotfixEnvMutation("BOX64_MMAP32", "0"))
         assertTrue(HotfixRulesVerifier.isAllowedHotfixEnvMutation("DXVK_HUD", null))
 
-        // D5: WRAPPER_LOG_LEVEL must reject debug and only accept valid tokens or unset.
-        assertTrue(HotfixRulesVerifier.isAllowedHotfixEnvMutation("WRAPPER_LOG_LEVEL", null))
+        // D7: diagnostic logging must retain both info and error.
+        assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("WRAPPER_LOG_LEVEL", null))
         assertTrue(HotfixRulesVerifier.isAllowedHotfixEnvMutation("WRAPPER_LOG_LEVEL", "info,error"))
         assertTrue(HotfixRulesVerifier.isAllowedHotfixEnvMutation("WRAPPER_LOG_LEVEL", "info,error,shader,validation,bcn"))
         assertFalse(HotfixRulesVerifier.isAllowedHotfixEnvMutation("WRAPPER_LOG_LEVEL", "debug"))
@@ -494,9 +482,11 @@ class HotfixRulesTest {
         assertEquals("\"etag-v1\"", loaded.lastEtag)
         assertEquals(1_000L, loaded.lastCheckEpochMs)
         assertNull(loaded.lastErrorZh)
-        assertTrue(File(rulesDir, "active_rules.json").isFile)
-        assertTrue(File(rulesDir, "active_rules.json.sig").isFile)
-        assertTrue(File(rulesDir, "rules_meta.json").isFile)
+        val activeFile = File(rulesDir, "rules_state.json")
+        assertEquals(listOf(activeFile), rulesDir.listFiles()!!.toList())
+        assertEquals(Sha256Verifier.sha256Hex(v1Bytes), loaded.activeDigest)
+        assertTrue(activeFile.readText().contains(Base64.getEncoder().encodeToString(v1Bytes)))
+        assertTrue(activeFile.readText().contains(v1Sig))
 
         // Rejected update must record lastErrorZh without disturbing existing valid active bundle.
         val badRes = store.applyVerifiedBundle(v1Bytes, "bad-signature", etag = "\"etag-bad\"", nowEpochMs = 2_000L)
@@ -514,14 +504,9 @@ class HotfixRulesTest {
         assertEquals(3_000L, after304.lastCheckEpochMs)
         assertNull(after304.lastErrorZh)
 
-        // Upgrading appVersionCode beyond maxAppVersionCode invalidates cached bundle cleanly.
-        val upgradedAppStore = HotfixRulesStore(rulesDir, appVersionCode = 26, publicKeySpkiBase64 = pubB64)
-        assertNull(upgradedAppStore.loadState().activeBundle)
-
-        // Disk tampering must fail verification and fall back to builtin baseline.
-        val activeFile = File(rulesDir, "active_rules.json")
+        // Change only the stored digest to test revalidation of the envelope.
         val originalBytes = activeFile.readBytes()
-        val tamperedBytes = originalBytes.copyOf().also { it[0] = ' '.code.toByte() }
+        val tamperedBytes = activeFile.readText().replace(loaded.activeDigest!!, "f".repeat(64)).toByteArray()
         activeFile.writeBytes(tamperedBytes)
         val afterTamper = store.loadState()
         assertNull(afterTamper.activeBundle)
@@ -545,8 +530,8 @@ class HotfixRulesTest {
         assertEquals(v1Version, quarantined)
         assertFalse(File(rulesDir, "active_rules.json").exists())
         assertFalse(File(rulesDir, "active_rules.json.sig").exists())
-        assertTrue(File(rulesDir, "quarantined_${v1Version}.json").isFile)
-        assertTrue(File(rulesDir, "quarantined_${v1Version}.json.sig").isFile)
+        assertEquals(listOf(activeFile), rulesDir.listFiles()!!.toList())
+        assertFalse(activeFile.readText().contains(v1Sig))
 
         val quarantinedState = store.loadState()
         assertNull(quarantinedState.activeBundle)
@@ -579,6 +564,163 @@ class HotfixRulesTest {
         val resetClearAll = store.resetToBuiltin(clearBlockedVersions = true)
         assertTrue(resetClearAll.blockedVersions.isEmpty())
         assertNull(resetClearAll.quarantinedVersion)
+        val restarted = HotfixRulesStore(rulesDir, 21, pubB64)
+        assertEquals(v2Version, restarted.loadState().disabledThroughVersion)
+        assertTrue(restarted.applyVerifiedBundle(v2Bytes, v2Sig) is RulesVerifyResult.Rejected)
+        val v3 = json.encodeToString(HotfixRulesBundle.serializer(), sampleValidBundle(v2Version + 1)).toByteArray()
+        assertTrue(restarted.applyVerifiedBundle(v3, signP256Base64(v3, keyPair)) is RulesVerifyResult.Valid)
+    }
+
+    @Test
+    fun restrictsEnvironmentPoliciesByArchitectureVersionAndDiagnosticLevel() {
+        val policy = HotfixLaunchEnvPolicy(
+            policyId = "sample", setEnv = mapOf("DXVK_HUD" to "fps"),
+            peArchitectures = listOf(PeArchitecture.X86_32), minAppVersionCode = 25, maxAppVersionCode = 26,
+        )
+        fun validate(candidate: HotfixLaunchEnvPolicy) = HotfixRulesVerifier.validateBundleSemantics(
+            sampleValidBundle(2026122603L).copy(launchEnvPolicies = listOf(candidate)), 25,
+        )
+        assertNull(validate(policy))
+        assertTrue(policy.matchesTarget(PeArchitecture.X86_32, 25))
+        assertTrue(policy.matchesTarget(PeArchitecture.X86_32, 26))
+        assertFalse(policy.matchesTarget(PeArchitecture.X86_32, 24))
+        assertFalse(policy.matchesTarget(PeArchitecture.X86_32, 27))
+        assertFalse(policy.matchesTarget(PeArchitecture.X86_64, 25))
+        assertTrue(HotfixLaunchEnvPolicy("any").matchesTarget(PeArchitecture.UNKNOWN, 30))
+        assertNotNull(validate(policy.copy(unsetEnv = listOf("DXVK_HUD"))))
+        assertNotNull(validate(policy.copy(minAppVersionCode = 0)))
+        assertNotNull(validate(policy.copy(maxAppVersionCode = 24)))
+        for (key in listOf("WRAPPER_LOG_LEVEL", "WRAPPER_LOG_FILE")) {
+            assertNotNull(validate(policy.copy(unsetEnv = listOf(key))))
+            assertNotNull(validate(policy.copy(setEnv = mapOf(key to ""))))
+        }
+        assertNotNull(validate(policy.copy(setEnv = mapOf("WRAPPER_LOG_FILE" to "other.log"))))
+        assertNotNull(validate(policy.copy(setEnv = mapOf("WRAPPER_LOG_LEVEL" to "error"))))
+        assertNull(validate(policy.copy(setEnv = mapOf("WRAPPER_LOG_LEVEL" to "info,error,validation"))))
+    }
+
+    @Test
+    fun catalogOverrideRequiresTrustedHostAndPreservesBuiltInComponentIdentity() {
+        val base = sampleValidBundle(2026122603L)
+        fun validate(change: HotfixRuntimeComponentOverride) = HotfixRulesVerifier.validateBundleSemantics(
+            base.copy(runtimeCatalogOverrides = listOf(change)), 25,
+        )
+        val dxvk = HotfixRuntimeComponentOverride("dxvk-2.4.1")
+        for (host in listOf("github.com", "raw.githubusercontent.com", "objects.githubusercontent.com", "downloads.gamenative.app")) {
+            assertNull(validate(dxvk.copy(urls = listOf("https://$host/project/release.tar.gz"))))
+        }
+        for (host in listOf("github.com.example.org", "example.org", "github.com:8443", "github.com@example.org",
+            "example.org@github.com", "download.microsoft.com")) {
+            assertNotNull(validate(dxvk.copy(urls = listOf("https://$host/artifact"))))
+        }
+        assertNotNull(validate(dxvk.copy(requiredForMvp = true)))
+        assertNotNull(validate(dxvk.copy(type = RuntimeComponentType.FEXCORE)))
+        assertNotNull(validate(dxvk.copy(licenseSpdx = "Proprietary")))
+        assertNotNull(validate(HotfixRuntimeComponentOverride("noto-sans-cjk", requiredForMvp = false)))
+        assertNotNull(validate(HotfixRuntimeComponentOverride("directx9-jun2010", licenseSpdx = "MIT")))
+        assertNotNull(validate(HotfixRuntimeComponentOverride("directx9-jun2010", archiveFormat = "zip")))
+        assertEquals(RuntimeCatalog.defaultComponents(), RuntimeCatalog.effectiveComponents(
+            base.copy(runtimeCatalogOverrides = listOf(dxvk.copy(type = RuntimeComponentType.BOX64))),
+        ))
+    }
+
+    @Test
+    fun signedLegacyPairMigratesOnceAndUpgradeRetiresEvenAnOtherwiseCompatibleRule() {
+        val keyPair = generateP256KeyPair()
+        val pub = spkiBase64(keyPair)
+        val dir = temp.toFile()
+        val version = HotfixRulesConstants.BUILTIN_RULES_VERSION + 10L
+        val legacy = sampleValidBundle(version)
+        val raw = json.encodeToString(HotfixRulesBundle.serializer(), legacy).toByteArray()
+        val sig = signP256Base64(raw, keyPair)
+        fun legacyFiles() {
+            File(dir, "active_rules.json").writeBytes(raw)
+            File(dir, "active_rules.json.sig").writeText(sig)
+            File(dir, "rules_meta.json").writeText("""{"lastEtag":"tag","lastCheckEpochMs":321}""")
+        }
+        legacyFiles()
+        val store = HotfixRulesStore(dir, 25, pub)
+        val state = store.loadState()
+        assertEquals(legacy, state.activeBundle)
+        assertEquals(25, state.lastAppVersionCode)
+        assertEquals("tag", state.lastEtag)
+        assertEquals(321L, state.lastCheckEpochMs)
+        assertEquals(listOf("rules_state.json"), dir.list()!!.toList())
+        val changed = json.encodeToString(HotfixRulesBundle.serializer(), legacy.copy(notesZh = "变更")).toByteArray()
+        assertTrue(store.applyVerifiedBundle(changed, signP256Base64(changed, keyPair)) is RulesVerifyResult.Rejected)
+        assertEquals(legacy, store.loadState().activeBundle)
+        val upgraded = HotfixRulesStore(dir, 26, pub)
+        val retired = upgraded.loadState()
+        assertNull(retired.activeBundle)
+        assertNull(retired.activeDigest)
+        assertNull(retired.lastEtag)
+        assertEquals(version, retired.retiredThroughVersion)
+        assertEquals(26, retired.lastAppVersionCode)
+        legacyFiles()
+        val restarted = HotfixRulesStore(dir, 26, pub)
+        assertNull(restarted.loadState().activeBundle)
+        assertTrue(restarted.applyVerifiedBundle(raw, sig) is RulesVerifyResult.Rejected)
+        val newer = json.encodeToString(HotfixRulesBundle.serializer(), sampleValidBundle(version + 1)).toByteArray()
+        assertTrue(restarted.applyVerifiedBundle(newer, signP256Base64(newer, keyPair)) is RulesVerifyResult.Valid)
+    }
+
+    @Test
+    fun bothActivationPathsFilterPolicyVersionsButKeepTheOriginalSignedPayload() {
+        val pair = generateP256KeyPair()
+        val policies = listOf(
+            HotfixLaunchEnvPolicy("past", maxAppVersionCode = 24),
+            HotfixLaunchEnvPolicy("current", minAppVersionCode = 25, maxAppVersionCode = 25,
+                peArchitectures = listOf(PeArchitecture.X86_64)),
+            HotfixLaunchEnvPolicy("future", minAppVersionCode = 26),
+        )
+        val bundle = sampleValidBundle(2026122605L).copy(launchEnvPolicies = policies)
+        val raw = json.encodeToString(HotfixRulesBundle.serializer(), bundle).toByteArray()
+        val dir = temp.toFile()
+        val store = HotfixRulesStore(dir, 25, spkiBase64(pair))
+        val result = store.applyVerifiedBundle(raw, signP256Base64(raw, pair)) as RulesVerifyResult.Valid
+        assertEquals(listOf(policies[1]), result.bundle.launchEnvPolicies)
+        assertEquals(result.bundle, store.loadState().activeBundle)
+        assertEquals(Sha256Verifier.sha256Hex(raw), store.loadState().activeDigest)
+        assertTrue(File(dir, "rules_state.json").readText().contains(Base64.getEncoder().encodeToString(raw)))
+    }
+
+    @Test
+    fun corruptEnvelopeDoesNotReactivateStalePairAndRejectsReplacementSignature() {
+        val pair = generateP256KeyPair()
+        val dir = temp.toFile()
+        val store = HotfixRulesStore(dir, 25, spkiBase64(pair))
+        val raw = json.encodeToString(HotfixRulesBundle.serializer(), sampleValidBundle(2026122605L)).toByteArray()
+        val signature = signP256Base64(raw, pair)
+        val state = File(dir, "rules_state.json")
+        state.writeText("{")
+        File(dir, "active_rules.json").writeBytes(raw)
+        File(dir, "active_rules.json.sig").writeText(signature)
+        val damaged = store.loadState()
+        assertNull(damaged.activeBundle)
+        assertNotNull(damaged.lastErrorZh)
+        assertTrue(store.applyVerifiedBundle(raw, signature) is RulesVerifyResult.Valid)
+        state.writeText(state.readText().replace(signature, signP256Base64(raw, generateP256KeyPair())))
+        val tampered = store.loadState()
+        assertNull(tampered.activeBundle)
+        assertNotNull(tampered.lastErrorZh)
+        assertNull(store.loadState().activeBundle)
+    }
+
+    @Test
+    fun belowBaselineLegacyAndIncompletePairCannotBecomeActive() {
+        val dir = temp.toFile()
+        val fixture = locateRepositoryRulesV1Dir()
+        File(fixture, "rules-bundle.json").copyTo(File(dir, "active_rules.json"))
+        File(fixture, "rules-bundle.json.sig").copyTo(File(dir, "active_rules.json.sig"))
+        val retired = HotfixRulesStore(dir, 25).loadState()
+        assertNull(retired.activeBundle)
+        assertEquals(2026122601L, retired.retiredThroughVersion)
+        assertEquals(listOf("rules_state.json"), dir.list()!!.toList())
+        val incomplete = File(dir, "partial").apply { mkdirs() }
+        File(fixture, "rules-bundle.json").copyTo(File(incomplete, "active_rules.json"))
+        val missing = HotfixRulesStore(incomplete, 25).loadState()
+        assertNull(missing.activeBundle)
+        assertNotNull(missing.lastErrorZh)
     }
 
     @Test
@@ -646,7 +788,7 @@ class HotfixRulesTest {
                 HotfixRuntimeComponentOverride(
                     id = "dxvk-2.4.1",
                     version = "2.4.2-hotfix",
-                    urls = listOf("https://example.org/dxvk-2.4.2-hotfix.tar.gz"),
+                    urls = listOf("https://downloads.gamenative.app/dxvk-2.4.2-hotfix.tar.gz"),
                     expectedSha256 = overrideSha,
                 ),
                 HotfixRuntimeComponentOverride(
@@ -655,7 +797,7 @@ class HotfixRulesTest {
                     displayNameZh = "示例 DX12 转译层",
                     version = "2.13",
                     requiredForMvp = false,
-                    urls = listOf("https://example.org/vkd3d-sample.tar.zst"),
+                    urls = listOf("https://objects.githubusercontent.com/vkd3d-sample.tar.zst"),
                     expectedSha256 = newCompSha,
                     approxSizeBytes = 4_096_000L,
                     licenseSpdx = "LGPL-2.1-or-later",
@@ -723,7 +865,7 @@ class HotfixRulesTest {
         assertNull(HotfixRulesVerifier.validateBundleSemantics(bundle, appVersionCode = 21))
 
         // Baseline checks before activating hotfix rules.
-        assertEquals(14, RuntimeCatalog.effectiveComponents().size)
+        assertEquals(19, RuntimeCatalog.effectiveComponents().size)
         assertEquals("", RuntimeCatalog.buildHotfixNoticesAppendix())
 
         val gameDir = temp.resolve("hotfix-game").toFile().apply { mkdirs() }
@@ -738,11 +880,11 @@ class HotfixRulesTest {
 
         // 1. RuntimeCatalog: existing component overridden + new component appended + notices appendix generated.
         val effectiveCatalog = RuntimeCatalog.effectiveComponents()
-        assertEquals(15, effectiveCatalog.size)
+        assertEquals(20, effectiveCatalog.size)
         val overriddenDxvk = effectiveCatalog.single { it.id == "dxvk-2.4.1" }
         assertEquals("2.4.2-hotfix", overriddenDxvk.version)
         assertEquals(overrideSha, overriddenDxvk.expectedSha256)
-        assertEquals(listOf("https://example.org/dxvk-2.4.2-hotfix.tar.gz"), overriddenDxvk.urls)
+        assertEquals(listOf("https://downloads.gamenative.app/dxvk-2.4.2-hotfix.tar.gz"), overriddenDxvk.urls)
         assertEquals("Zlib", overriddenDxvk.licenseSpdx) // Unspecified fields stay preserved.
         val addedComp = effectiveCatalog.single { it.id == "vkd3d-proton-sample" }
         assertEquals("示例 DX12 转译层", addedComp.displayNameZh)
@@ -818,7 +960,7 @@ class HotfixRulesTest {
 
         // Clear hotfix rules and confirm all 5 modules revert cleanly to builtin baselines.
         HotfixRulesHolder.update(null)
-        assertEquals(14, RuntimeCatalog.effectiveComponents().size)
+        assertEquals(19, RuntimeCatalog.effectiveComponents().size)
         assertEquals("", RuntimeCatalog.buildHotfixNoticesAppendix())
         assertEquals("generic-win32", EngineFingerprinter.identify(gameDir, PeInspectionResult(true)).engineId)
         assertFalse(EngineFingerprinter.isChromiumBasedEngine("custom-webview-engine", gameDir))
