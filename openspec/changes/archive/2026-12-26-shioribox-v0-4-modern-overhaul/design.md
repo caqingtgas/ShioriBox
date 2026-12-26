@@ -1,7 +1,7 @@
 # Design: ShioriBox v0.4.0 现代隔离架构、双轨运行与硬件零拷贝重构
 
 ## Context
-详见 [proposal.md](proposal.md)、[意图与产品蓝图.md](../../../docs/意图与产品蓝图.md)（`intent-v0.4-overhaul`）、[ADR-003](../../../docs/ADR-003-现代隔离架构与双轨运行重构.md) 与 [MODULE-CONTRACTS.md](../../../docs/MODULE-CONTRACTS.md)（`contract-v4.0`）。
+详见 [proposal.md](proposal.md)、[意图与产品蓝图.md](../../../../docs/意图与产品蓝图.md)（`intent-v0.4-overhaul`）、[ADR-003](../../../../docs/ADR-003-现代隔离架构与双轨运行重构.md) 与 [MODULE-CONTRACTS.md](../../../../docs/MODULE-CONTRACTS.md)（`contract-v4.0`）。
 
 项目保持 `:core-vn`（纯 JVM 零 Android 依赖）+ `:core-runtime`（Android Library + NDK）+ `:app`（Compose + Room v4，`minSdk = 26`，`targetSdk = 28`，`arm64-v8a`）三模块分层，不引入新 Gradle 模块或重型 DI 框架。本设计面向 `v0.4.0`（`versionCode = 25`）一次性合龙重构，不背 `v0.3.3` 单共享容器历史迁移包袱，保留 Room `v3 → v4` 既有书架与游玩统计无损升级。
 

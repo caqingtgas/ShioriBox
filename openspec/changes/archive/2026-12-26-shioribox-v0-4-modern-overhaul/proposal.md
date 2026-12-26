@@ -3,7 +3,7 @@
 ## Why
 经过全栈只读大审查（反汇编、53 份实机诊断包与正式 APK 字节码体检），`v0.3.3` 在单共享容器地基上连续叠补丁已暴露出五类无法靠小修补根治的结构性病灶：1）Proton 10 x86_64 与 Proton 11 ARM64EC 混用单一 `default/.wine` 导致注册表、驱动与 `locale.nls` 跨架构串扰；2）上游 `bionic-imagefs` 暗藏 18 个不可再分发微软版权字体（49.59 MiB，OS/2 `fsType=8`），且单一比例 `Noto Sans CJK` 垂直度量与 Windows 经典等宽/明朝字族失配诱发对话截断与标题栏空白；3）旧版 Vulkan Wrapper 存在 4 处显存映射缺陷、Turnip HAL 驱动未接通、XServer 全局锁内逐帧 CPU 拷贝 AHB 阻塞事件循环，致使复杂场景掉帧卡顿；4）10.9 MB `LAVFilters` 未注册生效、`videoSafeMode` 误禁 `mfplat` 引发崩溃/自旋，双指回看反向、高速空间同大小同时间戳漏回写、热更 `#2026122502` 跨版反噬；5）网页内核作品错走重型 Windows 转译、核心编排文件膨胀至近 3,000 行（ART 编译期吃 15 MB 堆）、手机 360dp 书架坍塌为单列且缺乏双端深浅双色真图验收门禁。
 
-本变更依据用户通过 `/grill-me` 拍板冻结的 **`intent-v0.4-overhaul`**、[ADR-003](../../../docs/ADR-003-现代隔离架构与双轨运行重构.md) 与 `contract-v4.0`（[MODULE-CONTRACTS.md](../../../docs/MODULE-CONTRACTS.md)），面向 **`v0.4.0`（`versionCode = 25`）** 一次性合龙完成现代架构大重构，不背 `v0.3.3` 单共享容器历史迁移包袱，实现“高上限性能 + 100% 开源合规 + 零黑话双端极致易用”。
+本变更依据用户通过 `/grill-me` 拍板冻结的 **`intent-v0.4-overhaul`**、[ADR-003](../../../../docs/ADR-003-现代隔离架构与双轨运行重构.md) 与 `contract-v4.0`（[MODULE-CONTRACTS.md](../../../../docs/MODULE-CONTRACTS.md)），面向 **`v0.4.0`（`versionCode = 25`）** 一次性合龙完成现代架构大重构，不背 `v0.3.3` 单共享容器历史迁移包袱，实现“高上限性能 + 100% 开源合规 + 零黑话双端极致易用”。
 
 ## What Changes
 - **双架构干净模板 + 按作品轻隔离 Prefix + 双引擎按需补装（`:core-runtime`）**：

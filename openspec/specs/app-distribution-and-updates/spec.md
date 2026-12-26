@@ -32,9 +32,13 @@
 - **THEN** 应用不发起任何更新或规则清单网络请求，仅在用户主动点击「立即检查」时按需请求
 
 ### Requirement: 应用内 APK 全链校验与系统原生安装器更新
-用户确认下载新版 APK 后，系统 MUST 提供实时进度与合作式取消能力；下载完成后 MUST 依次校验清单声明的 64 位 SHA-256，并通过 `PackageManager.getPackageArchiveInfo` 预检包名为 `io.github.caqingtgas.shioribox`、`versionCode` 严格递增且签名证书 SHA-256 指纹与当前已安装应用一致；校验通过后经 `FileProvider` 与 `ACTION_VIEW`（声明 `REQUEST_INSTALL_PACKAGES`）唤起系统原生安装器，MUST NOT 引入 Shizuku、Root 或静默后台安装。
+`AppUpdateChecker` MUST 默认强制校验发布清单 `release-manifest.json` 的 ECDSA P-256 签名（`requireSignature = true`），并缓存原始清单字节、签名与 `ETag`；用户下载新版 APK 时提供实时进度、独立下载代次与合作式取消，落地后依次校验 64 位 SHA-256 及 `PackageManager.getPackageArchiveInfo`（包名、递增 `versionCode`、签名证书指纹一致），任一失败立即清理坏缓存，校验通过后经 `FileProvider` + `ACTION_VIEW` 唤起系统原生安装器（零 Shizuku）。
 
-> 验真状态：`v0.3.0 → v0.3.1 → v0.3.2 → v0.3.3` 手机真机连续一键覆盖升级已验证通过；下载中途取消与校验失败阻断的真机边界及应用更新强制清单签名校验归入 `v0.4.0` 补齐与补验。
+> 验真状态：`v0.3.0 → v0.3.3` 手机一键覆盖升级已验真；`v0.4.0` 强制清单验签、坏缓存清理已通过单元测试，物理手机升级 `v0.4.0` 及下载取消/失败阻断边界待真机补验。
+
+#### Scenario: 发布清单缺少合法 ECDSA P-256 签名时拒绝更新提示
+- **WHEN** `AppUpdateChecker` 获取到无 `.sig` 或签名校验失败的 `release-manifest.json`
+- **THEN** 更新检查器拒绝采信该清单、不展示更新弹窗并保留当前稳定状态
 
 #### Scenario: 校验通过后移交系统原生包安装器
 - **WHEN** 用户点击下载正式版更新且 APK 通过 SHA-256、包名、递增 `versionCode` 与签名指纹四重校验
@@ -45,13 +49,21 @@
 - **THEN** 系统立即删除该临时 APK 文件、阻断安装唤起并向用户展示明确中文校验失败提示
 
 ### Requirement: 云端纯声明式兼容规则热更与 ECDSA P-256 验签
-云端兼容规则热更 MUST 仅下发纯文本声明式配置（引擎指纹、Adreno/渲染与 `ddraw.ini` 参数、`CrashDoctorEngine` 规则及 `RuntimeCatalog` 公开白名单元数据），严禁下发 `.so`/`.dex`/`.jar`/`.dll`/`.exe`/脚本或专有二进制；客户端 MUST 使用内嵌只读公钥执行 ECDSA P-256（`SHA256withECDSA`，兼容 `minSdk = 26`）验签，并通过 Schema 与应用版本区间校验后原子切换生效，且 MUST NOT 静默覆写用户手改的单游戏配置。
+云端热更 MUST 仅下发纯文本声明式配置（严禁二进制、脚本或专有镜像），客户端内嵌公钥执行 ECDSA P-256 验签与防反噬门禁：`BUILTIN_RULES_VERSION` 升至 `2026122602L` 自动淘汰旧缓存；策略支持规则级版本区间与 `peArchitectures` 过滤；强制非 `DIRECTX9` 开源组件公开受信任主机白名单（`DIRECTX9` 仅限 `download.microsoft.com`）、拦截同策略冲突键并保护 D7 诊断键；单文件原子持久化且不覆写用户手改配置。
 
-> 验真状态：ECDSA P-256 验签与热更拉取生效已于手机真机 `#2026122502` 及 `#2026122601` 验真；非 `DIRECTX9` 开源组件公开受信任主机白名单硬校验与规则级版本区间归入 `v0.4.0` 补齐。
+> 验真状态：验签、主机白名单、冲突检查与自动退场均已通过单测；手机升级自动淘汰与坏包熔断待真机补验。
 
 #### Scenario: 合法签名且版本匹配的声明式规则包原子生效
-- **WHEN** 客户端拉取到新版云端规则包且通过 ECDSA P-256 验签、Schema 校验与当前应用 `versionCode` 区间匹配
-- **THEN** 规则包经临时文件校验后原子切换为生效热更层，不覆写用户已手动调整的单游戏参数
+- **WHEN** 客户端拉取到新版云端规则包且通过 ECDSA P-256 验签、主机白名单、冲突检查与版本/架构区间匹配
+- **THEN** 规则包经单文件原子落盘切换为生效热更层，不覆写用户已手动调整的单游戏参数
+
+#### Scenario: 非白名单开源组件 URL 或同策略冲突键被直接拒收
+- **WHEN** 规则包包含指向 `https://example.org/foo.tar.zst` 的开源组件覆盖，或同一 `launchEnvPolicy` 的 `setEnv` 与 `unsetEnv` 出现同名键，或试图清空 `WRAPPER_LOG_LEVEL`
+- **THEN** `HotfixRulesVerifier` 拒绝加载该规则包并维持现有稳定配置或内置基线不变
+
+#### Scenario: 新本体升级后自动淘汰旧热更且支持规则级版本与架构过滤
+- **WHEN** `v0.4.0`（`BUILTIN_RULES_VERSION = 2026122602L`）冷启动时磁盘遗留 `#2026122601` 旧缓存，或新规则包中某策略声明 `peArchitectures = [X86_32]` 且 `maxAppVersionCode = 25`
+- **THEN** 旧缓存被自动淘汰回归新内置基线；新规则仅在匹配 PE32 与版本区间内生效
 
 #### Scenario: 伪造签名、格式损坏或含非白名单载荷的规则包被拒绝
 - **WHEN** 规则包签名校验失败、JSON 结构非法或声明超出当前应用兼容范围
