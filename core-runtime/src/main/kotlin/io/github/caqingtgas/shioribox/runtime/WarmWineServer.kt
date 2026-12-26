@@ -34,6 +34,10 @@ internal data class WarmServerSignature(
     val cdRomDirPath: String?,
     val rendererRegistryPatches: List<WineRegistryEntry> = emptyList(),
     val runtimeRevision: List<String> = emptyList(),
+    val prefixPath: String = "",
+    val videoSafeMode: Boolean = false,
+    val lavRevision: String = "",
+    val fontRevision: String = "",
 ) {
     fun canReuse(previous: WarmServerSignature?, serverAlive: Boolean): Boolean = serverAlive && this == previous
 
@@ -47,6 +51,10 @@ internal data class WarmServerSignature(
         if (cdRomDirPath != previous.cdRomDirPath) add("cdRomDirPath")
         if (rendererRegistryPatches != previous.rendererRegistryPatches) add("rendererRegistryPatches")
         if (runtimeRevision != previous.runtimeRevision) add("runtimeRevision")
+        if (prefixPath != previous.prefixPath) add("prefixPath")
+        if (videoSafeMode != previous.videoSafeMode) add("videoSafeMode")
+        if (lavRevision != previous.lavRevision) add("lavRevision")
+        if (fontRevision != previous.fontRevision) add("fontRevision")
     }
 }
 
@@ -60,7 +68,37 @@ internal data class WineContainer(
     val tmpDir = File(imageFsRoot, "usr/tmp")
     val wineBin = File(wineRoot, "bin/wine")
     val wineServerBin = File(wineRoot, "bin/wineserver")
-    val box64Bin = File(imageFsRoot, "usr/bin/box64")
+    val box64Bin = File(imageFsRoot.parentFile, "runtimes/box64/box64")
+
+    fun baseEnvironment(): MutableMap<String, String> {
+        val env = linkedMapOf<String, String>()
+        env["HOME"] = prefixRoot.absolutePath
+        env["USER"] = "xuser"
+        env["WINEPREFIX"] = winePrefix.absolutePath
+        env["WINEARCH"] = "win64"
+        env["WINEESYNC"] = "1"
+        env["WINELOADER"] = wineBin.absolutePath
+        env["WINESERVER"] = File(wineRoot, "bin/wineserver").absolutePath
+        val wineNativeLibDir = if (useArm64Ec) "aarch64-windows" else "x86_64-windows"
+        val wineUnixLibDir = if (useArm64Ec) "aarch64-unix" else "x86_64-unix"
+        env["WINEDLLPATH"] = listOf(
+            File(wineRoot, "lib/wine/$wineNativeLibDir").absolutePath,
+            File(wineRoot, "lib/wine/i386-windows").absolutePath,
+            File(wineRoot, "lib/wine/$wineUnixLibDir").absolutePath,
+        ).joinToString(":")
+
+        env["TMPDIR"] = File(imageFsRoot, "usr/tmp").apply { mkdirs() }.absolutePath
+        env["PREFIX"] = File(imageFsRoot, "usr").absolutePath
+        env["DISPLAY"] = ":0"
+        env["PATH"] = "${File(wineRoot, "bin").absolutePath}:${File(imageFsRoot, "usr/bin").absolutePath}:/system/bin"
+        if (!useArm64Ec) env["PATH"] = "${box64Bin.parent}:${env["PATH"]}"
+        env["LD_LIBRARY_PATH"] = "${File(imageFsRoot, "usr/lib").absolutePath}:/system/lib64"
+        env["XDG_DATA_DIRS"] = File(imageFsRoot, "usr/share").absolutePath
+        env["XDG_CONFIG_DIRS"] = File(imageFsRoot, "usr/etc/xdg").absolutePath
+        env["FONTCONFIG_PATH"] = File(imageFsRoot, "usr/etc/fonts").absolutePath
+        env["FONTCONFIG_FILE"] = File(imageFsRoot, "usr/etc/fonts/fonts.conf").absolutePath
+        return env
+    }
 
     fun serverCommand(option: String): List<String> =
         (if (useArm64Ec) emptyList() else listOf(box64Bin.absolutePath)) + wineServerBin.absolutePath + option
@@ -68,10 +106,15 @@ internal data class WineContainer(
 
 internal data class WineProcessIdentity(val pid: Int, val startTicks: Long)
 
-internal enum class WineStopState { STOPPED, RUNNING, UNCONFIRMED }
+internal enum class WineStopState { STOPPED, RUNNING, UNCONFIRMED, FORCED }
+
+internal data class WineClientObservation(
+    val game: WineStopState,
+    val body: WineStopState,
+)
 
 internal class WineProcessScope(
-    private val container: WineContainer,
+    val container: WineContainer,
     private val sessionStartTicks: Long? = null,
     private val proc: File = File("/proc"),
     private val myPid: Int = AndroidProcess.myPid(),
@@ -84,6 +127,7 @@ internal class WineProcessScope(
         val isServer: Boolean,
         val isCoreHeadless: Boolean,
         val isGameClient: Boolean,
+        val exeName: String?,
     )
 
     private data class Snapshot(val processes: List<WineProcess>, val complete: Boolean) {
@@ -96,21 +140,43 @@ internal class WineProcessScope(
 
     private val known = ConcurrentHashMap<Int, WineProcess>()
     private val prefixPaths = container.winePrefix.pathSpellings()
-    private val runtimePaths = container.imageFsRoot.pathSpellings() + container.wineRoot.pathSpellings()
+    private val runtimePaths = container.imageFsRoot.pathSpellings() + container.wineRoot.pathSpellings() +
+        container.box64Bin.parentFile!!.pathSpellings()
     private val trustedSystemPaths = listOf("c:\\windows\\system32\\", "c:\\windows\\syswow64\\")
-    private val headless = setOf("services.exe", "winedevice.exe", "rpcss.exe", "plugplay.exe", "mountmgr.exe", "nsi.exe", "svchost.exe")
-    private val sessionHelpers = headless + setOf("explorer.exe", "wineboot.exe", "start.exe", "wineconsole.exe")
+    private val headless = setOf("services.exe", "explorer.exe", "winedevice.exe", "rpcss.exe", "plugplay.exe", "mountmgr.exe", "nsi.exe", "svchost.exe")
+    private val sessionHelpers = headless + setOf("wineboot.exe", "start.exe", "wineconsole.exe",
+        "conhost.exe", "winedbg.exe", "winemenubuilder.exe", "regsvr32.exe")
     private val servers = setOf("wineserver", "wineserver32", "wineserver64")
     private val loaders = setOf("box64", "wine", "wine64", "wine-preloader", "wine64-preloader")
 
     fun findServer(): WineProcessIdentity? = snapshot().processes.firstOrNull(WineProcess::isServer)?.identity
 
-    fun gameClientState(gameExecutable: File): WineStopState =
-        snapshot(gameExecutable.name.lowercase(Locale.ROOT)).stateOf(WineProcess::isGameClient)
+    fun observeClients(launcher: File): WineClientObservation {
+        val name = launcher.name.lowercase(Locale.ROOT)
+        val current = snapshot(name)
+        return WineClientObservation(
+            current.stateOf(WineProcess::isGameClient),
+            current.stateOf { it.isGameClient && it.exeName != name },
+        )
+    }
+
+    fun gameClientState(gameExecutable: File) = observeClients(gameExecutable).game
+
+    fun gameBodyState(launcher: File) = observeClients(launcher).body
+
+    fun activitySummary(): String {
+        val snap = snapshot()
+        val procs = snap.processes
+        return "processes=${procs.size} games=${procs.count { it.isGameClient }} " +
+            "services=${procs.count { it.isCoreHeadless }} servers=${procs.count { it.isServer }} complete=${snap.complete}"
+    }
 
     fun stopClients(gameExecutable: File, logsDir: File): Boolean {
         val gameName = gameExecutable.name.lowercase(Locale.ROOT)
-        val matches: (WineProcess) -> Boolean = { !it.isServer && !it.isCoreHeadless }
+        // A bare service name on ARM64EC is ambiguous in /proc. Keep it alive too.
+        val matches: (WineProcess) -> Boolean = {
+            !it.isServer && !it.isCoreHeadless && (it.isGameClient || it.exeName !in headless)
+        }
         var stopped = 0
         repeat(2) {
             val observed = snapshot(gameName)
@@ -129,14 +195,18 @@ internal class WineProcessScope(
         return snapshot(gameName).stateOf(matches) == WineStopState.STOPPED
     }
 
-    fun stopAll(logsDir: File, alternates: List<WineContainer> = emptyList()): WineStopState {
+    fun stopAll(
+        logsDir: File,
+        alternates: List<WineContainer> = emptyList(),
+        requestFlush: Boolean = false,
+    ): WineStopState {
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(4_000)
         val candidates = (listOf(container) + alternates).distinct()
         val before = snapshot()
         val beforeLocks = lockState(candidates)
         // A cold/missing prefix needs no knock on wineserver. If locks/inspection are unknown,
         // a command exit status alone can never turn that into a successful cleanup.
-        if (before.stateOf { true } == WineStopState.STOPPED && beforeLocks == WineStopState.STOPPED) {
+        if (!requestFlush && before.stateOf { true } == WineStopState.STOPPED && beforeLocks == WineStopState.STOPPED) {
             return WineStopState.STOPPED
         }
 
@@ -198,6 +268,7 @@ internal class WineProcessScope(
             }
         }
         val firstSignaled = HashMap<WineProcessIdentity, Long>()
+        var forcedServer = false
         var result: WineStopState
         do {
             val observed = snapshot()
@@ -210,11 +281,16 @@ internal class WineProcessScope(
             }
             // In particular this requires findServer()'s snapshot to have no live server PID
             // without mistaking an unreadable /proc listing for an empty process list.
-            if (result == WineStopState.STOPPED) return result
+            if (result == WineStopState.STOPPED) return if (forcedServer) WineStopState.FORCED else result
             val now = System.nanoTime()
             // Signal wineserver exclusively until it has flushed and exited; only then sweep clients,
             // preventing mass client SIGKILL from crashing Box64 wineserver mid-flush on the fallback path.
-            val targets = observed.processes.filter(WineProcess::isServer).ifEmpty { observed.processes }
+            val servers = observed.processes.filter(WineProcess::isServer)
+            if (servers.isEmpty() && (lock != WineStopState.STOPPED || !observed.complete)) {
+                LauncherLogger.error(logsDir, "Cleanup", "No visible server; lock=$lock scanComplete=${observed.complete}, clients untouched")
+                return WineStopState.UNCONFIRMED
+            }
+            val targets = servers.ifEmpty { observed.processes }
             for (wine in targets) {
                 val identity = wine.identity
                 val first = firstSignaled.putIfAbsent(identity, now)
@@ -223,7 +299,13 @@ internal class WineProcessScope(
                     sendSignal(identity, 15)
                 } else {
                     val graceMs = if (wine.isServer) 900L else 150L
-                    if (now - first >= TimeUnit.MILLISECONDS.toNanos(graceMs)) sendSignal(identity, 9)
+                    if (now - first >= TimeUnit.MILLISECONDS.toNanos(graceMs)) {
+                        if (wine.isServer && !forcedServer) {
+                            forcedServer = true
+                            LauncherLogger.error(logsDir, "Cleanup", "Forced server recovery pid=${identity.pid}; registry flush NOT confirmed")
+                        }
+                        sendSignal(identity, 9)
+                    }
                 }
             }
             if (now < deadline) Thread.sleep(35)
@@ -372,6 +454,8 @@ internal class WineProcessScope(
         var hotGame: HotTarget? = null
         var hotServer: HotTarget? = null
         val body = buildString {
+            val ticks = runCatching { Os.sysconf(OsConstants._SC_CLK_TCK) }.getOrNull()?.takeIf { it > 0 }
+            appendLine("_SC_CLK_TCK=${ticks ?: "unknown"} processes=${observed.size}")
             for (wine in observed) {
                 val pid = wine.identity.pid
                 val procDir = File(proc, pid.toString())
@@ -758,7 +842,8 @@ internal class WineProcessScope(
             // Android layout lives under WINEPREFIX; bundled builds can use TMPDIR instead.
             val lockPaths = try {
                 val roots = listOf(File(candidate.winePrefix, ".wineserver"), candidate.tmpDir)
-                val serverDirs = linkedSetOf<File>()
+                // Some builds put lock/socket directly inside .wineserver; others use server-*.
+                val serverDirs = linkedSetOf(File(candidate.winePrefix, ".wineserver"))
                 for (root in roots) {
                     val children = safeDirectories(root)
                     serverDirs.addAll(children.filter { it.name.startsWith("server-") })
@@ -775,7 +860,7 @@ internal class WineProcessScope(
             for (server in lockPaths) {
                 when (checkWineLock(server)) {
                     WineStopState.RUNNING -> return WineStopState.RUNNING
-                    WineStopState.UNCONFIRMED -> confirmed = false
+                    WineStopState.UNCONFIRMED, WineStopState.FORCED -> confirmed = false
                     WineStopState.STOPPED -> Unit
                 }
             }
@@ -854,7 +939,8 @@ internal class WineProcessScope(
                     continue
                 }
                 val exe = args.firstNotNullOfOrNull { arg ->
-                    arg.trim('"').lowercase(Locale.ROOT).takeIf { it.endsWith(".exe") }
+                    arg.trim().trim('"').lowercase(Locale.ROOT).replace('/', '\\')
+                        .removePrefix("\\??\\").removePrefix("\\\\?\\").takeIf { it.endsWith(".exe") }
                 }
                 val names = args.take(3).map { it.substringAfterLast('/').substringAfterLast('\\').lowercase(Locale.ROOT) }
                 val isServer = names.any { it in servers }
@@ -875,12 +961,17 @@ internal class WineProcessScope(
                 if (readIdentity(pid) != identity) continue
                 val exeName = exe?.substringAfterLast('\\')?.substringAfterLast('/')
                 val systemExe = exeName != null && (trustedSystemPaths.any { prefix -> exe == prefix + exeName } ||
-                    exe == "c:\\windows\\$exeName")
+                    exe == "c:\\windows\\$exeName" || prefixPaths.any { prefix ->
+                        val windows = prefix.lowercase(Locale.ROOT).replace('/', '\\') + "\\drive_c\\windows\\"
+                        exe == windows + exeName || exe == windows + "system32\\$exeName" || exe == windows + "syswow64\\$exeName"
+                    })
+                // Box64 also exposes bare service names with no DOS directory in argv.
                 val explicitlyLaunched = exeName != null && exeName == gameName && !systemExe
-                val coreHeadless = systemExe && exeName in headless
-                val sessionHelper = (systemExe || exe == exeName) && exeName in sessionHelpers
+                val systemOrBare = systemExe || (exeName != null && exe == exeName && !explicitlyLaunched)
+                val coreHeadless = (systemExe || (!container.useArm64Ec && systemOrBare)) && exeName in headless
+                val sessionHelper = systemOrBare && exeName in sessionHelpers
                 val gameClient = !isServer && exeName != null && (explicitlyLaunched || !sessionHelper)
-                val result = WineProcess(identity, isServer, coreHeadless, gameClient)
+                val result = WineProcess(identity, isServer, coreHeadless, gameClient, exeName)
                 known[pid] = result
                 found.add(result)
             } catch (failure: Exception) {

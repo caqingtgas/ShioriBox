@@ -202,29 +202,11 @@ object ArchiveExtractor {
     }
 
     fun safeWriteTextNoFollow(rootDir: File, target: File, content: String) {
-        val targetPath = checkedTextTarget(rootDir, target)
-        Files.createDirectories(rootDir.toPath().toAbsolutePath().normalize())
-        createDirectoriesNoFollow(rootDir, targetPath.parent.toFile())
-        if (Files.exists(targetPath, LinkOption.NOFOLLOW_LINKS) &&
-            !Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(targetPath)
-        ) throw SecurityException("目标不是普通文件：$target")
-        val temp = Files.createTempFile(targetPath.parent, ".shiori-text-", ".tmp")
-        try {
-            Files.newOutputStream(temp, LinkOption.NOFOLLOW_LINKS).use { out ->
-                out.write(content.toByteArray(Charsets.UTF_8))
-            }
-            try {
-                Files.move(temp, targetPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(temp, targetPath, StandardCopyOption.REPLACE_EXISTING)
-            }
-        } finally {
-            Files.deleteIfExists(temp)
-        }
+        safeWriteBytesNoFollow(rootDir, target, content.toByteArray(Charsets.UTF_8))
     }
 
     fun writeTextIfChangedNoFollow(rootDir: File, target: File, content: String): Boolean {
-        val targetPath = checkedTextTarget(rootDir, target)
+        val targetPath = checkedFileTarget(rootDir, target)
         val expected = content.toByteArray(Charsets.UTF_8)
         if (Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) {
             val matches = runCatching {
@@ -239,7 +221,7 @@ object ArchiveExtractor {
         return true
     }
 
-    private fun checkedTextTarget(rootDir: File, target: File): Path {
+    private fun checkedFileTarget(rootDir: File, target: File): Path {
         val rootPath = rootDir.toPath().toAbsolutePath().normalize()
         val targetPath = target.toPath().toAbsolutePath().normalize()
         if (targetPath == rootPath || !targetPath.startsWith(rootPath)) throw SecurityException("目标文件越界：$target")
@@ -248,49 +230,37 @@ object ArchiveExtractor {
     }
 
     fun safeWriteBytesNoFollow(rootDir: File, target: File, bytes: ByteArray) {
-        val targetPath = prepareRegularFileTarget(rootDir, target)
-        Files.newOutputStream(
-            targetPath,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.TRUNCATE_EXISTING,
-            StandardOpenOption.WRITE,
-        ).use { out ->
-            out.write(bytes)
-        }
+        replaceRegularFile(rootDir, target) { output -> output.write(bytes) }
     }
 
     fun safeCopyFileNoFollow(source: File, rootDir: File, target: File) {
         require(Files.isRegularFile(source.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             "源文件不是普通文件：${source.name}"
         }
-        val targetPath = prepareRegularFileTarget(rootDir, target)
-        FileInputStream(source).use { input ->
-            Files.newOutputStream(
-                targetPath,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING,
-                StandardOpenOption.WRITE,
-            ).use { out ->
-                input.copyTo(out)
-            }
+        replaceRegularFile(rootDir, target) { output ->
+            Files.newInputStream(source.toPath(), LinkOption.NOFOLLOW_LINKS).use { input -> input.copyTo(output) }
         }
     }
 
-    private fun prepareRegularFileTarget(rootDir: File, target: File): Path {
-        val rootPath = rootDir.toPath().toAbsolutePath().normalize()
-        Files.createDirectories(rootPath)
-        val targetPath = target.toPath().toAbsolutePath().normalize()
-        if (targetPath == rootPath || !targetPath.startsWith(rootPath)) {
-            throw SecurityException("目标文件越界：$target")
+    // Replace the directory entry, never truncate the target inode. This also protects an old hardlink.
+    private fun replaceRegularFile(root: File, target: File, write: (java.io.OutputStream) -> Unit) {
+        val path = checkedFileTarget(root, target)
+        Files.createDirectories(root.toPath())
+        createDirectoriesNoFollow(root, path.parent.toFile())
+        if (Files.exists(path, LinkOption.NOFOLLOW_LINKS) &&
+            !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path)
+        ) throw SecurityException("目标不是普通文件：$target")
+        val temp = Files.createTempFile(path.parent, ".shiori-file-", ".tmp")
+        try {
+            Files.newOutputStream(temp, LinkOption.NOFOLLOW_LINKS).use(write)
+            try {
+                Files.move(temp, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            Files.deleteIfExists(temp)
         }
-        val parent = targetPath.parent ?: throw SecurityException("无效目标父目录：$target")
-        ensureRealDirectoriesInsideRoot(rootPath, parent)
-        if (Files.isSymbolicLink(targetPath)) {
-            Files.delete(targetPath)
-        } else if (Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)) {
-            throw SecurityException("目标路径已存在同名目录：$target")
-        }
-        return targetPath
     }
 
     private fun ensureRealDirectoriesInsideRoot(rootPath: Path, dirPath: Path) {
@@ -446,39 +416,99 @@ object ArchiveExtractor {
         }
     }
 
+    // One budget per archive, including skipped entries, sparse data and deferred TAR copies.
+    private class ExtractionBudget(private var bytes: Long, private var files: Int) {
+        private val buffer = ByteArray(64 * 1024)
+        fun entry(size: Long) {
+            require(files-- > 0) { "归档条目数超限" }
+            require(size <= bytes) { "归档解压大小超限" }
+        }
+
+        fun consume(count: Long) {
+            require(count in 0..bytes) { "归档解压大小超限" }
+            bytes -= count
+        }
+
+        fun copy(input: InputStream, target: Path?) {
+            val output = target?.let {
+                if (Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS)) throw SecurityException("目标已存在同名目录：$it")
+                Files.deleteIfExists(it)
+                Files.newOutputStream(it, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+            }
+            output.use {
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    consume(n.toLong())
+                    it?.write(buffer, 0, n)
+                }
+            }
+        }
+    }
+
+    private fun openTarStream(archiveFile: File): InputStream {
+        val raw = BufferedInputStream(FileInputStream(archiveFile))
+        try {
+            raw.mark(8)
+            val header = ByteArray(6)
+            val n = raw.read(header)
+            raw.reset()
+
+            return when {
+                n >= 4 && header[0] == 0x28.toByte() && header[1] == 0xB5.toByte() &&
+                    header[2] == 0x2F.toByte() && header[3] == 0xFD.toByte() -> NativeZstdInputStream(raw)
+                n >= 6 && header[0] == 0xFD.toByte() && header[1] == 0x37.toByte() &&
+                    header[2] == 0x7A.toByte() && header[3] == 0x58.toByte() -> XZInputStream(raw)
+                n >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte() -> GZIPInputStream(raw)
+                else -> raw
+            }
+
+        } catch (failure: Throwable) {
+            raw.close()
+            throw failure
+        }
+    }
+
+    private val createLink: (File, String) -> Unit = { linkFile, target ->
+        Files.createSymbolicLink(linkFile.toPath(), java.nio.file.Paths.get(target))
+    }
+
+    /** Preserve the original trailing-lambda skip predicate and JVM signature. */
+    @JvmOverloads
     fun extractTarSafely(
         archiveFile: File,
         destDir: File,
-        symlinkCreator: (File, String) -> Unit = { linkFile, target ->
-            Files.createSymbolicLink(linkFile.toPath(), java.nio.file.Paths.get(target))
-        },
+        symlinkCreator: (File, String) -> Unit = createLink,
         skipEntry: (String) -> Boolean = { false },
+    ) = extractTarSafely(archiveFile, destDir, symlinkCreator, skipEntry, entryPathFilter = null)
+
+    fun extractTarSafely(
+        archiveFile: File,
+        destDir: File,
+        symlinkCreator: (File, String) -> Unit = createLink,
+        skipEntry: (String) -> Boolean = { false },
+        entryPathFilter: ((String) -> Boolean)? = null,
+        maxExtractedBytes: Long = 4L * 1024 * 1024 * 1024,
+        maxEntries: Int = 150_000,
     ) {
         destDir.mkdirs()
+        require(Files.isDirectory(destDir.toPath(), LinkOption.NOFOLLOW_LINKS)) { "解压根目录不是普通目录" }
+        val budget = ExtractionBudget(maxExtractedBytes, maxEntries)
         val rootPath = destDir.toPath().toAbsolutePath().normalize()
 
-        val raw = BufferedInputStream(FileInputStream(archiveFile))
-        raw.mark(8)
-        val header = ByteArray(6)
-        val n = raw.read(header)
-        raw.reset()
-
-        val decompressed: InputStream = when {
-            n >= 4 && header[0] == 0x28.toByte() && header[1] == 0xB5.toByte() &&
-                header[2] == 0x2F.toByte() && header[3] == 0xFD.toByte() -> NativeZstdInputStream(raw)
-            n >= 6 && header[0] == 0xFD.toByte() && header[1] == 0x37.toByte() &&
-                header[2] == 0x7A.toByte() && header[3] == 0x58.toByte() -> XZInputStream(raw)
-            n >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte() -> GZIPInputStream(raw)
-            else -> raw
-        }
-
+        val decompressed = openTarStream(archiveFile)
         val deferredHardLinks = mutableListOf<Pair<Path, Path>>()
 
         TarArchiveInputStream(BufferedInputStream(decompressed)).use { tis ->
             while (true) {
                 val entry: TarArchiveEntry = tis.nextEntry ?: break
                 val cleanName = normalizeArchiveEntryName(entry.name)
-                if (cleanName.isBlank() || skipEntry(cleanName)) continue
+                budget.entry(entry.size)
+                if (cleanName.isBlank() || skipEntry(cleanName) || entryPathFilter?.invoke(cleanName) == false) {
+                    budget.copy(tis, null)
+                    continue
+                }
+                if (entry.isDirectory || entry.isLink || entry.isSymbolicLink) budget.consume(entry.size)
                 val outPath = rootPath.resolve(cleanName).normalize()
                 if (outPath == rootPath || !outPath.startsWith(rootPath)) {
                     throw SecurityException("检测到非法归档路径穿越：${entry.name}")
@@ -503,6 +533,7 @@ object ArchiveExtractor {
                         if (cleanLinkTarget.isBlank()) {
                             throw SecurityException("检测到非法 TAR 硬链接目标：${entry.linkName}")
                         }
+                        if (skipEntry(cleanLinkTarget) || entryPathFilter?.invoke(cleanLinkTarget) == false) continue
                         val targetPath = rootPath.resolve(cleanLinkTarget).normalize()
                         if (targetPath == rootPath || !targetPath.startsWith(rootPath)) {
                             throw SecurityException("检测到越界 TAR 硬链接：${entry.linkName}")
@@ -513,17 +544,7 @@ object ArchiveExtractor {
 
                     entry.isFile -> {
                         ensureRealDirectoriesInsideRoot(rootPath, outPath.parent!!)
-                        if (Files.isSymbolicLink(outPath)) {
-                            Files.delete(outPath)
-                        }
-                        Files.newOutputStream(
-                            outPath,
-                            StandardOpenOption.CREATE,
-                            StandardOpenOption.TRUNCATE_EXISTING,
-                            StandardOpenOption.WRITE,
-                        ).use { out ->
-                            tis.copyTo(out)
-                        }
+                        budget.copy(tis, outPath)
                         if ((entry.mode and 0x49) != 0) {
                             outPath.toFile().setExecutable(true, false)
                         }
@@ -545,37 +566,43 @@ object ArchiveExtractor {
             if (Files.isSymbolicLink(targetPath) || !Files.isRegularFile(targetPath, LinkOption.NOFOLLOW_LINKS)) {
                 throw SecurityException("TAR 硬链接目标不存在或非常规文件：$targetPath")
             }
+            require(linkOutPath != targetPath) { "TAR 硬链接指向自身" }
+            budget.consume(Files.size(targetPath))
             safeCopyFileNoFollow(targetPath.toFile(), destDir, linkOutPath.toFile())
         }
     }
 
-    fun extractZipSafely(zipFile: File, destDir: File) {
+    @JvmOverloads
+    fun extractZipSafely(
+        zipFile: File,
+        destDir: File,
+        entryPathFilter: ((String) -> Boolean)? = null,
+        maxExtractedBytes: Long = 4L * 1024 * 1024 * 1024,
+        maxEntries: Int = 150_000,
+    ) {
         destDir.mkdirs()
+        require(Files.isDirectory(destDir.toPath(), LinkOption.NOFOLLOW_LINKS)) { "解压根目录不是普通目录" }
+        val budget = ExtractionBudget(maxExtractedBytes, maxEntries)
         val rootPath = destDir.toPath().toAbsolutePath().normalize()
         ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
             while (true) {
                 val entry = zis.nextEntry ?: break
                 val cleanName = normalizeArchiveEntryName(entry.name)
-                if (cleanName.isBlank()) continue
+                budget.entry(entry.size)
+                if (cleanName.isBlank() || entryPathFilter?.invoke(cleanName) == false) {
+                    budget.copy(zis, null)
+                    continue
+                }
                 val outPath = rootPath.resolve(cleanName).normalize()
                 if (outPath == rootPath || !outPath.startsWith(rootPath)) {
                     throw SecurityException("检测到非法 ZIP 路径穿越：${entry.name}")
                 }
                 if (entry.isDirectory) {
+                    budget.copy(zis, null)
                     ensureRealDirectoriesInsideRoot(rootPath, outPath)
                 } else {
                     ensureRealDirectoriesInsideRoot(rootPath, outPath.parent!!)
-                    if (Files.isSymbolicLink(outPath)) {
-                        Files.delete(outPath)
-                    }
-                    Files.newOutputStream(
-                        outPath,
-                        StandardOpenOption.CREATE,
-                        StandardOpenOption.TRUNCATE_EXISTING,
-                        StandardOpenOption.WRITE,
-                    ).use { out ->
-                        zis.copyTo(out)
-                    }
+                    budget.copy(zis, outPath)
                 }
             }
         }
