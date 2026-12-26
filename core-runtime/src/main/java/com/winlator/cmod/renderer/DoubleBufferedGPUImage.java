@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 public class DoubleBufferedGPUImage extends GPUImage {
     private final GPUImage[] slots;
     private final boolean[] slotEglFailed = new boolean[2];
+    private long bindingGeneration;
     private volatile int frontIndex = 0;
     private volatile int lastDisplayableIndex = -1;
     private volatile boolean hasPublishedFrame = false;
@@ -90,6 +91,10 @@ public class DoubleBufferedGPUImage extends GPUImage {
         return slotEglFailed[0] || slotEglFailed[1];
     }
 
+    public boolean bothSlotsFailed() {
+        return slotEglFailed[0] && slotEglFailed[1];
+    }
+
     public boolean hasPublishedFrame() {
         return hasPublishedFrame;
     }
@@ -133,6 +138,12 @@ public class DoubleBufferedGPUImage extends GPUImage {
     @Override
     public GPUImage resolveDisplayableBuffer(Drawable drawable) {
         if (slots.length != 2) return null;
+        long generation = getActiveContextGeneration();
+        if (bindingGeneration != generation) {
+            slotEglFailed[0] = slotEglFailed[1] = false;
+            lastDisplayableIndex = -1;
+            bindingGeneration = generation;
+        }
         recoverFaultedBackSlotOnGlThread();
         int currentFrontIdx = frontIndex;
         GPUImage front = slots[currentFrontIdx];

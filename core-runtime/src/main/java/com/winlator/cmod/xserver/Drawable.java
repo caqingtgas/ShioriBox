@@ -18,6 +18,7 @@ public class Drawable extends XResource {
     public final short height;
     public final Visual visual;
     private volatile Texture texture = new Texture();
+    private volatile long softwareOnlyGeneration = -1;
     private short dataStride;
     private volatile GPUImage.DisplayLease direct;
     private boolean softwareDirty, writing;
@@ -113,6 +114,41 @@ public class Drawable extends XResource {
     public Texture getDisplayTexture() {
         GPUImage.DisplayLease current = direct;
         return current != null ? current.image() : texture;
+    }
+
+    /** Called under renderLock by both Present adoption and drawing. Keep a working
+     * single slot when possible. If both bindings failed, preserve the latest frame
+     * (including partial updates) and use normal Texture uploads for this context. */
+    public Texture resolveDisplayTextureOnGlThread() {
+        Texture backing = getDisplayTexture();
+        if (!(backing instanceof GPUImage)) return backing;
+        GPUImage resolved = ((GPUImage)backing).resolveDisplayableBuffer(this);
+        if (resolved != null || !(backing instanceof DoubleBufferedGPUImage)) return resolved;
+
+        DoubleBufferedGPUImage pair = (DoubleBufferedGPUImage)backing;
+        if (!pair.bothSlotsFailed() || !pair.hasPublishedFrame() || writing || removed || direct != null) {
+            return null;
+        }
+        GPUImage front = pair.getFrontBuffer();
+        ByteBuffer read = front.lockForRead();
+        if (read == null) return null;
+        try {
+            ByteBuffer pixels = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.LITTLE_ENDIAN);
+            pixelCopier.copy((short)0, (short)0, (short)0, (short)0, width, height,
+                front.getStride(), width, read, pixels);
+            pixels.rewind();
+            setData(pixels);
+        } finally {
+            front.unlock();
+        }
+        softwareOnlyGeneration = Texture.getActiveContextGeneration();
+        texture = new Texture();
+        pair.destroy();
+        return texture;
+    }
+
+    public boolean canUpgradeToGpuTexture() {
+        return !(texture instanceof GPUImage) && softwareOnlyGeneration != Texture.getActiveContextGeneration();
     }
 
     public boolean canPresentDirect(Drawable src, int xOff, int yOff) {

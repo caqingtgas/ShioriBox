@@ -80,6 +80,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     private volatile boolean surfaceActive = false;
     private volatile boolean resumeRequested;
     private volatile Thread glThread = null;
+    private long contextGeneration;
     private final AtomicReference<PendingFrameCapture> pendingFrameCapture = new AtomicReference<>(null);
     private static final int CAPTURE_JPEG_QUALITY = 72;
     private static final long MAX_GL_READ_PIXELS = 16L * 1024L * 1024L;
@@ -644,11 +645,19 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
     }
 
+    private void activateGlContext(boolean created) {
+        if (created) Texture.onGlContextCreated();
+        else Texture.onGlContextActive();
+        contextGeneration = Texture.getActiveContextGeneration();
+        // A preserved context may have been temporarily unbound during fence recovery.
+        present.onGlContextChanged();
+        surfaceActive = true;
+    }
+
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         glThread = Thread.currentThread();
-        surfaceActive = true;
-        Texture.onGlContextCreated();
+        activateGlContext(true);
         GPUImage.checkIsSupported();
         String vendor = GLES20.glGetString(GLES20.GL_VENDOR);
         String rendererStr = GLES20.glGetString(GLES20.GL_RENDERER);
@@ -674,8 +683,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         glThread = Thread.currentThread();
         surfaceWidth = width;
         surfaceHeight = height;
-        surfaceActive = true;
-        Texture.onGlContextActive();
+        activateGlContext(false);
         if (activeRegion == null) updateScene();
         else updateActiveViewportSnapshot();
         ActiveViewportSnapshot snap = activeViewportSnapshot;
@@ -700,6 +708,11 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         resumeRequested = true;
     }
 
+    public void onGlContextDestroyed() {
+        Texture.onGlContextDestroyed(contextGeneration);
+        present.onGlContextChanged();
+    }
+
     public void onSurfaceDetached() {
         resumeRequested = false;
         if (!surfaceActive) return;
@@ -718,8 +731,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         if (resumeRequested) {
             // Preserved EGLContexts can resume without another onSurfaceCreated callback.
             resumeRequested = false;
-            surfaceActive = true;
-            Texture.onGlContextActive();
+            activateGlContext(false);
             viewportNeedsUpdate = true;
         }
         if (!surfaceActive || surfaceWidth <= 0 || surfaceHeight <= 0) {
@@ -1307,29 +1319,26 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     private boolean renderDrawable(Drawable drawable, int x, int y, ShaderMaterial material) {
         if (drawable == null) return false;
         synchronized (drawable.renderLock) {
-            Texture texture = drawable.getDisplayTexture();
-            if (texture == null || drawable.isRemoved()) return false;
+            if (drawable.isRemoved()) return false;
+            final Texture renderTex = drawable.resolveDisplayTextureOnGlThread();
+            if (renderTex == null) {
+                // A previously adopted import can fail to rebind after a context loss.
+                if (drawable.hasDirectDisplay()) present.bindingFailed(drawable);
+                return false;
+            }
             final GPUImage displayGpu;
-            final Texture renderTex;
             final boolean serializeWithCpuWrite;
-            if (texture instanceof GPUImage) {
-                displayGpu = ((GPUImage) texture).resolveDisplayableBuffer(drawable);
-                if (displayGpu == null || !displayGpu.isAllocated()) {
-                    // A previously adopted import can fail to rebind after a context loss.
-                    if (drawable.hasDirectDisplay()) present.bindingFailed(drawable);
-                    return false;
-                }
-                renderTex = displayGpu;
+            if (renderTex instanceof GPUImage) {
+                displayGpu = (GPUImage)renderTex;
                 // A slot may have switched from back to front while recovering a failed bind.
                 // Serialize only that writable slot, never the read-only Vulkan display path.
                 serializeWithCpuWrite = !displayGpu.isDisplayOnly();
             } else {
                 displayGpu = null;
-                texture.updateFromDrawable(drawable);
-                if (!texture.isAllocated()) return false;
-                renderTex = texture;
+                renderTex.updateFromDrawable(drawable);
                 serializeWithCpuWrite = false;
             }
+            if (!renderTex.isAllocated()) return false;
 
             XForm.set(tmpXForm1, x, y, drawable.width, drawable.height);
 

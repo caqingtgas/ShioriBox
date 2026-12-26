@@ -3,6 +3,7 @@ package com.winlator.cmod.xserver.extensions;
 import com.winlator.cmod.renderer.DoubleBufferedGPUImage;
 import com.winlator.cmod.renderer.GPUImage;
 import com.winlator.cmod.renderer.GpuImageTestAccess;
+import com.winlator.cmod.renderer.Texture;
 import com.winlator.cmod.xserver.Drawable;
 import com.winlator.cmod.xserver.DrawableTestAccess;
 import com.winlator.cmod.xserver.Pixmap;
@@ -23,7 +24,9 @@ public class PresentPipelineTest implements PresentExtension.Display {
     private final BlockingQueue<String> events = new LinkedBlockingQueue<>();
     private final BlockingQueue<Boolean> requests = new LinkedBlockingQueue<>();
     private final PresentPipeline pipeline = new PresentPipeline();
-    private boolean active = true;
+    private volatile boolean active = true;
+    private volatile boolean deferGlEvents;
+    private final BlockingQueue<Runnable> glEvents = new LinkedBlockingQueue<>();
 
     @Before public void setup() {
         DrawableTestAccess.installCopier(true);
@@ -37,7 +40,10 @@ public class PresentPipelineTest implements PresentExtension.Display {
 
     @Override public boolean isSurfaceActive() { return active; }
     @Override public void requestPresentation() { requests.add(true); }
-    @Override public void queuePresentationEvent(Runnable action) { action.run(); }
+    @Override public void queuePresentationEvent(Runnable action) {
+        if (deferGlEvents) glEvents.add(action);
+        else action.run();
+    }
 
     private static Drawable drawable(int id) { return DrawableTestAccess.drawable(id, 4, 4); }
     private static GpuImageTestAccess.FakeBridgeHolder bridge() {
@@ -158,6 +164,115 @@ public class PresentPipelineTest implements PresentExtension.Display {
         for (int i = 0; i < 3; i++) idles.add(events.poll(2, TimeUnit.SECONDS));
         assertEquals(java.util.Set.of("idle:1", "idle:2", "idle:3"), idles);
         assertFalse(two.hasDirectDisplay());
+    }
+
+    @Test public void detachDrainsSampledFrameOnItsOriginalContextBeforeTeardown() throws Exception {
+        Drawable target = drawable(1), src = drawable(2);
+        GpuImageTestAccess.FakeBridgeHolder owner = bridge();
+        GPUImage image = owner.imported();
+        src.setTexture(image);
+        submit(target, new Pixmap(src), 1, 0, true);
+        draw();
+        expect("FLIP:1");
+        synchronized (target.renderLock) { target.markDisplayedOnGlThread(image); }
+        DrawableTestAccess.dispose(src);
+        active = false;
+        pipeline.onDetach(this);
+        expect("idle:1");
+        assertEquals(0, pipeline.liveFrameCount());
+        assertFalse(owner.hasLiveHandles());
+        assertTrue(pipeline.metrics.summary().contains("glFinish=1"));
+    }
+
+    @Test public void lostGlQueueCannotStrandFailedFencesOnReplacementOrFinalDetach() throws Exception {
+        Drawable target = drawable(1), a = drawable(2), b = drawable(3);
+        GpuImageTestAccess.FakeBridgeHolder first = bridge(), second = bridge();
+        GPUImage old = first.imported(), next = second.imported();
+        first.setWaitReturnStatus(GPUImage.FENCE_ERROR);
+        second.setWaitReturnStatus(GPUImage.FENCE_ERROR);
+        a.setTexture(old);
+        b.setTexture(next);
+        submit(target, new Pixmap(a), 1, 0, true);
+        draw();
+        expect("FLIP:1");
+        synchronized (target.renderLock) { target.markDisplayedOnGlThread(old); }
+        DrawableTestAccess.dispose(a);
+
+        deferGlEvents = true;
+        submit(target, new Pixmap(b), 2, 0, true);
+        draw();
+        expect("FLIP:2");
+        Runnable oldRecovery = glEvents.poll(2, TimeUnit.SECONDS);
+        assertNotNull(oldRecovery);
+        assertTrue(events.isEmpty()); // The owner can still finish, no premature Idle.
+        assertTrue(old.isValid());
+        assertEquals(2, pipeline.liveFrameCount());
+
+        Texture.onGlContextCreated(); // Even the same native handle is a different generation.
+        pipeline.retryFaultedRetirements();
+        expect("idle:1");
+        assertEquals(1, pipeline.liveFrameCount());
+        assertFalse(first.hasLiveHandles());
+        oldRecovery.run(); // A late callback must not double-release or return another Idle.
+
+        synchronized (target.renderLock) {
+            assertSame(next, target.resolveDisplayTextureOnGlThread());
+            target.markDisplayedOnGlThread(next);
+        }
+        DrawableTestAccess.dispose(b);
+        active = false;
+        pipeline.onDetach(this);
+        assertNotNull(glEvents.poll(2, TimeUnit.SECONDS)); // Queued pre-pause drain.
+        assertNotNull(glEvents.poll(2, TimeUnit.SECONDS)); // Queued fence-error recovery.
+        assertTrue(events.isEmpty());
+        GpuImageTestAccess.destroyGlContext(); // GL exits without servicing either callback.
+        pipeline.retryFaultedRetirements();
+        expect("idle:2");
+        assertEquals(0, pipeline.liveFrameCount());
+        assertFalse(second.hasLiveHandles());
+        assertFalse(target.hasDirectDisplay());
+        assertTrue(pipeline.metrics.summary().contains("fenceError=2 glFinish=0"));
+    }
+
+    @Test public void twoUnbindableSlotsRestoreLatestPaddedPixelsAndContinueSoftwarePresents() throws Exception {
+        Drawable target = drawable(1), src = drawable(2);
+        GpuImageTestAccess.FakeBridgeHolder slots = bridge();
+        slots.failCreateImageForAhb(100);
+        slots.failCreateImageForAhb(101);
+        DoubleBufferedGPUImage pair = GpuImageTestAccess.createDoubleBuffered((short)4, (short)4, slots);
+        assertTrue(target.upgradeToGpuTexture(pair));
+        Pixmap pixmap = new Pixmap(src);
+        src.getData().put(3 * 4 * 4, (byte)41);
+        submit(target, pixmap, 1, 0, false);
+        draw();
+        expect("SKIP:1");
+        expect("idle:1");
+        assertSame(pair, target.getTexture());
+
+        src.getData().put(3 * 4 * 4, (byte)52);
+        submit(target, pixmap, 2, 1, false); // Preserve the left column from the failed first slot.
+        draw();
+        expect("COPY:2");
+        expect("idle:2");
+        assertEquals(2, slots.getDeletedGlTextureCount());
+        assertFalse(slots.hasLiveHandles());
+        assertEquals(Texture.class, target.getTexture().getClass());
+        assertFalse(target.canUpgradeToGpuTexture());
+        assertEquals(4, target.getStride());
+        assertEquals(41, target.getData().get(3 * 4 * 4));
+        assertEquals(52, target.getData().get((3 * 4 + 1) * 4));
+
+        Texture software = target.getTexture();
+        src.getData().put(3 * 4 * 4, (byte)63);
+        submit(target, pixmap, 3, 2, false);
+        draw();
+        expect("COPY:3");
+        expect("idle:3");
+        assertSame(software, target.resolveDisplayTextureOnGlThread());
+        assertTrue(software.isNeedsUpdate());
+        assertEquals(63, target.getData().get((3 * 4 + 2) * 4));
+        Texture.onGlContextCreated();
+        assertTrue(target.canUpgradeToGpuTexture());
     }
 
     @Test public void softwareWriteAndRegionFlagsForceCopyAndRetainUntouchedPixels() throws Exception {

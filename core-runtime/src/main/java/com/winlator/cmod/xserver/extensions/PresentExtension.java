@@ -49,6 +49,7 @@ public class PresentExtension implements Extension, XResourceManager.OnResourceL
     public void onGlFrame(Display display) { pipeline.onGlFrame(display); }
     public void bindingFailed(Drawable target) { pipeline.bindingFailed(target); }
     public void onSurfaceDetached(Display display) { pipeline.onDetach(display); }
+    public void onGlContextChanged() { pipeline.retryFaultedRetirements(); }
     public PresentationMetrics getMetrics() { return pipeline.metrics; }
     public static void executeCopy(Runnable work) { PresentPipeline.COPIES.execute(work); }
 

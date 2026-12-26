@@ -522,6 +522,28 @@ public class DoubleBufferedGPUImageTest {
         image.destroy();
     }
 
+    @Test public void onlyFailedReadsFromLostGenerationsMayBypassTheOwnerDrain() {
+        GpuImageTestAccess.installFakeGlContext("owner");
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        GPUImage image = new GPUImage(3, GPUImage.DRI3_AHB, bridge);
+        GPUImage.DisplayLease lease = image.acquireForDisplay(() -> {});
+        lease.sampledOnGlThread();
+        Texture.onGlContextCreated();
+        lease.sampledOnGlThread();
+        lease.retire();
+        image.destroy();
+
+        bridge.waitReturnStatus = GPUImage.FENCE_ERROR;
+        assertFalse(lease.tryRelease(0)); // The current generation still owns its read.
+        assertTrue(image.isValid());
+        assertTrue(lease.finishOnGlThread());
+        assertTrue(lease.tryRelease(0)); // The older failed fence has no surviving owner.
+        assertEquals(List.of(5001L, 5000L), bridge.waitedSyncs);
+        assertEquals(1, bridge.glFinishFallbacks);
+        assertTrue(bridge.liveSyncs.isEmpty());
+        assertTrue(bridge.liveAhbs.isEmpty());
+    }
+
     @Test public void aNewContextCannotSupersedeTheOldContextsUnfinishedRead() {
         FakeGlBridge gl = new FakeGlBridge();
         gl.currentCtx = "before";
