@@ -395,6 +395,58 @@ public class WindowFocusProtocolTest {
         assertSame(main, f.manager.getFocusedWindow());
     }
 
+    @Test public void buttonsSendPreTransitionStateOnTheWireIncludingOtherButtonsAndModifiers() throws Exception {
+        Fixture f = new Fixture();
+        f.wireInput(Event.BUTTON_PRESS | Event.BUTTON_RELEASE);
+        for (ByteOrder order : new ByteOrder[]{ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN}) {
+            f.output.setByteOrder(order);
+            f.server.keyboard.getModifiersMask().set(0x05); // Shift + Control
+            f.server.pointer.setButton(Pointer.Button.BUTTON_LEFT, true);
+            f.server.pointer.setButton(Pointer.Button.BUTTON_RIGHT, true);
+            f.server.pointer.setButton(Pointer.Button.BUTTON_LEFT, false);
+            f.server.pointer.setButton(Pointer.Button.BUTTON_RIGHT, false);
+            assertEquals(4, f.output.frames.size());
+            int[][] expected = {{4, 1, 0x005}, {4, 3, 0x105}, {5, 1, 0x505}, {5, 3, 0x405}};
+            for (int i = 0; i < expected.length; i++) {
+                byte[] frame = f.output.frames.get(i);
+                assertEquals(32, frame.length);
+                assertEquals(expected[i][0], frame[0]);
+                assertEquals(expected[i][1], frame[1]);
+                assertEquals(expected[i][2], ByteBuffer.wrap(frame).order(order).getShort(28));
+            }
+            f.output.frames.clear();
+        }
+    }
+
+    @Test public void releaseSelectionDoesNotRequireOrMatchPointerMotion() throws Exception {
+        for (int selection : new int[]{0x0008, 0x0040}) {
+            Fixture f = new Fixture();
+            f.wireInput(selection);
+            f.server.pointer.setButton(Pointer.Button.BUTTON_LEFT, true);
+            f.server.pointer.setButton(Pointer.Button.BUTTON_LEFT, false);
+            assertEquals(selection == 8 ? 1 : 0, f.output.frames.size());
+            if (selection == 8) {
+                byte[] frame = f.output.frames.get(0);
+                assertEquals(5, frame[0]);
+                assertEquals(0x0100, ByteBuffer.wrap(frame).order(WIRE_ORDER).getShort(28));
+            }
+        }
+    }
+
+    @Test public void explicitGrabUsesGrabSelectionForPressAndRelease() throws Exception {
+        Fixture f = new Fixture();
+        f.wireInput(Event.POINTER_MOTION);
+        f.server.grabManager.activatePointerGrab(f.root(), false,
+            new Bitmask(Event.BUTTON_PRESS | Event.BUTTON_RELEASE), f.client);
+        f.server.pointer.setButton(Pointer.Button.BUTTON_LEFT, true);
+        f.server.pointer.setButton(Pointer.Button.BUTTON_LEFT, false);
+        assertEquals(2, f.output.frames.size());
+        assertEquals(4, f.output.frames.get(0)[0]);
+        assertEquals(5, f.output.frames.get(1)[0]);
+        assertEquals(0, ByteBuffer.wrap(f.output.frames.get(0)).order(WIRE_ORDER).getShort(28));
+        assertEquals(0x0100, ByteBuffer.wrap(f.output.frames.get(1)).order(WIRE_ORDER).getShort(28));
+    }
+
     private static int assertTakeFocusMessage(byte[] frame, short sequence, int windowId, int protocolsAtom, int takeFocusAtom) {
         assertEquals(32, frame.length);
         ByteBuffer buf = ByteBuffer.wrap(frame).order(WIRE_ORDER);
@@ -543,6 +595,22 @@ public class WindowFocusProtocolTest {
             parent.addChild(window);
             manager.byId.put(window.id, window);
             return window;
+        }
+
+        void wireInput(int mask) throws Exception {
+            // KeyEvent.getMaxKeyCode() is a zero-returning Android stub on this JVM.
+            Class<?> allocator = Class.forName("sun.misc.Unsafe");
+            Field field = allocator.getDeclaredField("theUnsafe");
+            field.setAccessible(true);
+            Keyboard keyboard = (Keyboard)allocator.getMethod("allocateInstance", Class.class)
+                .invoke(field.get(null), Keyboard.class);
+            setField(Keyboard.class, keyboard, "modifiersMask", new Bitmask());
+            setField(Keyboard.class, keyboard, "onKeyboardListeners", new ArrayList<Keyboard.OnKeyboardListener>());
+            setField(XServer.class, server, "keyboard", keyboard);
+            setField(XServer.class, server, "inputDeviceManager", new InputDeviceManager(server));
+            setField(XServer.class, server, "grabManager", new GrabManager(server));
+            root().attributes.setEnabled(true);
+            client.setEventListenerForWindow(root(), new Bitmask(mask));
         }
 
         void listen(Window... windows) {

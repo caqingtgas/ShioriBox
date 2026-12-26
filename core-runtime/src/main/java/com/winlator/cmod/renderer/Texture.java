@@ -4,6 +4,7 @@ import android.opengl.EGL14;
 import android.opengl.EGLContext;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES20;
+import android.opengl.GLES30;
 
 import com.winlator.cmod.xserver.Drawable;
 
@@ -54,6 +55,35 @@ public class Texture {
     private int minFilter = GLES20.GL_LINEAR;
     protected int format = GLES11Ext.GL_BGRA;
     protected boolean needsUpdate = true;
+    private final DirtyRect dirtyRect = new DirtyRect();
+
+    static final class DirtyRect {
+        int left, top, right, bottom;
+
+        boolean empty() { return right <= left || bottom <= top; }
+        void clear() { left = top = right = bottom = 0; }
+
+        void include(int x, int y, int w, int h) {
+            if (w <= 0 || h <= 0) return;
+            int x2 = (int)Math.min(Integer.MAX_VALUE, (long)x + w);
+            int y2 = (int)Math.min(Integer.MAX_VALUE, (long)y + h);
+            if (empty()) {
+                left = x; top = y; right = x2; bottom = y2;
+            } else {
+                left = Math.min(left, x);
+                top = Math.min(top, y);
+                right = Math.max(right, x2);
+                bottom = Math.max(bottom, y2);
+            }
+        }
+
+        void clip(int width, int height) {
+            left = Math.max(0, left);
+            top = Math.max(0, top);
+            right = Math.min(width, right);
+            bottom = Math.min(height, bottom);
+        }
+    }
     protected byte unpackAlignment = 4;
 
     /** Package-private test hook for verifying context-generation deferred GL cleanup on JVM. */
@@ -94,6 +124,17 @@ public class Texture {
         deleteTextureArray(toDelete);
     }
 
+    /** onSurfaceCreated means a new context even when a driver recycled its native handle. */
+    public static void onGlContextCreated() {
+        Object ctx = glBridge.currentContextToken();
+        if (ctx == null) return;
+        synchronized (GL_DELETE_LOCK) {
+            activeGlContextToken = ctx;
+            activeContextGeneration++;
+            PENDING_GL_DELETES.clear();
+        }
+    }
+
     /** Drains any GL texture names deferred while the surface was paused with a preserved context. */
     public static void drainPendingDeletionsOnGlThread() {
         synchronized (GL_DELETE_LOCK) {
@@ -127,7 +168,15 @@ public class Texture {
         }
     }
 
-    protected static long getActiveContextGeneration() {
+    /** Read-only check for deferred work. A late callback must never reactivate an old context. */
+    static long currentContextGeneration() {
+        Object current = glBridge.currentContextToken();
+        synchronized (GL_DELETE_LOCK) {
+            return current != null && current.equals(activeGlContextToken) ? activeContextGeneration : 0L;
+        }
+    }
+
+    public static long getActiveContextGeneration() {
         synchronized (GL_DELETE_LOCK) {
             return activeContextGeneration;
         }
@@ -226,20 +275,47 @@ public class Texture {
 
     public void setNeedsUpdate(boolean needsUpdate) {
         this.needsUpdate = needsUpdate;
+        dirtyRect.clear(); // An explicit true invalidates the entire image.
+    }
+
+    public void markDirty(int x, int y, int width, int height) {
+        if (width <= 0 || height <= 0 || (needsUpdate && dirtyRect.empty())) return;
+        dirtyRect.include(x, y, width, height);
+        needsUpdate = true;
     }
 
     public void updateFromDrawable(Drawable drawable) {
         ByteBuffer data = drawable.getData();
         if (data == null) return;
+        boolean allocate = !isAllocated();
+        if (!allocate && !needsUpdate) return;
 
-        if (!isAllocated()) {
-            allocateTexture(drawable.width, drawable.height, data);
+        int stride = drawable.getStride();
+        if (allocate || dirtyRect.empty()) dirtyRect.include(0, 0, drawable.width, drawable.height);
+        dirtyRect.clip(drawable.width, drawable.height);
+        if (dirtyRect.empty()) {
+            setNeedsUpdate(false);
+            return;
         }
-        else if (needsUpdate) {
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId);
-            GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, drawable.width, drawable.height, format, GLES20.GL_UNSIGNED_BYTE, data);
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
-            needsUpdate = false;
+        int w = dirtyRect.right - dirtyRect.left, h = dirtyRect.bottom - dirtyRect.top;
+        int offset = (dirtyRect.top * stride + dirtyRect.left) * 4;
+        ByteBuffer pixels = data.duplicate();
+        pixels.clear();
+        pixels.position(offset);
+        // GLES 3 reads each dirty row at the original pitch. No repacking and no per-row GL calls.
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, stride);
+        try {
+            if (allocate) {
+                allocateTexture(drawable.width, drawable.height, pixels);
+            } else {
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId);
+                GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, dirtyRect.left, dirtyRect.top, w, h,
+                    format, GLES20.GL_UNSIGNED_BYTE, pixels);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
+            }
+            setNeedsUpdate(false);
+        } finally {
+            GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
         }
     }
 

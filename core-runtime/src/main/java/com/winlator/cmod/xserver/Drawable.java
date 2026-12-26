@@ -6,18 +6,27 @@ import com.winlator.cmod.core.Callback;
 import com.winlator.cmod.math.Mathf;
 import com.winlator.cmod.renderer.DoubleBufferedGPUImage;
 import com.winlator.cmod.renderer.GPUImage;
+import com.winlator.cmod.renderer.PresentationMetrics;
 import com.winlator.cmod.renderer.Texture;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.Executor;
 
 public class Drawable extends XResource {
     public final short width;
     public final short height;
     public final Visual visual;
-    private Texture texture = new Texture();
-    private ByteBuffer data;
-    private Runnable onDrawListener;
+    private volatile Texture texture = new Texture();
+    private short dataStride;
+    private volatile GPUImage.DisplayLease direct;
+    private boolean softwareDirty, writing;
+    private volatile long revision;
+    private volatile boolean removed;
+    private int readers;
+    private Executor cleanup;
+    private volatile ByteBuffer data;
+    private volatile Runnable onDrawListener;
     private Callback<Drawable> onDestroyListener;
     public final Object renderLock = new Object();
     private final Object presentWriteLock = new Object();
@@ -48,6 +57,10 @@ public class Drawable extends XResource {
     }
 
     Drawable(int id, int width, int height, Visual visual, boolean loadNative) {
+        this(id, width, height, visual, loadNative, true);
+    }
+
+    Drawable(int id, int width, int height, Visual visual, boolean loadNative, boolean allocateData) {
         super(id);
         if (loadNative) {
             NativeLibrary.ensureLoaded();
@@ -55,10 +68,126 @@ public class Drawable extends XResource {
         this.width = (short)width;
         this.height = (short)height;
         this.visual = visual;
-        this.data = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.LITTLE_ENDIAN);
-        if (this.data == null) {
-            throw new IllegalStateException("Drawable.data initialized as null!");
+        this.dataStride = this.width;
+        if (allocateData) this.data = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    // The lifetime monitor never encloses GL, CPU mappings or callbacks. It is safe to pin
+    // while the X resource managers are locked; dropping an XID prevents any new pins.
+    public synchronized boolean retainPixels() {
+        if (removed) return false;
+        readers++;
+        return true;
+    }
+
+    public synchronized void releasePixels() {
+        if (--readers < 0) throw new IllegalStateException("Unbalanced drawable reference");
+        if (removed && readers == 0) cleanup.execute(this::destroyStorage);
+    }
+
+    synchronized void dispose(Executor executor) {
+        if (removed) return;
+        removed = true;
+        cleanup = executor;
+        onDrawListener = null;
+        if (readers == 0) cleanup.execute(this::destroyStorage);
+    }
+
+    private void destroyStorage() {
+        Texture old;
+        synchronized (renderLock) {
+            replaceDirect(null);
+            old = texture;
+            texture = null;
         }
+        if (old != null) old.destroy(); // Texture defers GL deletion to the owning generation.
+        if (onDestroyListener != null) onDestroyListener.call(this);
+        data = null;
+    }
+
+    public boolean isRemoved() { return removed; }
+    public boolean hasDirectDisplay() { return direct != null; }
+    public long getRevision() { return revision; }
+
+    /** All reads from this texture through the final GL fence submission hold renderLock. */
+    public Texture getDisplayTexture() {
+        GPUImage.DisplayLease current = direct;
+        return current != null ? current.image() : texture;
+    }
+
+    public boolean canPresentDirect(Drawable src, int xOff, int yOff) {
+        if (removed || src == null || xOff != 0 || yOff != 0 || width <= 0 || height <= 0
+                || width != src.width || height != src.height) return false;
+        Texture source = src.texture;
+        if (!(source instanceof GPUImage)) return false;
+        GPUImage image = (GPUImage) source;
+        return image.canBindForDisplay() && image.getWidth() >= width
+            && image.getHeight() >= height && image.getStride() >= width;
+    }
+
+    /** Called on the GL thread after checking the request's geometry. */
+    public GPUImage.DisplayLease adoptDirect(GPUImage image, long expectedRevision, Runnable onRetired) {
+        synchronized (renderLock) {
+            if (removed || writing || softwareDirty || revision != expectedRevision) return null;
+            if (image.resolveDisplayableBuffer(this) == null || removed) return null;
+            GPUImage.DisplayLease next = image.acquireForDisplay(onRetired);
+            if (next == null) return null;
+            replaceDirect(next);
+            revision++;
+            return next;
+        }
+    }
+
+    private void replaceDirect(GPUImage.DisplayLease next) {
+        GPUImage.DisplayLease previous = direct;
+        direct = next;
+        if (previous != null) previous.retire();
+    }
+
+    public void markDisplayedOnGlThread(GPUImage sampled) {
+        if (direct != null) direct.sampledOnGlThread();
+        else if (sampled != null) sampled.markGpuReadSubmittedOnGlThread();
+        softwareDirty = false;
+    }
+
+    /** Backup exactly once on detach; a newer Present must never be overwritten. */
+    public boolean detachDisplay(GPUImage.DisplayLease lease) {
+        synchronized (presentWriteLock) {
+            synchronized (renderLock) {
+                if (lease != direct) return false;
+                try {
+                    return !removed && materializeDirect();
+                } finally {
+                    if (lease == direct) replaceDirect(null);
+                }
+            }
+        }
+    }
+
+    // Preserve untouched pixels when X11 starts painting over an imported, read-only frame.
+    private boolean materializeDirect() {
+        if (direct == null) return true;
+        GPUImage src = direct.image();
+        GPUImage dst = backingFront();
+        ByteBuffer read = src.lockForRead();
+        if (read == null) return false;
+        try {
+            ByteBuffer write = dst == null ? data : dst.lockForWrite();
+            if (write == null) return false;
+            try {
+                pixelCopier.copy((short)0, (short)0, (short)0, (short)0, width, height,
+                    src.getStride(), getStride(), read, write);
+            } finally {
+                if (dst != null) dst.unlock();
+            }
+        } finally {
+            src.unlock();
+        }
+        if (texture instanceof DoubleBufferedGPUImage) ((DoubleBufferedGPUImage)texture).markFrontPublished();
+        if (texture != null) texture.setNeedsUpdate(true);
+        replaceDirect(null);
+        // Storage changed, but the logical frame has not. Its next partial write advances revision.
+        return true;
     }
 
     public static Drawable fromBitmap(Bitmap bitmap) {
@@ -72,11 +201,10 @@ public class Drawable extends XResource {
     }
 
     public void setTexture(Texture texture) {
-        if (texture instanceof GPUImage) {
-            // Release unused heap direct ByteBuffer once pixel storage moves to AHardwareBuffer.
-            this.data = null;
-        }
+        // Manager lookups do not take renderLock. Publish the new storage before dropping
+        // the CPU buffer so a concurrent lookup never observes an empty drawable mid-upgrade.
         this.texture = texture;
+        if (texture instanceof GPUImage) this.data = null;
     }
 
     /**
@@ -94,13 +222,13 @@ public class Drawable extends XResource {
             return false;
         }
 
-        GPUImage oldFront = activeFrontGpuImage();
+        GPUImage oldFront = backingFront();
         ByteBuffer srcBuf = oldFront != null ? oldFront.lockForRead() : this.data;
         if (srcBuf == null) {
             return false;
         }
         try {
-            short srcStride = oldFront != null ? oldFront.getStride() : this.width;
+            short srcStride = oldFront != null ? oldFront.getStride() : dataStride;
             ByteBuffer dstBuf = dstFront.lockForWrite();
             if (dstBuf == null) {
                 return false;
@@ -144,22 +272,40 @@ public class Drawable extends XResource {
 
     public boolean hasPixelStorage() {
         if (data != null) return true;
-        return texture instanceof GPUImage && ((GPUImage) texture).isValid();
+        Texture backing = texture;
+        return backing instanceof GPUImage && ((GPUImage)backing).isValid();
     }
 
     public void setData(ByteBuffer data) {
+        setData(data, width);
+    }
+
+    public void setData(ByteBuffer data, short stride) {
+        this.dataStride = stride;
         if (data == null) {
             throw new IllegalArgumentException("Attempting to set Drawable.data to null!");
         }
         this.data = data;
     }
 
-    private short getStride() {
-        return texture instanceof GPUImage ? ((GPUImage)texture).getStride() : width;
+    public short getStride() {
+        return texture instanceof GPUImage ? ((GPUImage)texture).getStride() : dataStride;
+    }
+
+    private GPUImage backingFront() {
+        return texture instanceof GPUImage ? ((GPUImage) texture).getFrontBuffer() : null;
     }
 
     private GPUImage activeFrontGpuImage() {
-        return texture instanceof GPUImage ? ((GPUImage) texture).getFrontBuffer() : null;
+        return direct != null ? direct.image() : backingFront();
+    }
+
+    private void changed(int x, int y, int w, int h) {
+        if (texture != null) texture.markDirty(x, y, w, h);
+        softwareDirty = x != 0 || y != 0 || w < width || h < height;
+        revision++;
+        Runnable listener = onDrawListener;
+        if (listener != null) listener.run();
     }
 
     public Runnable getOnDrawListener() {
@@ -179,10 +325,18 @@ public class Drawable extends XResource {
     }
 
     public void drawImage(short srcX, short srcY, short dstX, short dstY, short width, short height, byte depth, ByteBuffer data, short totalWidth, short totalHeight) {
+        synchronized (presentWriteLock) {
+            synchronized (renderLock) {
+                if (!removed && materializeDirect()) drawImageLocked(srcX, srcY, dstX, dstY, width, height, depth, data, totalWidth, totalHeight);
+            }
+        }
+    }
+
+    private void drawImageLocked(short srcX, short srcY, short dstX, short dstY, short width, short height, byte depth, ByteBuffer data, short totalWidth, short totalHeight) {
         GPUImage gpuDst = activeFrontGpuImage();
         ByteBuffer dstBuffer = gpuDst != null ? gpuDst.lockForWrite() : this.data;
         if (dstBuffer == null) return;
-        short dstStride = gpuDst != null ? gpuDst.getStride() : this.width;
+        short dstStride = gpuDst != null ? gpuDst.getStride() : dataStride;
         try {
             if (depth == 1) {
                 drawBitmap(width, height, data, dstBuffer);
@@ -205,11 +359,17 @@ public class Drawable extends XResource {
             if (gpuDst != null) gpuDst.unlock();
         }
 
-        if (texture != null) texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+        if (depth == 1) changed(0, 0, this.width, this.height);
+        else changed(dstX, dstY, width, height);
     }
 
     public ByteBuffer getImage(short x, short y, short width, short height) {
+        synchronized (renderLock) {
+            return getImageLocked(x, y, width, height);
+        }
+    }
+
+    private ByteBuffer getImageLocked(short x, short y, short width, short height) {
         ByteBuffer dstData = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.LITTLE_ENDIAN);
 
         x = (short)Mathf.clamp(x, 0, this.width-1);
@@ -220,7 +380,7 @@ public class Drawable extends XResource {
         GPUImage gpuSrc = activeFrontGpuImage();
         ByteBuffer srcBuffer = gpuSrc != null ? gpuSrc.lockForRead() : this.data;
         if (srcBuffer != null) {
-            short srcStride = gpuSrc != null ? gpuSrc.getStride() : this.width;
+            short srcStride = gpuSrc != null ? gpuSrc.getStride() : dataStride;
             try {
                 copyArea(x, y, (short)0, (short)0, width, height, srcStride, width, srcBuffer, dstData);
                 srcBuffer.rewind();
@@ -239,115 +399,147 @@ public class Drawable extends XResource {
      * Front &harr; Back atomically under {@link #renderLock}.
      */
     public boolean presentFrom(Drawable src, short dstX, short dstY) {
+        return presentFrom(src, dstX, dstY, -1, null);
+    }
+
+    public boolean presentFrom(Drawable src, short dstX, short dstY, long expectedRevision,
+                               PresentationMetrics metrics) {
         if (src == null) return false;
         synchronized (presentWriteLock) {
-            final DoubleBufferedGPUImage db;
-            final int writeSlotIdx;
-            final GPUImage targetSlot;
-            final GPUImage front;
-            final boolean needPrimeFromFront;
             synchronized (renderLock) {
-                if (texture instanceof DoubleBufferedGPUImage) {
-                    db = (DoubleBufferedGPUImage) texture;
-                    if (!db.isValid()) return false;
-                    writeSlotIdx = db.selectWriteSlotIndex();
-                    targetSlot = db.getSlot(writeSlotIdx);
-                    front = db.getFrontBuffer();
-                    needPrimeFromFront = db.hasPublishedFrame() && front != null && front != targetSlot;
-                } else {
-                    db = null;
-                    writeSlotIdx = -1;
-                    targetSlot = null;
-                    front = null;
-                    needPrimeFromFront = false;
-                }
+                if (removed || (expectedRevision >= 0 && expectedRevision != revision)) return false;
+                writing = true;
             }
-
-            if (db == null || targetSlot == null) {
-                boolean copied;
-                boolean wakeGl = false;
-                synchronized (renderLock) {
-                    if (!hasPixelStorage() || !src.hasPixelStorage()) return false;
-                    copied = copyAreaInternal((short)0, (short)0, dstX, dstY, src.width, src.height, src, GraphicsContext.Function.COPY);
-                    if (!copied) {
-                        GPUImage singleGpu = activeFrontGpuImage();
-                        wakeGl = singleGpu != null && singleGpu.consumeFenceRecoveryWakeup();
-                    }
-                }
-                if (wakeGl && onDrawListener != null) {
-                    onDrawListener.run();
-                }
-                return copied;
-            }
-
-            int[] area = clipCopyArea(0, 0, dstX, dstY, src.width, src.height,
-                                      src.width, src.height, this.width, this.height);
-            if (area == null) return false;
-
-            boolean isPartial = area[2] != 0 || area[3] != 0 || area[4] != this.width || area[5] != this.height;
-            ByteBuffer dstBuf = targetSlot.lockForWrite();
-            if (dstBuf == null) {
-                if (targetSlot.consumeFenceRecoveryWakeup() && onDrawListener != null) {
-                    // Coalesced wake-up so RENDERMODE_WHEN_DIRTY GL thread runs recoverFenceFaultOnGlThread().
-                    onDrawListener.run();
-                }
-                return false;
-            }
-            boolean copySucceeded = false;
             try {
-                short dstStride = targetSlot.getStride();
-                if (isPartial) {
-                    if (needPrimeFromFront) {
-                        if (front == null || front == targetSlot) return false;
-                        ByteBuffer frontBuf = front.lockForRead();
-                        if (frontBuf == null) return false;
-                        try {
-                            pixelCopier.copy((short)0, (short)0, (short)0, (short)0, this.width, this.height,
-                                     front.getStride(), dstStride, frontBuf, dstBuf);
-                            frontBuf.rewind();
-                            dstBuf.rewind();
-                        } finally {
-                            front.unlock();
-                        }
-                    } else if (!db.hasPublishedFrame()) {
-                        zeroBuffer(dstBuf, (dstStride & 0xFFFF) * (this.height & 0xFFFF) * 4);
-                    }
-                }
-
-                GPUImage srcGpu = src.activeFrontGpuImage();
-                ByteBuffer srcBuf = srcGpu != null ? srcGpu.lockForRead() : src.data;
-                if (srcBuf != null) {
-                    short srcStride = srcGpu != null ? srcGpu.getStride() : src.width;
-                    try {
-                        pixelCopier.copy((short)area[0], (short)area[1], (short)area[2], (short)area[3],
-                                 (short)area[4], (short)area[5], srcStride, dstStride, srcBuf, dstBuf);
-                        dstBuf.rewind();
-                        srcBuf.rewind();
-                        copySucceeded = true;
-                    } finally {
-                        if (srcGpu != null) srcGpu.unlock();
-                    }
-                }
+                return copyPresent(src, dstX, dstY, metrics);
             } finally {
-                targetSlot.unlock();
+                synchronized (renderLock) { writing = false; }
             }
+        }
+    }
 
-            if (!copySucceeded) return false;
+    private boolean copyPresent(Drawable src, short dstX, short dstY, PresentationMetrics metrics) {
+        final DoubleBufferedGPUImage db;
+        final int writeSlotIdx;
+        final GPUImage targetSlot;
+        final GPUImage front;
+        final boolean needPrimeFromFront;
+        synchronized (renderLock) {
+            if (texture instanceof DoubleBufferedGPUImage) {
+                db = (DoubleBufferedGPUImage) texture;
+                if (!db.isValid()) return false;
+                writeSlotIdx = db.selectWriteSlotIndex();
+                targetSlot = db.getSlot(writeSlotIdx);
+                front = activeFrontGpuImage();
+                needPrimeFromFront = (direct != null || db.hasPublishedFrame()) && front != null && front != targetSlot;
+            } else {
+                db = null;
+                writeSlotIdx = -1;
+                targetSlot = null;
+                front = null;
+                needPrimeFromFront = false;
+            }
+        }
 
-            boolean published;
+        if (db == null || targetSlot == null) {
+            boolean copied;
+            boolean wakeGl = false;
             synchronized (renderLock) {
-                if (texture == db && db.isValid()) {
-                    db.publishWrittenSlot(writeSlotIdx);
-                    published = true;
-                } else {
-                    published = false;
+                if (!hasPixelStorage() || !src.hasPixelStorage()) return false;
+                if (direct != null && (dstX != 0 || dstY != 0 || src.width < width || src.height < height)
+                        && !materializeDirect()) return false;
+                copied = copyAreaInternal((short)0, (short)0, dstX, dstY, src.width, src.height, src, GraphicsContext.Function.COPY, metrics);
+                if (copied) replaceDirect(null);
+                else {
+                    GPUImage singleGpu = activeFrontGpuImage();
+                    wakeGl = singleGpu != null && singleGpu.consumeFenceRecoveryWakeup();
                 }
             }
-            if (published && onDrawListener != null) {
-                onDrawListener.run();
+            Runnable listener = onDrawListener;
+            if (wakeGl && listener != null) {
+                listener.run();
             }
-            return published;
+            return copied;
         }
+
+        int[] area = clipCopyArea(0, 0, dstX, dstY, src.width, src.height,
+                                  src.width, src.height, this.width, this.height);
+        if (area == null) return false;
+
+        boolean isPartial = area[2] != 0 || area[3] != 0 || area[4] != this.width || area[5] != this.height;
+        ByteBuffer dstBuf = targetSlot.lockForWrite();
+        if (dstBuf == null) {
+            Runnable listener = onDrawListener;
+            if (targetSlot.consumeFenceRecoveryWakeup() && listener != null) {
+                // Coalesced wake-up so RENDERMODE_WHEN_DIRTY GL thread runs recoverFenceFaultOnGlThread().
+                listener.run();
+            }
+            return false;
+        }
+        boolean copySucceeded = false;
+        long copyNanos = 0;
+        try {
+            short dstStride = targetSlot.getStride();
+            if (isPartial) {
+                if (needPrimeFromFront) {
+                    if (front == null || front == targetSlot) return false;
+                    ByteBuffer frontBuf = front.lockForRead();
+                    if (frontBuf == null) return false;
+                    try {
+                        long start = System.nanoTime();
+                        pixelCopier.copy((short)0, (short)0, (short)0, (short)0, this.width, this.height,
+                                 front.getStride(), dstStride, frontBuf, dstBuf);
+                        copyNanos += System.nanoTime() - start;
+                        frontBuf.rewind();
+                        dstBuf.rewind();
+                    } finally {
+                        front.unlock();
+                    }
+                } else if (!db.hasPublishedFrame()) {
+                    zeroBuffer(dstBuf, (dstStride & 0xFFFF) * (this.height & 0xFFFF) * 4);
+                }
+            }
+
+            GPUImage srcGpu = src.activeFrontGpuImage();
+            ByteBuffer srcBuf = srcGpu != null ? srcGpu.lockForRead() : src.data;
+            if (srcBuf != null) {
+                short srcStride = srcGpu != null ? srcGpu.getStride() : src.dataStride;
+                try {
+                    long start = System.nanoTime();
+                    pixelCopier.copy((short)area[0], (short)area[1], (short)area[2], (short)area[3],
+                             (short)area[4], (short)area[5], srcStride, dstStride, srcBuf, dstBuf);
+                    copyNanos += System.nanoTime() - start;
+                    dstBuf.rewind();
+                    srcBuf.rewind();
+                    copySucceeded = true;
+                } finally {
+                    if (srcGpu != null) srcGpu.unlock();
+                }
+            }
+        } finally {
+            targetSlot.unlock();
+        }
+
+        if (!copySucceeded) return false;
+        if (metrics != null) metrics.copy(copyNanos);
+
+        boolean published;
+        synchronized (renderLock) {
+            if (!removed && texture == db && db.isValid()) {
+                db.publishWrittenSlot(writeSlotIdx);
+                published = db.getFrontIndex() == writeSlotIdx;
+                if (published) {
+                    replaceDirect(null);
+                    softwareDirty = false;
+                    revision++;
+                }
+            } else {
+                published = false;
+            }
+        }
+        Runnable listener = onDrawListener;
+        if (published && listener != null) listener.run();
+        return published;
     }
 
     public void copyArea(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable) {
@@ -368,10 +560,18 @@ public class Drawable extends XResource {
     }
 
     public void copyArea(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable, GraphicsContext.Function gcFunction) {
-        copyAreaInternal(srcX, srcY, dstX, dstY, width, height, drawable, gcFunction);
+        synchronized (presentWriteLock) {
+            synchronized (renderLock) {
+                if (removed || !materializeDirect()) return;
+                synchronized (drawable.renderLock) {
+                    copyAreaInternal(srcX, srcY, dstX, dstY, width, height, drawable, gcFunction, null);
+                }
+            }
+        }
     }
 
-    private boolean copyAreaInternal(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable, GraphicsContext.Function gcFunction) {
+    private boolean copyAreaInternal(short srcX, short srcY, short dstX, short dstY, short width, short height,
+                                     Drawable drawable, GraphicsContext.Function gcFunction, PresentationMetrics metrics) {
         int[] area = clipCopyArea(srcX, srcY, dstX, dstY, width, height,
                                  drawable.width, drawable.height, this.width, this.height);
         if (area == null) return false;
@@ -382,7 +582,7 @@ public class Drawable extends XResource {
         width = (short)area[4];
         height = (short)area[5];
 
-        GPUImage dstGpu = activeFrontGpuImage();
+        GPUImage dstGpu = backingFront();
         GPUImage srcGpu = drawable.activeFrontGpuImage();
         boolean sameGpu = dstGpu != null && dstGpu == srcGpu;
         ByteBuffer dstBuf = dstGpu != null ? dstGpu.lockForWrite() : this.data;
@@ -391,10 +591,12 @@ public class Drawable extends XResource {
             ByteBuffer srcBuf = sameGpu ? dstBuf : (srcGpu != null ? srcGpu.lockForRead() : drawable.data);
             if (srcBuf == null) return false;
             try {
-                short srcStride = srcGpu != null ? srcGpu.getStride() : drawable.width;
-                short dstStride = dstGpu != null ? dstGpu.getStride() : this.width;
+                short srcStride = srcGpu != null ? srcGpu.getStride() : drawable.dataStride;
+                short dstStride = dstGpu != null ? dstGpu.getStride() : dataStride;
                 if (gcFunction == GraphicsContext.Function.COPY) {
+                    long start = metrics == null ? 0 : System.nanoTime();
                     pixelCopier.copy(srcX, srcY, dstX, dstY, width, height, srcStride, dstStride, srcBuf, dstBuf);
+                    if (metrics != null) metrics.copy(System.nanoTime() - start);
                 } else {
                     copyAreaOp(srcX, srcY, dstX, dstY, width, height, srcStride, dstStride, srcBuf, dstBuf, gcFunction.ordinal());
                 }
@@ -410,8 +612,7 @@ public class Drawable extends XResource {
             if (dstGpu != null) dstGpu.unlock();
         }
 
-        if (texture != null) texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+        changed(dstX, dstY, width, height);
         return true;
     }
 
@@ -420,6 +621,14 @@ public class Drawable extends XResource {
     }
 
     public void fillRect(int x, int y, int width, int height, int color) {
+        synchronized (presentWriteLock) {
+            synchronized (renderLock) {
+                if (!removed && materializeDirect()) fillRectLocked(x, y, width, height, color);
+            }
+        }
+    }
+
+    private void fillRectLocked(int x, int y, int width, int height, int color) {
         x = (short)Mathf.clamp(x, 0, this.width-1);
         y = (short)Mathf.clamp(y, 0, this.height-1);
         if ((x + width) > this.width) width = (short)((this.width - x));
@@ -428,7 +637,7 @@ public class Drawable extends XResource {
         GPUImage gpuDst = activeFrontGpuImage();
         ByteBuffer dstBuf = gpuDst != null ? gpuDst.lockForWrite() : this.data;
         if (dstBuf == null) return;
-        short dstStride = gpuDst != null ? gpuDst.getStride() : this.width;
+        short dstStride = gpuDst != null ? gpuDst.getStride() : dataStride;
         try {
             fillRect((short)x, (short)y, (short)width, (short)height, color, dstStride, dstBuf);
             dstBuf.rewind();
@@ -439,8 +648,7 @@ public class Drawable extends XResource {
             if (gpuDst != null) gpuDst.unlock();
         }
 
-        if (texture != null) texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+        changed(x, y, width, height);
     }
 
     public void drawLines(int color, int lineWidth, short... points) {
@@ -450,6 +658,15 @@ public class Drawable extends XResource {
     }
 
     public void drawLine(int x0, int y0, int x1, int y1, int color, int lineWidth) {
+        synchronized (presentWriteLock) {
+            synchronized (renderLock) {
+                if (!removed && materializeDirect()) drawLineLocked(x0, y0, x1, y1, color, lineWidth);
+            }
+        }
+    }
+
+    private void drawLineLocked(int x0, int y0, int x1, int y1, int color, int lineWidth) {
+        if (lineWidth <= 0 || lineWidth > width || lineWidth > height) return;
         x0 = Mathf.clamp(x0, 0, width-lineWidth);
         y0 = Mathf.clamp(y0, 0, height-lineWidth);
         x1 = Mathf.clamp(x1, 0, width-lineWidth);
@@ -458,7 +675,7 @@ public class Drawable extends XResource {
         GPUImage gpuDst = activeFrontGpuImage();
         ByteBuffer dstBuf = gpuDst != null ? gpuDst.lockForWrite() : this.data;
         if (dstBuf == null) return;
-        short dstStride = gpuDst != null ? gpuDst.getStride() : this.width;
+        short dstStride = gpuDst != null ? gpuDst.getStride() : dataStride;
         try {
             drawLine((short)x0, (short)y0, (short)x1, (short)y1, color, (short)lineWidth, dstStride, dstBuf);
             dstBuf.rewind();
@@ -469,11 +686,19 @@ public class Drawable extends XResource {
             if (gpuDst != null) gpuDst.unlock();
         }
 
-        if (texture != null) texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+        changed(Math.min(x0, x1), Math.min(y0, y1),
+            Math.abs(x1 - x0) + lineWidth, Math.abs(y1 - y0) + lineWidth);
     }
 
     public void drawAlphaMaskedBitmap(byte foreRed, byte foreGreen, byte foreBlue, byte backRed, byte backGreen, byte backBlue, Drawable srcDrawable, Drawable maskDrawable) {
+        synchronized (presentWriteLock) {
+            synchronized (renderLock) {
+                if (!removed && materializeDirect()) drawAlphaMaskedBitmapLocked(foreRed, foreGreen, foreBlue, backRed, backGreen, backBlue, srcDrawable, maskDrawable);
+            }
+        }
+    }
+
+    private void drawAlphaMaskedBitmapLocked(byte foreRed, byte foreGreen, byte foreBlue, byte backRed, byte backGreen, byte backBlue, Drawable srcDrawable, Drawable maskDrawable) {
         GPUImage gpuDst = activeFrontGpuImage();
         GPUImage gpuSrc = srcDrawable.activeFrontGpuImage();
         GPUImage gpuMask = maskDrawable.activeFrontGpuImage();
@@ -503,8 +728,7 @@ public class Drawable extends XResource {
             if (gpuDst != null) gpuDst.unlock();
         }
 
-        if (texture != null) texture.setNeedsUpdate(true);
-        if (onDrawListener != null) onDrawListener.run();
+        changed(0, 0, width, height);
     }
 
     private static native void drawBitmap(short width, short height, ByteBuffer srcData, ByteBuffer dstData);

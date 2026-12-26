@@ -2,9 +2,7 @@ package com.winlator.cmod.xserver;
 
 import android.util.SparseArray;
 
-import com.winlator.cmod.core.Callback;
-import com.winlator.cmod.renderer.GLRenderer;
-import com.winlator.cmod.renderer.Texture;
+import com.winlator.cmod.xserver.extensions.PresentExtension;
 
 public class DrawableManager extends XResourceManager implements XResourceManager.OnResourceLifecycleListener {
     private final XServer xServer;
@@ -45,36 +43,22 @@ public class DrawableManager extends XResourceManager implements XResourceManage
         return drawable;
     }
 
-    public void removeDrawable(int id) {
-        Drawable drawable = drawables.get(id);
-        if (drawable == null) {
-            throw new IllegalStateException("Attempting to remove non-existent Drawable with id " + id);
-        }
-        if (!drawable.hasPixelStorage()) {
-            throw new IllegalStateException("Drawable with id " + id + " has no pixel storage during removal.");
-        }
-
-        final Texture texture;
-        synchronized (drawable.renderLock) {
-            texture = drawable.getTexture();
-            drawable.setTexture(null);
-        }
-        GLRenderer renderer = xServer.getRenderer();
-        if (texture != null) {
-            if (renderer != null && renderer.isSurfaceActive() && renderer.xServerView != null) {
-                renderer.xServerView.queueEvent(texture::destroy);
-            } else {
-                texture.destroy();
-            }
-        }
-
-        Callback<Drawable> onDestroyListener = drawable.getOnDestroyListener();
-        if (onDestroyListener != null) onDestroyListener.call(drawable);
-
-        drawable.setOnDrawListener(null);
-        drawables.remove(id);
+    /** The caller installs either a mapped fd or an AHB before dropping the manager lock. */
+    public Drawable createImportedDrawable(int id, short width, short height, Visual visual) {
+        if (id == 0 || drawables.indexOfKey(id) >= 0) return null;
+        Drawable drawable = new Drawable(id, width, height, visual, true, false);
+        drawables.put(id, drawable);
+        return drawable;
     }
 
+    public void removeDrawable(int id) {
+        Drawable drawable = drawables.get(id);
+        if (drawable == null) return;
+        // Remove the XID immediately. In-flight work refers to this exact drawable, never a
+        // replacement with the same id. Defer native unmap/deletion past the last reader.
+        drawables.remove(id);
+        drawable.dispose(PresentExtension::executeCopy);
+    }
 
     @Override
     public void onFreeResource(XResource resource) {

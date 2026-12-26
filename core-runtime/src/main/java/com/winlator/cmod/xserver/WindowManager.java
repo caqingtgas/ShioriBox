@@ -24,6 +24,7 @@ import com.winlator.cmod.xserver.events.UnmapNotify;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 public class WindowManager extends XResourceManager {
     public enum FocusRevertTo {NONE, POINTER_ROOT, PARENT}
@@ -38,7 +39,7 @@ public class WindowManager extends XResourceManager {
     private long lastFocusChangeTime;
     private long focusRequestCount;
     private long focusChangeCount;
-    private final ArrayList<OnWindowModificationListener> onWindowModificationListeners = new ArrayList<>();
+    private final CopyOnWriteArrayList<OnWindowModificationListener> onWindowModificationListeners = new CopyOnWriteArrayList<>();
 
     public interface OnWindowModificationListener {
         default void onMapWindow(Window window) {}
@@ -516,7 +517,9 @@ public class WindowManager extends XResourceManager {
     }
 
     public void addOnWindowModificationListener(OnWindowModificationListener onWindowModificationListener) {
-        onWindowModificationListeners.add(onWindowModificationListener);
+        // Preserve reverse registration order. A snapshot iterator also tolerates concurrent
+        // Surface removal while an asynchronous Present is notifying content listeners.
+        onWindowModificationListeners.add(0, onWindowModificationListener);
     }
 
     public void removeOnWindowModificationListener(OnWindowModificationListener onWindowModificationListener) {
@@ -524,50 +527,50 @@ public class WindowManager extends XResourceManager {
     }
 
     private void triggerOnMapWindow(Window window) {
-        for (int i = onWindowModificationListeners.size()-1; i >= 0; i--) {
-            onWindowModificationListeners.get(i).onMapWindow(window);
+        for (OnWindowModificationListener listener : onWindowModificationListeners) {
+            listener.onMapWindow(window);
         }
     }
 
     private void triggerOnUnmapWindow(Window window, boolean focusReverted) {
-        for (int i = onWindowModificationListeners.size()-1; i >= 0; i--) {
-            onWindowModificationListeners.get(i).onUnmapWindow(window, focusReverted);
+        for (OnWindowModificationListener listener : onWindowModificationListeners) {
+            listener.onUnmapWindow(window, focusReverted);
         }
     }
 
     public void triggerOnDestroyWindow(Window window) {
-    	for (int i = onWindowModificationListeners.size()-1; i >= 0; i--) {
-        	onWindowModificationListeners.get(i).onDestroyWindow(window);
+        for (OnWindowModificationListener listener : onWindowModificationListeners) {
+            listener.onDestroyWindow(window);
         }
     }
 
     private void triggerOnChangeWindowZOrder(Window window) {
-        for (int i = onWindowModificationListeners.size()-1; i >= 0; i--) {
-            onWindowModificationListeners.get(i).onChangeWindowZOrder(window);
+        for (OnWindowModificationListener listener : onWindowModificationListeners) {
+            listener.onChangeWindowZOrder(window);
         }
     }
 
     protected void triggerOnUpdateWindowContent(Window window) {
-        for (int i = onWindowModificationListeners.size()-1; i >= 0; i--) {
-            onWindowModificationListeners.get(i).onUpdateWindowContent(window);
+        for (OnWindowModificationListener listener : onWindowModificationListeners) {
+            listener.onUpdateWindowContent(window);
         }
     }
 
     protected void triggerOnUpdateWindowGeometry(Window window, boolean resized) {
-        for (int i = onWindowModificationListeners.size()-1; i >= 0; i--) {
-            onWindowModificationListeners.get(i).onUpdateWindowGeometry(window, resized);
+        for (OnWindowModificationListener listener : onWindowModificationListeners) {
+            listener.onUpdateWindowGeometry(window, resized);
         }
     }
 
     public void triggerOnUpdateWindowAttributes(Window window, Bitmask mask) {
-        for (int i = onWindowModificationListeners.size()-1; i >= 0; i--) {
-            onWindowModificationListeners.get(i).onUpdateWindowAttributes(window, mask);
+        for (OnWindowModificationListener listener : onWindowModificationListeners) {
+            listener.onUpdateWindowAttributes(window, mask);
         }
     }
 
     public void triggerOnModifyWindowProperty(Window window, Property property) {
-        for (int i = onWindowModificationListeners.size()-1; i >= 0; i--) {
-            onWindowModificationListeners.get(i).onModifyWindowProperty(window, property);
+        for (OnWindowModificationListener listener : onWindowModificationListeners) {
+            listener.onModifyWindowProperty(window, property);
         }
     }
 

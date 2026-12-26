@@ -3,11 +3,14 @@ package com.winlator.cmod.renderer;
 import android.opengl.GLES20;
 
 import java.nio.Buffer;
-import java.nio.FloatBuffer;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 public class VertexAttribute {
     private Buffer buffer;
     private int bufferId = 0;
+    private long generation;
+    private int locationProgram;
     private int location = -1;
     private final String name;
     private final byte itemSize;
@@ -19,20 +22,29 @@ public class VertexAttribute {
     }
 
     public int getLocation() {
-        return location;
+        return generation == Texture.getActiveContextGeneration() ? location : -1;
     }
 
     public void put(float[] array) {
-        buffer = FloatBuffer.wrap(array);
+        buffer = ByteBuffer.allocateDirect(array.length * 4).order(ByteOrder.nativeOrder())
+            .asFloatBuffer().put(array).flip();
         needsUpdate = true;
     }
 
     public void update() {
+        long current = Texture.getActiveContextGeneration();
+        if (current != generation) {
+            generation = current;
+            bufferId = locationProgram = 0;
+            location = -1;
+            needsUpdate = true;
+        }
         if (!needsUpdate || buffer == null) return;
         if (bufferId == 0) {
             int[] bufferIds = new int[1];
             GLES20.glGenBuffers(1, bufferIds, 0);
             bufferId = bufferIds[0];
+            if (bufferId == 0) return;
         }
 
         int size = buffer.limit() * 4;
@@ -45,7 +57,11 @@ public class VertexAttribute {
 
     public void bind(int programId) {
         update();
-        if (location == -1) location = GLES20.glGetAttribLocation(programId, name);
+        if (locationProgram != programId || location < 0) {
+            location = GLES20.glGetAttribLocation(programId, name);
+            locationProgram = programId;
+        }
+        if (bufferId == 0 || location < 0) return;
         GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, bufferId);
         GLES20.glEnableVertexAttribArray(location);
         GLES20.glVertexAttribPointer(location, itemSize, GLES20.GL_FLOAT, false, 0, 0);
@@ -59,11 +75,13 @@ public class VertexAttribute {
     public void destroy() {
         clear();
 
-        if (bufferId > 0) {
+        location = -1;
+        locationProgram = 0;
+        if (bufferId > 0 && generation == Texture.getActiveContextGeneration()) {
             int[] bufferIds = new int[]{bufferId};
             GLES20.glDeleteBuffers(bufferIds.length, bufferIds, 0);
-            bufferId = 0;
         }
+        bufferId = 0;
     }
 
     public void clear() {

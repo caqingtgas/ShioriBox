@@ -49,8 +49,10 @@ public class ALSARequestHandler implements RequestHandler {
                 createSharedMemory(alsaClient, outputStream);
                 break;
             case RequestCodes.WRITE:
+                if (requestLength < 0) throw new IOException("Negative PCM length");
                 ByteBuffer buffer = alsaClient.getSharedBuffer();
                 if (buffer != null) {
+                    if (requestLength > buffer.capacity()) throw new IOException("PCM exceeds shared buffer");
                     buffer.limit(requestLength);
                     alsaClient.writeDataToStream(buffer);
                 }
@@ -58,6 +60,7 @@ public class ALSARequestHandler implements RequestHandler {
                     if (inputStream.available() < requestLength) return false;
                     alsaClient.writeDataToStream(inputStream.readByteBuffer(requestLength));
                 }
+                if (alsaClient.hasOverflowed()) throw new IOException("AAudio output stalled");
                 break;
             case RequestCodes.DRAIN:
                 alsaClient.drain();

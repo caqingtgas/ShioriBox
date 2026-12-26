@@ -42,7 +42,7 @@ public class XServer {
     public final GrabManager grabManager;
     public final CursorLocker cursorLocker;
     private SHMSegmentManager shmSegmentManager;
-    private GLRenderer renderer;
+    private volatile GLRenderer renderer;
     private WinHandler winHandler;
     private final EnumMap<Lockable, ReentrantLock> locks = new EnumMap<>(Lockable.class);
     private static final int MAX_WINDOW_TREE_DUMP_NODES = 128;
@@ -118,7 +118,15 @@ public class XServer {
     }
 
     public void setRenderer(GLRenderer renderer) {
+        GLRenderer previous = this.renderer;
         this.renderer = renderer;
+        if (previous != null && previous != renderer) {
+            previous.onSurfaceDetached();
+            windowManager.removeOnWindowModificationListener(previous);
+            try (XLock ignored = lock(Lockable.INPUT_DEVICE)) {
+                pointer.removeOnPointerMotionListener(previous);
+            }
+        }
     }
 
     public WinHandler getWinHandler() {
@@ -449,7 +457,9 @@ public class XServer {
         extensions.put(BigReqExtension.MAJOR_OPCODE, new BigReqExtension());
         extensions.put(MITSHMExtension.MAJOR_OPCODE, new MITSHMExtension());
         extensions.put(DRI3Extension.MAJOR_OPCODE, new DRI3Extension());
-        extensions.put(PresentExtension.MAJOR_OPCODE, new PresentExtension());
+        PresentExtension present = new PresentExtension();
+        extensions.put(PresentExtension.MAJOR_OPCODE, present);
+        windowManager.addOnResourceLifecycleListener(present);
         extensions.put(SyncExtension.MAJOR_OPCODE, new SyncExtension());
     }
 
@@ -547,7 +557,7 @@ public class XServer {
         Drawable content = window.getContent();
         String drawableDesc;
         if (content != null) {
-            Texture tex = content.getTexture();
+            Texture tex = content.getDisplayTexture();
             String texName = tex != null ? tex.getClass().getSimpleName() : "null";
             drawableDesc = "(" + content.width + "x" + content.height + "," + texName + ")";
         } else {

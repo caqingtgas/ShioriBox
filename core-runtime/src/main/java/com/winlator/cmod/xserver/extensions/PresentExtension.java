@@ -2,13 +2,10 @@ package com.winlator.cmod.xserver.extensions;
 
 import static com.winlator.cmod.xserver.XClientRequestHandler.RESPONSE_CODE_SUCCESS;
 
-import android.util.SparseArray;
-
 import com.winlator.cmod.core.XServerTelemetry;
-import com.winlator.cmod.renderer.DoubleBufferedGPUImage;
-import com.winlator.cmod.renderer.GLRenderer;
-import com.winlator.cmod.renderer.GPUImage;
-import com.winlator.cmod.renderer.Texture;
+import com.winlator.cmod.renderer.PresentationMetrics;
+import com.winlator.cmod.xconnector.Client;
+import com.winlator.cmod.xconnector.XConnectorEpoll;
 import com.winlator.cmod.xconnector.XInputStream;
 import com.winlator.cmod.xconnector.XOutputStream;
 import com.winlator.cmod.xconnector.XStreamLock;
@@ -16,6 +13,8 @@ import com.winlator.cmod.xserver.Bitmask;
 import com.winlator.cmod.xserver.Drawable;
 import com.winlator.cmod.xserver.Pixmap;
 import com.winlator.cmod.xserver.Window;
+import com.winlator.cmod.xserver.XResource;
+import com.winlator.cmod.xserver.XResourceManager;
 import com.winlator.cmod.xserver.XClient;
 import com.winlator.cmod.xserver.XLock;
 import com.winlator.cmod.xserver.XServer;
@@ -28,15 +27,42 @@ import com.winlator.cmod.xserver.events.PresentCompleteNotify;
 import com.winlator.cmod.xserver.events.PresentIdleNotify;
 
 import java.io.IOException;
+import java.util.HashMap;
+import java.util.Map;
 
-public class PresentExtension implements Extension {
+public class PresentExtension implements Extension, XResourceManager.OnResourceLifecycleListener {
     public static final byte MAJOR_OPCODE = -103;
     private static final int FAKE_INTERVAL = 1000000 / 60;
     public enum Kind {PIXMAP, MSC_NOTIFY}
     public enum Mode {COPY, FLIP, SKIP}
-    private final SparseArray<Event> events = new SparseArray<>();
-    private SyncExtension syncExtension;
-    private int presentCount = 0;
+    private final Map<Integer, Event> events = new HashMap<>();
+    private volatile Event[] subscriptions = new Event[0];
+    private final PresentPipeline pipeline = new PresentPipeline();
+    private static final int OPTION_COPY = 1 << 1;
+
+    public interface Display {
+        boolean isSurfaceActive();
+        void requestPresentation();
+        void queuePresentationEvent(Runnable action);
+    }
+
+    public void onGlFrame(Display display) { pipeline.onGlFrame(display); }
+    public void bindingFailed(Drawable target) { pipeline.bindingFailed(target); }
+    public void onSurfaceDetached(Display display) { pipeline.onDetach(display); }
+    public PresentationMetrics getMetrics() { return pipeline.metrics; }
+    public static void executeCopy(Runnable work) { PresentPipeline.COPIES.execute(work); }
+
+    public void removeClient(XClient client) {
+        synchronized (events) {
+            if (events.values().removeIf(event -> event.client == client)) refreshSubscriptions();
+        }
+    }
+
+    @Override public void onFreeResource(XResource resource) {
+        synchronized (events) {
+            if (events.values().removeIf(event -> event.window == resource)) refreshSubscriptions();
+        }
+    }
 
     private static abstract class ClientOpcodes {
         private static final byte QUERY_VERSION = 0;
@@ -72,28 +98,9 @@ public class PresentExtension implements Extension {
         return 0;
     }
 
-    private void sendIdleNotify(Window window, Pixmap pixmap, int serial, int idleFence) {
-        if (idleFence != 0 && syncExtension != null) syncExtension.setTriggered(idleFence);
-
-        synchronized (events) {
-            for (int i = 0; i < events.size(); i++) {
-                Event event = events.valueAt(i);
-                if (event.window == window && event.mask.isSet(PresentIdleNotify.getEventMask())) {
-                    event.client.sendEvent(new PresentIdleNotify(event.id, window, pixmap, serial, idleFence));
-                }
-            }
-        }
-    }
-
-    private void sendCompleteNotify(Window window, int serial, Kind kind, Mode mode, long ust, long msc) {
-        synchronized (events) {
-            for (int i = 0; i < events.size(); i++) {
-                Event event = events.valueAt(i);
-                if (event.window == window && event.mask.isSet(PresentCompleteNotify.getEventMask())) {
-                    event.client.sendEvent(new PresentCompleteNotify(event.id, window, serial, kind, mode, ust, msc));
-                }
-            }
-        }
+    // Allocate only when the subscription set changes, never per frame or during socket I/O.
+    private void refreshSubscriptions() {
+        subscriptions = events.values().toArray(new Event[0]);
     }
 
     private static void queryVersion(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
@@ -135,63 +142,75 @@ public class PresentExtension implements Extension {
         }
     }
 
-    private void presentPixmap(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
+    private void presentPixmap(XClient client, XInputStream inputStream) throws XRequestError {
+        long arrival = System.nanoTime();
         int windowId = inputStream.readInt();
         int pixmapId = inputStream.readInt();
         int serial = inputStream.readInt();
-        inputStream.skip(8);
+        int validRegion = inputStream.readInt();
+        int updateRegion = inputStream.readInt();
         short xOff = inputStream.readShort();
         short yOff = inputStream.readShort();
-        inputStream.skip(8);
+        inputStream.skip(4); // target CRTC
+        int waitFence = inputStream.readInt();
         int idleFence = inputStream.readInt();
+        int options = inputStream.readInt();
         inputStream.skip(client.getRemainingRequestLength());
+        boolean whole = validRegion == 0 && updateRegion == 0 && (options & OPTION_COPY) == 0;
 
-        final Window window = client.xServer.windowManager.getWindow(windowId);
-        if (window == null) throw new BadWindow(windowId);
+        XServer server = client.xServer;
+        SyncExtension sync = server.getExtension(SyncExtension.MAJOR_OPCODE);
+        Runnable trigger = idleFence == 0 || sync == null ? null : sync.idleTrigger(idleFence);
+        Client connection = client.getConnectionClient();
+        XConnectorEpoll connector = connection == null ? null : connection.getEpollConnector();
+        PresentPipeline.Frame frame;
+        long lockStart = System.nanoTime();
+        try (XLock ignored = server.lock(XServer.Lockable.WINDOW_MANAGER, XServer.Lockable.PIXMAP_MANAGER)) {
+            pipeline.metrics.lockWait(System.nanoTime() - lockStart);
+            Window window = server.windowManager.getWindow(windowId);
+            if (window == null) throw new BadWindow(windowId);
+            Pixmap pixmap = server.pixmapManager.getPixmap(pixmapId);
+            if (pixmap == null) throw new BadPixmap(pixmapId);
+            Drawable content = window.getContent();
+            if (content == null || pixmap.drawable == null) throw new BadMatch();
+            int dst = content.visual != null ? content.visual.depth : 24;
+            int src = pixmap.drawable.visual != null ? pixmap.drawable.visual.depth : 24;
+            if (dst != src && !((dst == 24 || dst == 32) && (src == 24 || src == 32))) throw new BadMatch();
 
-        final Pixmap pixmap = client.xServer.pixmapManager.getPixmap(pixmapId);
-        if (pixmap == null) throw new BadPixmap(pixmapId);
-
-        Drawable content = window.getContent();
-        if (content == null || pixmap.drawable == null) {
-            XServerTelemetry.log("Present", "BadMatch null drawable winId=" + windowId + " pixmapId=" + pixmapId);
-            throw new BadMatch();
+            Event[] listeners = subscriptions;
+            // A client may itself send TriggerFence after Present. Keep that connection readable.
+            boolean paused = waitFence == 0 && connector != null && connector.pauseClient(connection, () -> {});
+            pipeline.metrics.arrived(arrival);
+            frame = pipeline.new Frame(content, pixmap, server.getRenderer(), xOff, yOff, arrival, mode -> {
+                try {
+                    long ust = System.nanoTime() / 1000;
+                    for (Event e : listeners) {
+                        if (e.window != window || !e.mask.isSet(PresentCompleteNotify.getEventMask())) continue;
+                        e.client.sendEvent(new PresentCompleteNotify(e.id, window, serial, Kind.PIXMAP, mode,
+                            ust, ust / FAKE_INTERVAL));
+                    }
+                } finally {
+                    if (paused) connector.resumeClient(connection);
+                }
+                Runnable listener = content.getOnDrawListener();
+                if (mode == Mode.FLIP && listener != null) listener.run();
+            }, () -> {
+                if (trigger != null) trigger.run();
+                for (Event e : listeners) {
+                    if (e.window != window || !e.mask.isSet(PresentIdleNotify.getEventMask())) continue;
+                    e.client.sendEvent(new PresentIdleNotify(e.id, window, pixmap, serial, idleFence));
+                }
+            });
         }
-        int contentDepth = content.visual != null ? content.visual.depth : 24;
-        int pixmapDepth = pixmap.drawable.visual != null ? pixmap.drawable.visual.depth : 24;
-        boolean depthCompat = (contentDepth == pixmapDepth) ||
-            ((contentDepth == 24 || contentDepth == 32) && (pixmapDepth == 24 || pixmapDepth == 32));
-        if (!depthCompat) {
-            XServerTelemetry.log("Present", "BadMatch depth mismatch winDepth=" + contentDepth + " pixmapDepth=" + pixmapDepth);
-            throw new BadMatch();
-        }
 
-        long ust = System.nanoTime() / 1000;
-        long msc = ust / FAKE_INTERVAL;
-
-        final Mode mode;
-        if (!content.hasPixelStorage() || !pixmap.drawable.hasPixelStorage()) {
-            mode = Mode.SKIP;
-            XServerTelemetry.log("Present", "SKIP presentPixmap missing storage winId=" + windowId +
-                " pixmapId=" + pixmapId + " contentStorage=" + content.hasPixelStorage() +
-                " pixmapStorage=" + pixmap.drawable.hasPixelStorage());
-        } else {
-            boolean presented = content.presentFrom(pixmap.drawable, xOff, yOff);
-            mode = presented ? Mode.COPY : Mode.SKIP;
-        }
-        sendIdleNotify(window, pixmap, serial, idleFence);
-        sendCompleteNotify(window, serial, Kind.PIXMAP, mode, ust, msc);
-
-        presentCount++;
-        if (presentCount <= 10 || presentCount % 120 == 0) {
-            Texture currentTex = content.getTexture();
-            String texType = currentTex != null ? currentTex.getClass().getSimpleName() : "null";
-            XServerTelemetry.log("Present", "presentPixmap #" + presentCount +
-                " winId=" + windowId + " pixmapId=" + pixmapId +
-                " size=" + pixmap.drawable.width + "x" + pixmap.drawable.height +
-                " contentDepth=" + contentDepth + " pixmapDepth=" + pixmapDepth +
-                " texType=" + texType);
-        }
+        if (waitFence != 0 && sync != null) {
+            try {
+                sync.afterPresentFence(waitFence, () -> frame.submit(whole), frame::skip);
+            } catch (XRequestError e) {
+                frame.skip();
+                throw e;
+            }
+        } else frame.submit(whole);
     }
 
     private void selectInput(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
@@ -199,91 +218,41 @@ public class PresentExtension implements Extension {
         int windowId = inputStream.readInt();
         Bitmask mask = new Bitmask(inputStream.readInt());
 
-        Window window = client.xServer.windowManager.getWindow(windowId);
-        if (window == null) throw new BadWindow(windowId);
-
-        Drawable content = window.getContent();
-        boolean upgraded = false;
-        if (GPUImage.isSupported() && !mask.isEmpty() && content != null && content.width > 0 && content.height > 0) {
-            Texture oldToDestroy = null;
-            synchronized (content.renderLock) {
-                final Texture oldTexture = content.getTexture();
-                boolean alreadyMatchingGpuImage = (oldTexture instanceof DoubleBufferedGPUImage)
-                    && ((DoubleBufferedGPUImage) oldTexture).getWidth() == content.width
-                    && ((DoubleBufferedGPUImage) oldTexture).getHeight() == content.height
-                    && ((DoubleBufferedGPUImage) oldTexture).isValid();
-                if (!alreadyMatchingGpuImage) {
-                    GPUImage upgradedTexture = new DoubleBufferedGPUImage(content.width, content.height);
-                    if (!upgradedTexture.isValid()) {
-                        upgradedTexture.destroy();
-                        upgradedTexture = new GPUImage(content.width, content.height);
-                    }
-                    if (upgradedTexture.isValid() && content.upgradeToGpuTexture(upgradedTexture)) {
-                        upgraded = true;
-                        oldToDestroy = oldTexture;
-                    } else {
-                        XServerTelemetry.log("Present", "selectInput GPUImage upgrade/migration failed winId=" + windowId +
-                            " size=" + content.width + "x" + content.height + ", keeping existing " +
-                            (oldTexture != null ? oldTexture.getClass().getSimpleName() : "null"));
-                        upgradedTexture.destroy();
-                    }
+        try (XLock ignored = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER)) {
+            Window window = client.xServer.windowManager.getWindow(windowId);
+            if (window == null) throw new BadWindow(windowId);
+            synchronized (events) {
+                Event event = events.get(eventId);
+                if (event != null && (event.window != window || event.client != client)) throw new BadMatch();
+                if (mask.isEmpty()) events.remove(eventId);
+                else {
+                    Event next = new Event();
+                    next.id = eventId;
+                    next.window = window;
+                    next.client = client;
+                    next.mask = mask;
+                    events.put(eventId, next);
                 }
-            }
-            if (oldToDestroy != null) {
-                GLRenderer renderer = client.xServer.getRenderer();
-                if (renderer != null && renderer.isSurfaceActive() && renderer.xServerView != null) {
-                    renderer.xServerView.queueEvent(oldToDestroy::destroy);
-                } else {
-                    oldToDestroy.destroy();
-                }
+                refreshSubscriptions();
             }
         }
-
-        XServerTelemetry.log("Present", "selectInput eventId=" + eventId + " winId=" + windowId +
-            " mask=0x" + Integer.toHexString(mask.getBits()) +
-            " size=" + (content != null ? content.width + "x" + content.height : "null") +
-            " gpuUpgraded=" + upgraded +
-            " tex=" + (content != null && content.getTexture() != null ? content.getTexture().getClass().getSimpleName() : "null"));
-
-        synchronized (events) {
-            Event event = events.get(eventId);
-            if (event != null) {
-                if (event.window != window || event.client != client) throw new BadMatch();
-
-                if (!mask.isEmpty()) {
-                    event.mask = mask;
-                }
-                else events.remove(eventId);
-            }
-            else {
-                event = new Event();
-                event.id = eventId;
-                event.window = window;
-                event.client = client;
-                event.mask = mask;
-                events.put(eventId, event);
-            }
-        }
+        // Allocate/migrate the writable backing lazily on the copy worker. A pure scan-out
+        // window needs neither two extra AHBs nor a full-frame migration on SelectInput.
     }
 
     @Override
     public void handleRequest(XClient client, XInputStream inputStream, XOutputStream outputStream) throws IOException, XRequestError {
         int opcode = client.getRequestData();
-        if (syncExtension == null) syncExtension = client.xServer.getExtension(SyncExtension.MAJOR_OPCODE);
 
         switch (opcode) {
             case ClientOpcodes.QUERY_VERSION :
                 queryVersion(client, inputStream, outputStream);
                 break;
             case ClientOpcodes.PRESENT_PIXMAP:
-                try (XLock lock = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER, XServer.Lockable.PIXMAP_MANAGER)) {
-                    presentPixmap(client, inputStream, outputStream);
-                }
+                presentPixmap(client, inputStream);
                 break;
             case ClientOpcodes.SELECT_INPUT:
-                try (XLock lock = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER)) {
-                    selectInput(client, inputStream, outputStream);
-                }
+                selectInput(client, inputStream, outputStream);
                 break;
             case ClientOpcodes.QUERY_CAPABILITIES:
                 queryCapabilities(client, inputStream, outputStream);

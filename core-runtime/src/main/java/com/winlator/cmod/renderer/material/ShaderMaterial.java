@@ -6,12 +6,17 @@ import android.util.Log;
 
 import androidx.collection.ArrayMap;
 
+import com.winlator.cmod.renderer.Texture;
+
 public class ShaderMaterial {
     public int programId;
+    private long generation;
+    private boolean uniformsDirty = true;
     private final ArrayMap<String, Integer> uniforms = new ArrayMap<>();
 
     public void setUniformNames(String... names) {
         uniforms.clear();
+        uniformsDirty = true;
         for (String name : names) uniforms.put(name, -1);
     }
 
@@ -50,6 +55,12 @@ public class ShaderMaterial {
 
         GLES20.glDeleteShader(vertexShaderId);
         GLES20.glDeleteShader(fragmentShaderId);
+        GLES20.glGetProgramiv(programId, GLES20.GL_LINK_STATUS, compiled, 0);
+        if (compiled[0] == 0) {
+            String error = GLES20.glGetProgramInfoLog(programId);
+            GLES20.glDeleteProgram(programId);
+            throw new IllegalStateException("GL program link failed: " + error);
+        }
         return programId;
     }
 
@@ -61,20 +72,38 @@ public class ShaderMaterial {
         return "";
     }
 
-    public void use() {
-        if (programId == 0) programId = compileShaders(getVertexShader(), getFragmentShader());
-        GLES20.glUseProgram(programId);
+    private void invalidateProgram() {
+        programId = 0;
+        uniformsDirty = true;
+        for (int i = 0; i < uniforms.size(); i++) uniforms.setValueAt(i, -1);
+    }
 
-        for (int i = 0; i < uniforms.size(); i++) {
-            int location = uniforms.valueAt(i);
-            if (location == -1) {
-                String name = uniforms.keyAt(i);
-                uniforms.put(name, GLES20.glGetUniformLocation(programId, name));
-            }
+    private void checkGeneration() {
+        long current = Texture.getActiveContextGeneration();
+        if (generation != current) {
+            invalidateProgram();
+            generation = current;
         }
     }
 
+    public void use() {
+        checkGeneration();
+        if (programId == 0) programId = compileShaders(getVertexShader(), getFragmentShader());
+        if (uniformsDirty) {
+            for (int i = 0; i < uniforms.size(); i++) {
+                uniforms.setValueAt(i, GLES20.glGetUniformLocation(programId, uniforms.keyAt(i)));
+            }
+            uniformsDirty = false;
+        }
+        GLES20.glUseProgram(programId);
+    }
+
+    public boolean hasUniform(String name) {
+        return uniforms.containsKey(name);
+    }
+
     public int getUniformLocation(String name) {
+        checkGeneration();
         Integer location = uniforms.get(name);
         if (location == null) {
             Log.e("ShaderMaterial", "Uniform " + name + " is not registered in setUniformNames().");
@@ -88,8 +117,10 @@ public class ShaderMaterial {
 
 
     public void destroy() {
-        GLES20.glDeleteProgram(programId);
-        programId = 0;
+        if (programId != 0 && generation == Texture.getActiveContextGeneration()) {
+            GLES20.glDeleteProgram(programId);
+        }
+        invalidateProgram();
     }
 
     public void setUniformVec2(String uniformName, float x, float y) {

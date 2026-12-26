@@ -107,6 +107,32 @@ public class SyncExtension implements Extension {
         }
     }
 
+    /** Capture identity at request time. A delayed Idle must not signal a reused XID. */
+    Runnable idleTrigger(int id) {
+        final Fence expected;
+        synchronized (fences) { expected = fences.get(id); }
+        return () -> {
+            synchronized (fences) {
+                if (expected != null && fences.get(id) == expected) setTriggered(id);
+            }
+        };
+    }
+
+    void afterPresentFence(int id, Runnable ready, Runnable skip) throws BadFence {
+        synchronized (fences) {
+            Fence fence = fences.get(id);
+            if (fence == null) throw new BadFence(id);
+            if (!fence.triggered) {
+                awaitFenceAsync(new int[]{id}, cancel -> true, () -> {
+                    if (fences.get(id) == fence && fence.triggered) ready.run();
+                    else skip.run();
+                }, skip);
+                return;
+            }
+        }
+        ready.run();
+    }
+
     void createFence(int id, boolean initiallyTriggered) throws BadIdChoice {
         synchronized (fences) {
             if (fences.containsKey(id)) throw new BadIdChoice(id);

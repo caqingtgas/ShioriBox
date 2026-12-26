@@ -3,6 +3,7 @@ package com.winlator.cmod.renderer;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -53,12 +54,13 @@ public class DoubleBufferedGPUImageTest {
         int allocCalls = 0;
         boolean fenceSyncSupported = true;
         int glFinishFallbacks = 0;
-        int waitReturnStatus = GPUImage.FENCE_SIGNALED;
+        volatile int waitReturnStatus = GPUImage.FENCE_SIGNALED;
         boolean failReadLock = false;
         final Set<Long> failCreateImageForAhbs = new HashSet<>();
-        Runnable onWaitFenceEntered = null;
+        volatile Runnable onWaitFenceEntered = null;
 
         final Map<Long, ByteBuffer> liveAhbs = new HashMap<>();
+        final Map<Long, Integer> extraRefs = new HashMap<>();
         final Set<Long> releasedAhbs = new HashSet<>();
         final Map<Long, Boolean> lockedMode = new HashMap<>(); // true=write, false=read
         final List<String> ops = new ArrayList<>();
@@ -93,6 +95,9 @@ public class DoubleBufferedGPUImageTest {
             outDims[0] = widthOverride;
             outDims[1] = heightOverride;
             outDims[2] = strideOverride;
+            outDims[3] = 5;
+            outDims[4] = 0x103;
+            outDims[5] = 1;
             return true;
         }
 
@@ -119,7 +124,17 @@ public class DoubleBufferedGPUImageTest {
         }
 
         @Override
+        public void acquireHardwareBuffer(long ptr) {
+            if (!liveAhbs.containsKey(ptr)) throw new AssertionError("acquiring freed AHB");
+            extraRefs.merge(ptr, 1, Integer::sum);
+        }
+
+        @Override
         public void releaseHardwareBuffer(long ptr) {
+            if (extraRefs.getOrDefault(ptr, 0) > 0) {
+                extraRefs.merge(ptr, -1, Integer::sum);
+                return;
+            }
             if (lockedMode.containsKey(ptr)) {
                 throw new IllegalStateException("AHardwareBuffer_release while locked on " + ptr);
             }
@@ -434,5 +449,100 @@ public class DoubleBufferedGPUImageTest {
         assertTrue("First slot must be released when second slot allocation fails", bridge.liveAhbs.isEmpty());
         assertEquals(Set.of(100L), bridge.releasedAhbs);
         db.destroy();
+    }
+
+    @Test public void importedAhbPinsMetadataAndLatestFenceAcrossPixmapDestruction() {
+        FakeGlBridge gl = new FakeGlBridge();
+        gl.currentCtx = "gen1";
+        Texture.setGlBridgeForTesting(gl);
+        Texture.onGlContextActive();
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        bridge.widthOverride = 800;
+        bridge.heightOverride = 600;
+        bridge.strideOverride = 832;
+        GPUImage src = new GPUImage(3, GPUImage.DRI3_AHB, bridge);
+        assertEquals(800, src.getWidth());
+        assertEquals(600, src.getHeight());
+        assertEquals(832, src.getStride());
+        assertEquals(5, src.getBufferFormat());
+        assertEquals(0x100000103L, src.getUsage());
+        assertNull(src.lockForWrite());
+        GPUImage.DisplayLease lease = src.acquireForDisplay(() -> {});
+        assertNotNull(lease);
+        src.allocateTexture((short)800, (short)600, null);
+        int firstId = src.getTextureId();
+        src.allocateTexture((short)800, (short)600, null);
+        assertEquals(firstId, src.getTextureId());
+        gl.currentCtx = "gen2";
+        Texture.onGlContextActive();
+        src.allocateTexture((short)800, (short)600, null);
+        assertNotEquals(firstId, src.getTextureId());
+        assertEquals(1, bridge.liveImages.size());
+        lease.sampledOnGlThread();
+        lease.sampledOnGlThread();
+        assertEquals(1, bridge.liveSyncs.size());
+        assertTrue(bridge.destroyedSyncs.contains(5000L));
+        src.destroy();
+        assertTrue(src.isValid());
+        assertNull(src.acquireForDisplay(() -> {}));
+        assertFalse(lease.tryRelease(0));
+        lease.retire();
+        bridge.waitReturnStatus = GPUImage.FENCE_TIMEOUT;
+        assertFalse(lease.tryRelease(0));
+        assertTrue(bridge.liveAhbs.containsKey(100L));
+        bridge.waitReturnStatus = GPUImage.FENCE_SIGNALED;
+        assertTrue(lease.tryRelease(0));
+        assertTrue(lease.tryRelease(0));
+        assertEquals(List.of(5001L, 5001L), bridge.waitedSyncs);
+        assertTrue(bridge.liveAhbs.isEmpty());
+        assertTrue(bridge.liveImages.isEmpty());
+        assertFalse(src.isValid());
+    }
+
+    @Test public void importedFenceErrorRequiresOriginalContextFinishBeforeRelease() {
+        FakeGlBridge gl = new FakeGlBridge();
+        gl.currentCtx = "owner";
+        Texture.setGlBridgeForTesting(gl);
+        Texture.onGlContextActive();
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        GPUImage image = new GPUImage(3, GPUImage.DRI3_AHB, bridge);
+        GPUImage.DisplayLease lease = image.acquireForDisplay(() -> {});
+        lease.sampledOnGlThread();
+        lease.retire();
+        bridge.waitReturnStatus = GPUImage.FENCE_ERROR;
+        assertFalse(lease.tryRelease(0));
+        assertTrue(lease.needsGlFinish());
+        gl.currentCtx = null;
+        assertFalse(lease.finishOnGlThread());
+        assertFalse(lease.tryRelease(0));
+        gl.currentCtx = "owner";
+        assertTrue(lease.finishOnGlThread());
+        assertTrue(lease.tryRelease(0));
+        assertEquals(1, bridge.glFinishFallbacks);
+        image.destroy();
+    }
+
+    @Test public void aNewContextCannotSupersedeTheOldContextsUnfinishedRead() {
+        FakeGlBridge gl = new FakeGlBridge();
+        gl.currentCtx = "before";
+        Texture.setGlBridgeForTesting(gl);
+        Texture.onGlContextActive();
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        GPUImage image = new GPUImage(3, GPUImage.DRI3_AHB, bridge);
+        GPUImage.DisplayLease lease = image.acquireForDisplay(() -> {});
+        lease.sampledOnGlThread();
+        gl.currentCtx = "after";
+        Texture.onGlContextCreated();
+        lease.sampledOnGlThread();
+        lease.retire();
+        assertEquals(2, bridge.liveSyncs.size());
+        assertTrue(lease.finishOnGlThread());
+        assertEquals(Set.of(5000L), bridge.liveSyncs);
+        bridge.waitReturnStatus = GPUImage.FENCE_TIMEOUT;
+        assertFalse(lease.tryRelease(0));
+        bridge.waitReturnStatus = GPUImage.FENCE_SIGNALED;
+        assertTrue(lease.tryRelease(0));
+        assertTrue(bridge.liveSyncs.isEmpty());
+        image.destroy();
     }
 }

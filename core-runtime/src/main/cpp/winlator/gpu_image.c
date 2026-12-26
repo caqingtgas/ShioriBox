@@ -13,6 +13,7 @@
 #include <jni.h>
 #include <limits.h>
 #include <pthread.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,7 @@ typedef struct {
 typedef struct {
     EGLDisplay display;
     EGLSyncKHR sync;
+    int fd; // Exported sync_file survives EGLDisplay teardown.
 } FenceSyncHandle;
 
 static pthread_once_t g_egl_sync_once = PTHREAD_ONCE_INIT;
@@ -37,7 +39,22 @@ static PFNEGLCREATESYNCKHRPROC g_eglCreateSyncKHR = NULL;
 static PFNEGLDESTROYSYNCKHRPROC g_eglDestroySyncKHR = NULL;
 static PFNEGLCLIENTWAITSYNCKHRPROC g_eglClientWaitSyncKHR = NULL;
 
+static PFNEGLDUPNATIVEFENCEFDANDROIDPROC g_eglDupNativeFenceFDANDROID;
+
+static int has_extension(const char *list, const char *name) {
+    if (!list) return 0;
+    size_t n = strlen(name);
+    const char *p = list;
+    while ((p = strstr(p, name)) != NULL) {
+        if ((p == list || p[-1] == ' ') && (p[n] == ' ' || !p[n])) return 1;
+        p += n;
+    }
+    return 0;
+}
+
 static void init_egl_sync_procs(void) {
+    g_eglDupNativeFenceFDANDROID = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)
+        eglGetProcAddress("eglDupNativeFenceFDANDROID");
     g_eglCreateSyncKHR = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
     g_eglDestroySyncKHR = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
     g_eglClientWaitSyncKHR = (PFNEGLCLIENTWAITSYNCKHRPROC)eglGetProcAddress("eglClientWaitSyncKHR");
@@ -94,14 +111,14 @@ static ImageKhrHandle* createImageKHR(AHardwareBuffer* hardwareBuffer, int textu
         clientBuffer,
         attribList
     );
-    if (!imageKHR) {
+    if (imageKHR == EGL_NO_IMAGE_KHR) {
         LOGW("createImageKHR: eglCreateImageKHR failed eglErr=0x%x", eglGetError());
         AHardwareBuffer_release(hardwareBuffer);
         return NULL;
     }
 
     // Drain any unrelated prior GL errors so only our bind/target errors fail this call.
-    while (glGetError() != GL_NO_ERROR) {}
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {}
 
     glBindTexture(GL_TEXTURE_2D, (GLuint)textureId);
     GLenum glErr = glGetError();
@@ -230,8 +247,9 @@ Java_com_winlator_cmod_renderer_GPUImage_describeHardwareBuffer(
         return JNI_FALSE;
     }
 
-    jint dims[3] = {(jint)buffDesc.width, (jint)buffDesc.height, (jint)buffDesc.stride};
-    (*env)->SetIntArrayRegion(env, outDims, 0, 3, dims);
+    jint dims[] = {(jint)buffDesc.width, (jint)buffDesc.height, (jint)buffDesc.stride,
+                   (jint)buffDesc.format, (jint)buffDesc.usage, (jint)(buffDesc.usage >> 32)};
+    (*env)->SetIntArrayRegion(env, outDims, 0, (*env)->GetArrayLength(env, outDims) >= 6 ? 6 : 3, dims);
     return JNI_TRUE;
 }
 
@@ -304,6 +322,13 @@ Java_com_winlator_cmod_renderer_GPUImage_unlockHardwareBuffer(JNIEnv *env, jclas
 }
 
 JNIEXPORT void JNICALL
+Java_com_winlator_cmod_renderer_GPUImage_acquireHardwareBuffer(JNIEnv *env, jclass obj, jlong ptr) {
+    (void)env;
+    (void)obj;
+    if (ptr) AHardwareBuffer_acquire((AHardwareBuffer *)(intptr_t)ptr);
+}
+
+JNIEXPORT void JNICALL
 Java_com_winlator_cmod_renderer_GPUImage_releaseHardwareBuffer(JNIEnv *env, jclass obj, jlong hardwareBufferPtr) {
     (void)env;
     (void)obj;
@@ -356,10 +381,15 @@ Java_com_winlator_cmod_renderer_GPUImage_createFenceSync(JNIEnv *env, jclass obj
         return 0;
     }
 
-    EGLSyncKHR sync = g_eglCreateSyncKHR(eglDisplay, EGL_SYNC_FENCE_KHR, NULL);
-    if (sync == EGL_NO_SYNC_KHR) {
-        return 0;
+    const char *ext = eglQueryString(eglDisplay, EGL_EXTENSIONS);
+    if (!has_extension(ext, "EGL_KHR_fence_sync")) return 0;
+    EGLSyncKHR sync = EGL_NO_SYNC_KHR;
+    if (g_eglDupNativeFenceFDANDROID && has_extension(ext, "EGL_ANDROID_native_fence_sync")) {
+        sync = g_eglCreateSyncKHR(eglDisplay, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
     }
+    int native = sync != EGL_NO_SYNC_KHR;
+    if (!native) sync = g_eglCreateSyncKHR(eglDisplay, EGL_SYNC_FENCE_KHR, NULL);
+    if (sync == EGL_NO_SYNC_KHR) return 0;
     FenceSyncHandle *handle = (FenceSyncHandle *)malloc(sizeof(FenceSyncHandle));
     if (!handle) {
         g_eglDestroySyncKHR(eglDisplay, sync);
@@ -368,6 +398,11 @@ Java_com_winlator_cmod_renderer_GPUImage_createFenceSync(JNIEnv *env, jclass obj
     handle->display = eglDisplay;
     handle->sync = sync;
     glFlush();
+    handle->fd = native ? g_eglDupNativeFenceFDANDROID(eglDisplay, sync) : -1;
+    if (handle->fd >= 0) {
+        g_eglDestroySyncKHR(eglDisplay, sync);
+        handle->sync = EGL_NO_SYNC_KHR;
+    }
     return (jlong)(intptr_t)handle;
 }
 
@@ -390,6 +425,16 @@ Java_com_winlator_cmod_renderer_GPUImage_waitFenceSync(
     }
     FenceSyncHandle *handle = (FenceSyncHandle *)(intptr_t)syncHandlePtr;
     pthread_once(&g_egl_sync_once, init_egl_sync_procs);
+    if (handle->fd >= 0) {
+        struct pollfd fd = {.fd = handle->fd, .events = POLLIN};
+        int ms = timeoutNs <= 0 ? 0 : (timeoutNs / 1000000 >= INT_MAX ? INT_MAX :
+                                      (int)((timeoutNs + 999999) / 1000000));
+        int rc = poll(&fd, 1, ms);
+        if (rc == 0 || (rc < 0 && errno == EINTR)) return -1;
+        close(handle->fd);
+        free(handle);
+        return rc > 0 && (fd.revents & POLLIN) && !(fd.revents & (POLLERR | POLLNVAL)) ? 1 : 0;
+    }
     if (!g_eglClientWaitSyncKHR || !g_eglDestroySyncKHR || handle->display == EGL_NO_DISPLAY) {
         if (g_eglDestroySyncKHR && handle->display != EGL_NO_DISPLAY && handle->sync != EGL_NO_SYNC_KHR) {
             g_eglDestroySyncKHR(handle->display, handle->sync);
@@ -425,6 +470,7 @@ Java_com_winlator_cmod_renderer_GPUImage_destroyFenceSync(JNIEnv *env, jclass ob
     }
     FenceSyncHandle *handle = (FenceSyncHandle *)(intptr_t)syncHandlePtr;
     pthread_once(&g_egl_sync_once, init_egl_sync_procs);
+    if (handle->fd >= 0) close(handle->fd);
     if (g_eglDestroySyncKHR && handle->display != EGL_NO_DISPLAY && handle->sync != EGL_NO_SYNC_KHR) {
         g_eglDestroySyncKHR(handle->display, handle->sync);
     }

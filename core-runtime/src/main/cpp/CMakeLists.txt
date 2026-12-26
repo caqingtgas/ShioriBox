@@ -10,12 +10,15 @@ add_compile_options(
         $<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=shioribox/cpp>
         $<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_BINARY_DIR}=shioribox/build>
 )
+if(CMAKE_ANDROID_NDK)
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_ANDROID_NDK}=shioribox/ndk>)
+endif()
 if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     add_link_options(-Wl,--strip-debug)
 endif()
 
 # Enforce Android 15+ 16 KiB ELF page alignment across all shared objects (winlator, vnlocale, adrenotools hooks)
-add_link_options(-Wl,-z,max-page-size=16384)
+add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
 
 add_subdirectory(adrenotools)
 
