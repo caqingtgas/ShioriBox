@@ -43,24 +43,46 @@ class HotfixRulesSyncer(
     private val client: OkHttpClient = defaultHttpClient(),
     private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
 ) {
+    // Serialize HTTP requests, but never block the crash handler or a local reset on the network.
     private val syncMutex = Mutex()
+    private val stateLock = Any()
+    private var revision = 0L
     private val _state = MutableStateFlow(HotfixRulesState())
     val state: StateFlow<HotfixRulesState> = _state.asStateFlow()
 
-    fun initializeFromDisk(): HotfixRulesState {
-        val loaded = store.loadState()
-        HotfixRulesHolder.update(loaded.activeBundle)
-        _state.value = loaded
-        return loaded
+    private fun publish(state: HotfixRulesState): HotfixRulesState {
+        HotfixRulesHolder.update(state.activeBundle)
+        _state.value = state
+        return state
     }
+
+    fun initializeFromDisk(): HotfixRulesState = synchronized(stateLock) {
+        publish(store.loadState())
+    }
+
+    /** A local reset or quarantine supersedes a fetch which started before it. */
+    private inline fun commitFetch(startRevision: Long, update: () -> RulesSyncOutcome): RulesSyncOutcome =
+        synchronized(stateLock) {
+            if (startRevision != revision) return@synchronized RulesSyncOutcome.UpToDate
+            try {
+                update()
+            } finally {
+                publish(store.loadState())
+            }
+        }
 
     suspend fun syncIfDue(
         force: Boolean,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): RulesSyncOutcome = syncMutex.withLock {
         withContext(Dispatchers.IO) {
-            val currentState = store.loadState()
-            _state.value = currentState
+            val (currentState, startRevision) = synchronized(stateLock) {
+                publish(store.loadState()) to revision
+            }
+            fun fail(reasonZh: String): RulesSyncOutcome = commitFetch(startRevision) {
+                runCatching { store.recordCheckFailure(reasonZh, nowEpochMs) }
+                RulesSyncOutcome.Failed(reasonZh)
+            }
 
             if (!force && isWithinCooldown(currentState.lastCheckEpochMs, nowEpochMs, cooldownMs)) {
                 return@withContext RulesSyncOutcome.UpToDate
@@ -69,12 +91,12 @@ class HotfixRulesSyncer(
             val parsedRulesUrl = rulesUrl.toHttpUrlOrNull()
             val parsedSigUrl = sigUrl.toHttpUrlOrNull()
             if (parsedRulesUrl == null || parsedSigUrl == null) {
-                return@withContext failAndPersist("云端规则地址格式无效", nowEpochMs)
+                return@withContext fail("云端规则地址格式无效")
             }
             if (parsedRulesUrl.host.equals("api.github.com", ignoreCase = true) ||
                 parsedSigUrl.host.equals("api.github.com", ignoreCase = true)
             ) {
-                return@withContext failAndPersist("禁止通过受限 API 通道拉取云端规则", nowEpochMs)
+                return@withContext fail("禁止通过受限 API 通道拉取云端规则")
             }
 
             val reqBuilder = Request.Builder()
@@ -122,28 +144,20 @@ class HotfixRulesSyncer(
                 throw ce
             } catch (e: IOException) {
                 currentCoroutineContext().ensureActive()
-                return@withContext failAndPersist(
+                return@withContext fail(
                     "无法连接云端规则服务：${e.message ?: e.javaClass.simpleName}",
-                    nowEpochMs,
                 )
             } catch (t: Throwable) {
                 currentCoroutineContext().ensureActive()
-                return@withContext failAndPersist(
+                return@withContext fail(
                     "同步云端规则时发生异常：${t.message ?: t.javaClass.simpleName}",
-                    nowEpochMs,
                 )
             }
 
             when (rulesFetch) {
-                is RulesFetchResult.Failure -> failAndPersist(rulesFetch.reasonZh, nowEpochMs)
-                is RulesFetchResult.NotModified -> {
-                    store.recordCheckSuccessNoChange(
-                        etag = rulesFetch.etag,
-                        nowEpochMs = nowEpochMs,
-                    )
-                    val refreshed = store.loadState()
-                    HotfixRulesHolder.update(refreshed.activeBundle)
-                    _state.value = refreshed
+                is RulesFetchResult.Failure -> fail(rulesFetch.reasonZh)
+                is RulesFetchResult.NotModified -> commitFetch(startRevision) {
+                    store.recordCheckSuccessNoChange(etag = rulesFetch.etag, nowEpochMs = nowEpochMs)
                     RulesSyncOutcome.UpToDate
                 }
 
@@ -152,39 +166,24 @@ class HotfixRulesSyncer(
                     val signatureBase64 = when (sigResult) {
                         is SigFetchResult.Success -> sigResult.signatureBase64
                         is SigFetchResult.Failure -> {
-                            return@withContext failAndPersist(sigResult.reasonZh, nowEpochMs)
+                            return@withContext fail(sigResult.reasonZh)
                         }
                     }
 
-                    when (
-                        val applyResult = store.applyVerifiedBundle(
+                    commitFetch(startRevision) {
+                        val applied = store.applyVerifiedBundle(
                             rawJsonBytes = rulesFetch.rawJsonBytes,
                             signatureBase64 = signatureBase64,
                             etag = rulesFetch.etag,
                             nowEpochMs = nowEpochMs,
                         )
-                    ) {
-                        is RulesVerifyResult.Valid -> {
-                            HotfixRulesHolder.update(applyResult.bundle)
-                            val refreshed = store.loadState()
-                            _state.value = refreshed
-                            val unchanged = currentState.activeBundle != null &&
-                                currentState.activeBundle == applyResult.bundle
-                            if (unchanged) {
+                        when (applied) {
+                            is RulesVerifyResult.Valid -> if (currentState.activeBundle == applied.bundle) {
                                 RulesSyncOutcome.UpToDate
                             } else {
-                                RulesSyncOutcome.Updated(
-                                    rulesVersion = applyResult.bundle.rulesVersion,
-                                    notesZh = applyResult.bundle.notesZh,
-                                )
+                                RulesSyncOutcome.Updated(applied.bundle.rulesVersion, applied.bundle.notesZh)
                             }
-                        }
-
-                        is RulesVerifyResult.Rejected -> {
-                            val refreshed = store.loadState()
-                            HotfixRulesHolder.update(refreshed.activeBundle)
-                            _state.value = refreshed
-                            RulesSyncOutcome.Failed(applyResult.reason)
+                            is RulesVerifyResult.Rejected -> RulesSyncOutcome.Failed(applied.reason)
                         }
                     }
                 }
@@ -192,11 +191,10 @@ class HotfixRulesSyncer(
         }
     }
 
-    fun resetToBuiltin(clearBlockedVersions: Boolean = false): HotfixRulesState {
-        val resetState = store.resetToBuiltin(clearBlockedVersions = clearBlockedVersions)
-        HotfixRulesHolder.update(null)
-        _state.value = resetState
-        return resetState
+    fun resetToBuiltin(clearBlockedVersions: Boolean = false): HotfixRulesState = synchronized(stateLock) {
+        val reset = store.resetToBuiltin(clearBlockedVersions = clearBlockedVersions)
+        revision++
+        publish(reset)
     }
 
     fun recordBootCrash(rulesVersion: Long? = state.value.activeBundle?.rulesVersion): Long? =
@@ -205,26 +203,24 @@ class HotfixRulesSyncer(
     fun recordGamePrepareCrash(rulesVersion: Long? = state.value.activeBundle?.rulesVersion): Long? =
         recordCrash(HotfixHealthPhase.GAME_PREPARE, rulesVersion)
 
-    fun recordCrash(phase: HotfixHealthPhase, expectedRulesVersion: Long?): Long? {
+    fun recordCrash(phase: HotfixHealthPhase, expectedRulesVersion: Long?): Long? = synchronized(stateLock) {
         val quarantined = store.recordCrash(phase, expectedRulesVersion)
-        val refreshed = store.loadState()
-        if (quarantined != null) {
-            HotfixRulesHolder.update(null)
-        } else {
-            HotfixRulesHolder.update(refreshed.activeBundle)
+        if (quarantined != null) revision++
+        publish(store.loadState())
+        quarantined
+    }
+
+    fun markBootHealthy(expectedRulesVersion: Long? = state.value.activeBundle?.rulesVersion) =
+        markHealthy(HotfixHealthPhase.APP_BOOT, expectedRulesVersion)
+
+    fun markGamePrepareHealthy(expectedRulesVersion: Long? = state.value.activeBundle?.rulesVersion) =
+        markHealthy(HotfixHealthPhase.GAME_PREPARE, expectedRulesVersion)
+
+    private fun markHealthy(phase: HotfixHealthPhase, expectedRulesVersion: Long?) {
+        synchronized(stateLock) {
+            store.markPhaseHealthy(phase, expectedRulesVersion)
+            publish(store.loadState())
         }
-        _state.value = refreshed
-        return quarantined
-    }
-
-    fun markBootHealthy(expectedRulesVersion: Long? = state.value.activeBundle?.rulesVersion) {
-        store.markPhaseHealthy(HotfixHealthPhase.APP_BOOT, expectedRulesVersion)
-        _state.value = store.loadState()
-    }
-
-    fun markGamePrepareHealthy(expectedRulesVersion: Long? = state.value.activeBundle?.rulesVersion) {
-        store.markPhaseHealthy(HotfixHealthPhase.GAME_PREPARE, expectedRulesVersion)
-        _state.value = store.loadState()
     }
 
     private suspend fun fetchRequiredSignature(url: String): SigFetchResult {
@@ -263,14 +259,6 @@ class HotfixRulesSyncer(
             currentCoroutineContext().ensureActive()
             SigFetchResult.Failure("拉取云端规则签名异常：${t.message ?: t.javaClass.simpleName}")
         }
-    }
-
-    private fun failAndPersist(reasonZh: String, nowEpochMs: Long): RulesSyncOutcome.Failed {
-        runCatching { store.recordCheckFailure(reasonZh, nowEpochMs) }
-        val refreshed = runCatching { store.loadState() }.getOrDefault(_state.value)
-        HotfixRulesHolder.update(refreshed.activeBundle)
-        _state.value = refreshed
-        return RulesSyncOutcome.Failed(reasonZh)
     }
 
     private suspend fun <T> executeCancellable(

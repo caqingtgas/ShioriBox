@@ -1,6 +1,8 @@
 package io.github.caqingtgas.shioribox.data
 
 import android.content.Context
+import android.content.SharedPreferences
+import io.github.caqingtgas.shioribox.diag.AppCrashTracker
 import io.github.caqingtgas.shioribox.diag.TelemetryConfig
 import io.github.caqingtgas.shioribox.diag.isValidBearerToken
 import io.github.caqingtgas.shioribox.diag.isValidHttpsEndpointUrl
@@ -19,10 +21,16 @@ data class UserSettings(
     val autoCheckUpdates: Boolean = true,
 )
 
-class AppPreferences(context: Context) {
-    private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences(PREFS_MAIN, Context.MODE_PRIVATE)
-    private val telemetryPrefs = appContext.getSharedPreferences(PREFS_TELEMETRY_PAIRING, Context.MODE_PRIVATE)
+class AppPreferences internal constructor(
+    private val prefs: SharedPreferences,
+    private val telemetryPrefs: SharedPreferences,
+    private val advanceExitCursor: (Long) -> Unit,
+) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_MAIN, Context.MODE_PRIVATE),
+        context.applicationContext.getSharedPreferences(PREFS_TELEMETRY_PAIRING, Context.MODE_PRIVATE),
+        { timestamp -> AppCrashTracker.advanceExitCursor(context.applicationContext, timestamp) },
+    )
 
     private val _settings = MutableStateFlow(readSettings())
     val settings: StateFlow<UserSettings> = _settings.asStateFlow()
@@ -39,8 +47,10 @@ class AppPreferences(context: Context) {
             directTouchEnabled = prefs.getBoolean("direct_touch", true),
             twoFingerTapRightClick = prefs.getBoolean("two_finger_right_click", true),
             twoFingerVerticalScroll = prefs.getBoolean("two_finger_scroll", true),
-            longPressCtrlSkip = prefs.getBoolean("long_press_ctrl", true),
-            longPressThresholdMs = prefs.getLong("long_press_ms", 450L),
+            longPressCtrlSkip = prefs.getBoolean("long_press_ctrl", false),
+            longPressThresholdMs = prefs.getLong("long_press_ms", 600L),
+            tapDebounceMs = prefs.getLong("tap_debounce_ms", 140L),
+            enableSliderDrag = prefs.getBoolean("enable_slider_drag", true),
             precisionTrackpadMode = prefs.getBoolean("precision_trackpad", false),
             autoFitActiveWindow = prefs.getBoolean("auto_fit_window", true),
         )
@@ -65,6 +75,8 @@ class AppPreferences(context: Context) {
             .putBoolean("two_finger_scroll", config.twoFingerVerticalScroll)
             .putBoolean("long_press_ctrl", config.longPressCtrlSkip)
             .putLong("long_press_ms", config.longPressThresholdMs)
+            .putLong("tap_debounce_ms", config.tapDebounceMs)
+            .putBoolean("enable_slider_drag", config.enableSliderDrag)
             .putBoolean("precision_trackpad", config.precisionTrackpadMode)
             .putBoolean("auto_fit_window", config.autoFitActiveWindow)
             .apply()
@@ -90,54 +102,66 @@ class AppPreferences(context: Context) {
      * Persists user-verified pairing credentials in app-private storage (allowBackup=false).
      * Automatically activates verboseDiagnostics when enabled so D7 diagnostics stay complete in Release builds.
      */
+    @Synchronized
     fun pairTelemetry(
         endpointUrl: String,
         bearerToken: String,
         enabled: Boolean = true,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): TelemetryConfig {
-        val cleanUrl = normalizeHttpsEndpointUrl(endpointUrl)
-        val cleanToken = bearerToken.trim()
-        val effectiveEnable = enabled && isValidHttpsEndpointUrl(cleanUrl) && isValidBearerToken(cleanToken)
-        val nextGeneration = telemetryPrefs.getLong(KEY_TELEMETRY_PAIRING_GENERATION, 0L) + 1L
-        telemetryPrefs.edit()
-            .putBoolean(KEY_TELEMETRY_ENABLED, effectiveEnable)
-            .putString(KEY_TELEMETRY_URL, cleanUrl)
-            .putString(KEY_TELEMETRY_TOKEN, cleanToken)
-            .putLong(KEY_TELEMETRY_PAIRING_GENERATION, nextGeneration)
-            .putLong(KEY_TELEMETRY_PAIRED_AT_MS, nowEpochMs)
-            .commit()
-        val updated = readTelemetryConfig()
-        _telemetryConfig.value = updated
-        if (effectiveEnable && !_settings.value.verboseDiagnostics) {
-            updateVerboseDiagnostics(true)
-        }
-        return updated
+        val next = resolveTelemetryConfig(
+            storedEnabled = enabled,
+            storedUrl = endpointUrl,
+            storedToken = bearerToken,
+            pairingGeneration = _telemetryConfig.value.pairingGeneration + 1L,
+            pairedAtEpochMs = nowEpochMs,
+        )
+        require(next.isConfigured) { "远程诊断配对信息无效" }
+        advanceExitCursor(nowEpochMs)
+        commitTelemetry(next)
+        return next
     }
 
+    @Synchronized
     fun setTelemetryEnabled(enabled: Boolean) {
         val current = _telemetryConfig.value
-        val effectiveEnable = enabled && current.isConfigured
-        telemetryPrefs.edit()
-            .putBoolean(KEY_TELEMETRY_ENABLED, effectiveEnable)
-            .commit()
-        _telemetryConfig.value = readTelemetryConfig()
-        if (effectiveEnable && !_settings.value.verboseDiagnostics) {
-            updateVerboseDiagnostics(true)
+        val next = current.copy(enabled = enabled && current.isConfigured)
+        if (next.isActive && !current.isActive) {
+            // Establish the lower bound before making the restored authorization visible.
+            advanceExitCursor(System.currentTimeMillis())
         }
+        commitTelemetry(next)
     }
 
+    @Synchronized
     fun unpairTelemetry(): Long {
-        val nextGeneration = telemetryPrefs.getLong(KEY_TELEMETRY_PAIRING_GENERATION, 0L) + 1L
-        telemetryPrefs.edit()
-            .remove(KEY_TELEMETRY_ENABLED)
-            .remove(KEY_TELEMETRY_URL)
-            .remove(KEY_TELEMETRY_TOKEN)
-            .remove(KEY_TELEMETRY_PAIRED_AT_MS)
-            .putLong(KEY_TELEMETRY_PAIRING_GENERATION, nextGeneration)
-            .commit()
-        _telemetryConfig.value = readTelemetryConfig()
-        return nextGeneration
+        val next = TelemetryConfig(pairingGeneration = _telemetryConfig.value.pairingGeneration + 1L)
+        commitTelemetry(next)
+        return next.pairingGeneration
+    }
+
+    private fun commitTelemetry(next: TelemetryConfig) {
+        // SharedPreferences can change its in-memory map even when the disk write fails.
+        // Always commit a complete snapshot. Never publish credentials from a failed edit.
+        val editor = telemetryPrefs.edit()
+            .putLong(KEY_TELEMETRY_PAIRING_GENERATION, next.pairingGeneration)
+        if (next.isConfigured) {
+            editor.putBoolean(KEY_TELEMETRY_ENABLED, next.enabled)
+                .putString(KEY_TELEMETRY_URL, next.endpointUrl)
+                .putString(KEY_TELEMETRY_TOKEN, next.bearerToken)
+                .putLong(KEY_TELEMETRY_PAIRED_AT_MS, next.pairedAtEpochMs)
+        } else {
+            editor.remove(KEY_TELEMETRY_ENABLED)
+                .remove(KEY_TELEMETRY_URL)
+                .remove(KEY_TELEMETRY_TOKEN)
+                .remove(KEY_TELEMETRY_PAIRED_AT_MS)
+        }
+        if (!editor.commit()) {
+            _telemetryConfig.value = _telemetryConfig.value.copy(enabled = false)
+            error("无法保存诊断配对设置，本次运行已暂停回传，请检查可用空间后重试")
+        }
+        _telemetryConfig.value = next
+        if (next.isActive && !_settings.value.verboseDiagnostics) updateVerboseDiagnostics(true)
     }
 
     private fun readTelemetryConfig(): TelemetryConfig = resolveTelemetryConfig(

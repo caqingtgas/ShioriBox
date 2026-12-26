@@ -27,6 +27,7 @@ data class UpdateCheckMeta(
     val lastCheckEpochMs: Long = 0L,
     val lastEtag: String? = null,
     val cachedManifestJson: String? = null,
+    val cachedManifestSignature: String? = null,
 )
 
 interface UpdateCheckMetaStore {
@@ -53,22 +54,16 @@ class SharedPrefsUpdateCheckMetaStore(context: Context) : UpdateCheckMetaStore {
     override fun load(): UpdateCheckMeta = UpdateCheckMeta(
         lastCheckEpochMs = prefs.getLong(KEY_LAST_CHECK_EPOCH_MS, 0L),
         lastEtag = prefs.getString(KEY_LAST_ETAG, null)?.takeIf { it.isNotBlank() },
-        cachedManifestJson = prefs.getString(KEY_CACHED_MANIFEST_JSON, null)?.takeIf { it.isNotBlank() },
+        cachedManifestJson = prefs.getString(KEY_CACHED_MANIFEST_JSON, null),
+        cachedManifestSignature = prefs.getString(KEY_CACHED_MANIFEST_SIGNATURE, null),
     )
 
     override fun save(meta: UpdateCheckMeta) {
         prefs.edit().apply {
             putLong(KEY_LAST_CHECK_EPOCH_MS, meta.lastCheckEpochMs)
-            if (meta.lastEtag.isNullOrBlank()) {
-                remove(KEY_LAST_ETAG)
-            } else {
-                putString(KEY_LAST_ETAG, meta.lastEtag)
-            }
-            if (meta.cachedManifestJson.isNullOrBlank()) {
-                remove(KEY_CACHED_MANIFEST_JSON)
-            } else {
-                putString(KEY_CACHED_MANIFEST_JSON, meta.cachedManifestJson)
-            }
+            putString(KEY_LAST_ETAG, meta.lastEtag)
+            putString(KEY_CACHED_MANIFEST_JSON, meta.cachedManifestJson)
+            putString(KEY_CACHED_MANIFEST_SIGNATURE, meta.cachedManifestSignature)
         }.apply()
     }
 
@@ -77,6 +72,7 @@ class SharedPrefsUpdateCheckMetaStore(context: Context) : UpdateCheckMetaStore {
         private const val KEY_LAST_CHECK_EPOCH_MS = "last_check_epoch_ms"
         private const val KEY_LAST_ETAG = "last_etag"
         private const val KEY_CACHED_MANIFEST_JSON = "cached_manifest_json"
+        private const val KEY_CACHED_MANIFEST_SIGNATURE = "cached_manifest_signature"
     }
 }
 
@@ -86,7 +82,7 @@ class AppUpdateChecker(
     private val allowedApkUrlPrefix: String = ReleaseManifestValidator.ALLOWED_APK_URL_PREFIX,
     private val client: OkHttpClient = defaultHttpClient(),
     private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
-    private val requireSignature: Boolean = false,
+    private val requireSignature: Boolean = true,
     private val publicKeySpkiBase64: String = HotfixRulesConstants.PINNED_P256_PUBLIC_KEY_SPKI_B64,
 ) {
     constructor(context: Context) : this(metaStore = SharedPrefsUpdateCheckMetaStore(context))
@@ -97,14 +93,12 @@ class AppUpdateChecker(
         deviceSdkInt: Int = Build.VERSION.SDK_INT,
         nowEpochMs: Long = System.currentTimeMillis(),
     ): UpdateCheckResult = withContext(Dispatchers.IO) {
-        val meta = runCatching { metaStore.load() }.getOrDefault(UpdateCheckMeta())
+        val meta = runCatching { metaStore.load() }.getOrElse {
+            return@withContext rejectCache("本地更新缓存已损坏，请重新检查更新")
+        }
 
         if (!force && isWithinCooldown(meta.lastCheckEpochMs, nowEpochMs, cooldownMs)) {
-            return@withContext evaluateCachedManifest(
-                cachedManifestJson = meta.cachedManifestJson,
-                currentVersionCode = currentVersionCode,
-                deviceSdkInt = deviceSdkInt,
-            )
+            return@withContext evaluateCachedManifest(meta, currentVersionCode, deviceSdkInt)
         }
 
         val parsedManifestUrl = manifestUrl.toHttpUrlOrNull()
@@ -167,23 +161,15 @@ class AppUpdateChecker(
         when (manifestFetch) {
             is ManifestFetchOutcome.Error -> UpdateCheckResult.Failed(manifestFetch.messageZh)
             is ManifestFetchOutcome.NotModified -> {
-                runCatching {
-                    metaStore.save(
-                        meta.copy(
-                            lastCheckEpochMs = nowEpochMs,
-                            lastEtag = manifestFetch.etag,
-                        ),
-                    )
+                val result = evaluateCachedManifest(meta, currentVersionCode, deviceSdkInt)
+                if (result !is UpdateCheckResult.Failed) {
+                    metaStore.save(meta.copy(lastCheckEpochMs = nowEpochMs, lastEtag = manifestFetch.etag))
                 }
-                evaluateCachedManifest(
-                    cachedManifestJson = meta.cachedManifestJson,
-                    currentVersionCode = currentVersionCode,
-                    deviceSdkInt = deviceSdkInt,
-                )
+                result
             }
 
             is ManifestFetchOutcome.Downloaded -> {
-                val sigOutcome = fetchOptionalSignature("$manifestUrl.sig")
+                val sigOutcome = fetchSignature("$manifestUrl.sig")
                 val signatureBase64 = when (sigOutcome) {
                     is SignatureFetchOutcome.Present -> sigOutcome.signatureBase64
                     SignatureFetchOutcome.Absent -> null
@@ -200,23 +186,30 @@ class AppUpdateChecker(
                     signatureBase64 = signatureBase64,
                     publicKeySpkiBase64 = publicKeySpkiBase64,
                 )
-                if (validation is UpdateCheckResult.UpdateAvailable || validation is UpdateCheckResult.UpToDate) {
-                    runCatching {
-                        metaStore.save(
-                            UpdateCheckMeta(
-                                lastCheckEpochMs = nowEpochMs,
-                                lastEtag = manifestFetch.etag,
-                                cachedManifestJson = manifestFetch.rawBytes.toString(Charsets.UTF_8),
-                            ),
-                        )
-                    }
+                if (validation is UpdateCheckResult.Failed) {
+                    metaStore.save(UpdateCheckMeta())
+                } else if (signatureBase64 != null) {
+                    // Store the signed representation verbatim, including whitespace and the final newline.
+                    val json = runCatching { manifestFetch.rawBytes.decodeToString(throwOnInvalidSequence = true) }
+                        .getOrElse { return@withContext rejectCache("版本清单编码无效") }
+                    metaStore.save(
+                        UpdateCheckMeta(
+                            lastCheckEpochMs = nowEpochMs,
+                            lastEtag = manifestFetch.etag,
+                            cachedManifestJson = json,
+                            cachedManifestSignature = signatureBase64,
+                        ),
+                    )
+                } else {
+                    // Explicitly unsigned development responses cannot seed an ETag or cooldown.
+                    metaStore.save(UpdateCheckMeta())
                 }
                 validation
             }
         }
     }
 
-    private suspend fun fetchOptionalSignature(sigUrl: String): SignatureFetchOutcome {
+    private suspend fun fetchSignature(sigUrl: String): SignatureFetchOutcome {
         val parsedSigUrl = sigUrl.toHttpUrlOrNull()
             ?: return if (requireSignature) {
                 SignatureFetchOutcome.Error("版本清单签名地址格式无效")
@@ -285,23 +278,31 @@ class AppUpdateChecker(
         }
     }
 
+    private fun rejectCache(messageZh: String): UpdateCheckResult.Failed {
+        metaStore.save(UpdateCheckMeta())
+        return UpdateCheckResult.Failed(messageZh)
+    }
+
     private fun evaluateCachedManifest(
-        cachedManifestJson: String?,
+        meta: UpdateCheckMeta,
         currentVersionCode: Int,
         deviceSdkInt: Int,
     ): UpdateCheckResult {
-        val raw = cachedManifestJson?.takeIf { it.isNotBlank() } ?: return UpdateCheckResult.UpToDate
-        val validated = ReleaseManifestValidator.parseAndValidate(
+        val raw = meta.cachedManifestJson
+        val signature = meta.cachedManifestSignature
+        if (raw.isNullOrBlank() || signature.isNullOrBlank() || signature.length > MAX_SIGNATURE_BYTES) {
+            return rejectCache("缓存的版本清单或签名不完整，请重新检查更新")
+        }
+        val result = ReleaseManifestValidator.parseAndValidate(
             rawBytes = raw.toByteArray(Charsets.UTF_8),
             currentVersionCode = currentVersionCode,
             deviceSdkInt = deviceSdkInt,
             allowedApkUrlPrefix = allowedApkUrlPrefix,
-            signatureBase64 = null,
+            signatureBase64 = signature,
+            publicKeySpkiBase64 = publicKeySpkiBase64,
         )
-        return when (validated) {
-            is UpdateCheckResult.UpdateAvailable -> validated
-            UpdateCheckResult.UpToDate, is UpdateCheckResult.Failed -> UpdateCheckResult.UpToDate
-        }
+        if (result is UpdateCheckResult.Failed) return rejectCache(result.messageZh)
+        return result
     }
 
     private suspend fun <T> executeCancellable(

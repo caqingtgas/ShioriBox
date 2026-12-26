@@ -220,7 +220,7 @@ class AppUpdateAndRulesSyncTest {
         val lastIfNoneMatch = AtomicReference<String?>(null)
         val keyPair = generateP256KeyPair()
         val pubB64 = Base64.getEncoder().encodeToString(keyPair.public.encoded)
-        val sigMode = AtomicReference("404") // "404", "valid", "bad"
+        val sigMode = AtomicReference("valid") // "404", "valid", "bad"
 
         LocalHttpServer { req ->
             when (req.path) {
@@ -290,7 +290,7 @@ class AppUpdateAndRulesSyncTest {
             )
 
             val t0 = 1_700_000_000_000L
-            // 1. Initial fetch (sig 404 fallback compatible)
+            // 1. Initial fetch stores a complete signed response.
             val first = checker.checkForUpdate(force = false, currentVersionCode = 21, deviceSdkInt = 35, nowEpochMs = t0)
             assertTrue(first is UpdateCheckResult.UpdateAvailable)
             assertEquals(1, manifestHits.get())
@@ -328,6 +328,8 @@ class AppUpdateAndRulesSyncTest {
             assertEquals(2, manifestHits.get())
             assertEquals("\"rel-v22\"", lastIfNoneMatch.get())
             assertEquals(t1, metaStore.load().lastCheckEpochMs)
+            val cachedMeta = metaStore.load()
+            assertFalse(cachedMeta.cachedManifestSignature.isNullOrBlank())
 
             // 4. Fresh fetch with HTTP 200 bad .sig MUST be rejected
             sigMode.set("bad")
@@ -349,6 +351,50 @@ class AppUpdateAndRulesSyncTest {
                 nowEpochMs = t1 + 2000L,
             )
             assertTrue(validSigResult is UpdateCheckResult.UpdateAvailable)
+
+            // A 304 must authenticate the original bytes. Even trailing whitespace changes the signature.
+            metaStore.save(cachedMeta.copy(cachedManifestJson = cachedMeta.cachedManifestJson + " "))
+            assertTrue(checker.checkForUpdate(true, 21, 35, t1 + 3000) is UpdateCheckResult.Failed)
+            assertEquals(UpdateCheckMeta(), metaStore.load())
+
+            // No silent fallback to the old unsigned production protocol.
+            sigMode.set("404")
+            assertTrue(checker.checkForUpdate(true, 21, 35, t1 + 4000) is UpdateCheckResult.Failed)
+            assertEquals(UpdateCheckMeta(), metaStore.load())
+            val unsignedDevelopmentChecker = AppUpdateChecker(
+                metaStore = metaStore,
+                manifestUrl = "${server.baseUrl}/release-manifest.json",
+                allowedApkUrlPrefix = "${server.baseUrl}/downloads/",
+                client = testHttpClient(),
+                requireSignature = false,
+            )
+            assertTrue(unsignedDevelopmentChecker.checkForUpdate(true, 21, 35, t1 + 5000) is UpdateCheckResult.UpdateAvailable)
+            assertEquals(UpdateCheckMeta(), metaStore.load())
+        }
+    }
+
+    @Test
+    fun cooldownChecksExactUtf8PayloadAndRejectsDamagedOrUnsignedCache(): Unit = runBlocking {
+        val key = generateP256KeyPair()
+        val manifest = json.encodeToString(sampleManifest()) + "\n"
+        val valid = UpdateCheckMeta(1000L, "v1", manifest, signP256Base64(key, manifest.toByteArray()))
+        val store = InMemoryUpdateCheckMetaStore(valid)
+        val checker = AppUpdateChecker(
+            metaStore = store,
+            publicKeySpkiBase64 = Base64.getEncoder().encodeToString(key.public.encoded),
+        )
+        assertTrue(checker.checkForUpdate(false, 21, 35, 1001L) is UpdateCheckResult.UpdateAvailable)
+        val invalidJson = "incomplete"
+        for (broken in listOf(
+            valid.copy(cachedManifestJson = manifest.trimEnd()),
+            valid.copy(cachedManifestSignature = "invalid"),
+            valid.copy(cachedManifestSignature = null),
+            valid.copy(cachedManifestJson = null),
+            valid.copy(cachedManifestJson = invalidJson, cachedManifestSignature = signP256Base64(key, invalidJson.toByteArray())),
+        )) {
+            store.save(broken)
+            assertTrue(checker.checkForUpdate(false, 21, 35, 1001L) is UpdateCheckResult.Failed)
+            assertEquals(UpdateCheckMeta(), store.load())
         }
     }
 
@@ -415,7 +461,7 @@ class AppUpdateAndRulesSyncTest {
             assertEquals(1, downloadHits.get())
             assertTrue(progressList.isNotEmpty())
             assertEquals(100, progressList.last().percent)
-            assertFalse(File(cacheDir, "${AppUpdateDownloader.UPDATES_SUBDIR}/${manifest.apkFileName}.part").exists())
+            assertFalse(apkFile.parentFile!!.listFiles().orEmpty().any { it.extension == "part" })
 
             // 2. Reuse verified APK without hitting network again
             val reuseResult = downloader.downloadVerifiedApk(
@@ -439,7 +485,7 @@ class AppUpdateAndRulesSyncTest {
             )
             assertTrue(badResult.isFailure)
             val updatesDir = File(cacheDir, AppUpdateDownloader.UPDATES_SUBDIR)
-            assertFalse(File(updatesDir, "ShioriBox-bad.apk.part").exists())
+            assertFalse(updatesDir.listFiles().orEmpty().any { it.extension == "part" })
             assertFalse(File(updatesDir, "ShioriBox-bad.apk").exists())
         }
     }
@@ -498,6 +544,10 @@ class AppUpdateAndRulesSyncTest {
             assertTrue("Expected server to send initial chunk", firstChunkWritten.await(5, TimeUnit.SECONDS))
             assertTrue("Expected downloader to receive initial bytes", sawNonZeroProgress.await(5, TimeUnit.SECONDS))
 
+            val updatesDir = File(cacheDir, AppUpdateDownloader.UPDATES_SUBDIR)
+            assertEquals(0, downloader.cleanupStaleUpdates(cacheDir, currentVersionCode = 21))
+            assertTrue(updatesDir.listFiles().orEmpty().any { it.extension == "part" })
+
             val cancelStartNanos = System.nanoTime()
             job.cancelAndJoin()
             val cancelElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStartNanos)
@@ -505,10 +555,28 @@ class AppUpdateAndRulesSyncTest {
 
             assertTrue("Expected prompt cancellation (< 1500ms) while server stalls, took ${cancelElapsedMs}ms", cancelElapsedMs < 1_500L)
             assertNotNull("Expected cooperative CancellationException", caughtCancellation.get())
-            val updatesDir = File(cacheDir, AppUpdateDownloader.UPDATES_SUBDIR)
-            assertFalse(File(updatesDir, "ShioriBox-cancel.apk.part").exists())
+            assertFalse(updatesDir.listFiles().orEmpty().any { it.extension == "part" })
             assertFalse(File(updatesDir, "ShioriBox-cancel.apk").exists())
         }
+    }
+
+    @Test
+    fun purgeRejectedApkOnlyTouchesTheSelectedRegularFile() {
+        val root = createTempDir("purge")
+        val dir = File(root, AppUpdateDownloader.UPDATES_SUBDIR).apply { mkdirs() }
+        val manifest = sampleManifest()
+        val apk = File(dir, manifest.apkFileName).apply { writeText("broken") }
+        val other = File(dir, "other.apk").apply { writeText("other") }
+        val outside = File(root, "outside.apk").apply { writeText("keep") }
+        val downloader = AppUpdateDownloader()
+        assertFalse(downloader.purgeCachedApk(root, manifest.copy(apkFileName = "../outside.apk")))
+        assertFalse(AppUpdateDownloader.purgeCachedFile(root, outside))
+        assertTrue(downloader.purgeCachedApk(root, manifest))
+        assertFalse(apk.exists())
+        assertTrue(other.isFile)
+        Files.createSymbolicLink(apk.toPath(), outside.toPath())
+        assertFalse(downloader.purgeCachedApk(root, manifest))
+        assertTrue(outside.isFile)
     }
 
     @Test
@@ -696,6 +764,52 @@ class AppUpdateAndRulesSyncTest {
     // -------------------------------------------------------------------------
     // 5. HotfixRulesSyncer
     // -------------------------------------------------------------------------
+
+    @Test
+    fun resetSupersedesAnInFlightSignedFetch(): Unit = runBlocking {
+        val key = generateP256KeyPair()
+        val raw = json.encodeToString(HotfixRulesBundle(
+            schemaVersion = HotfixRulesConstants.SUPPORTED_SCHEMA_VERSION,
+            rulesVersion = HotfixRulesConstants.BUILTIN_RULES_VERSION + 3L,
+            minAppVersionCode = 21,
+            notesZh = "测试更新",
+        )).toByteArray()
+        val signature = signP256Base64(key, raw).toByteArray()
+        val signatureRequested = CountDownLatch(1)
+        val releaseResponse = CountDownLatch(1)
+        LocalHttpServer { req ->
+            if (req.path.endsWith(".sig")) {
+                signatureRequested.countDown()
+                releaseResponse.await(5, TimeUnit.SECONDS)
+                HttpResponseSpec(status = 200, body = signature)
+            } else {
+                HttpResponseSpec(status = 200, body = raw)
+            }
+        }.use { server ->
+            val store = HotfixRulesStore(
+                createTempDir("rules-in-flight"), appVersionCode = 21,
+                publicKeySpkiBase64 = Base64.getEncoder().encodeToString(key.public.encoded),
+            )
+            val syncer = HotfixRulesSyncer(
+                store, "${server.baseUrl}/rules", "${server.baseUrl}/rules.sig", testHttpClient(),
+            )
+            val job = launch(Dispatchers.IO) { syncer.syncIfDue(force = true) }
+            try {
+                assertTrue(signatureRequested.await(5, TimeUnit.SECONDS))
+                syncer.resetToBuiltin()
+                syncer.markGamePrepareHealthy()
+                syncer.markBootHealthy()
+            } finally {
+                releaseResponse.countDown()
+            }
+            job.join()
+            assertNull(HotfixRulesHolder.current())
+            assertNull(store.loadState().activeBundle)
+            assertEquals(store.loadState(), syncer.state.value)
+            assertTrue(syncer.syncIfDue(force = true) is RulesSyncOutcome.Updated)
+            assertEquals(store.loadState().activeBundle, HotfixRulesHolder.current())
+        }
+    }
 
     @Test
     fun rulesSyncer_fetchesApplies304RejectsTamperingQuarantinesAndResets(): Unit = runBlocking {

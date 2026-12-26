@@ -62,7 +62,10 @@ class ShioriBoxApplication : Application() {
         hotfixRulesSyncer = HotfixRulesSyncer(hotfixRulesStore)
         AppCrashTracker.install(
             context = this,
-            isTelemetryActive = { AppPreferences.isTelemetryPairedAndEnabled(this) },
+            isTelemetryActive = {
+                if (::preferences.isInitialized) preferences.telemetryConfig.value.isActive
+                else AppPreferences.isTelemetryPairedAndEnabled(this)
+            },
             onUncaughtCrash = {
                 if (!startupHealthy.get()) {
                     runCatching { hotfixRulesSyncer.recordBootCrash(bootRulesVersion) }

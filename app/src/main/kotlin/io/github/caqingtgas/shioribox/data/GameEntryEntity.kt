@@ -3,13 +3,16 @@ package io.github.caqingtgas.shioribox.data
 import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
+import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
+import java.io.File
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -46,7 +49,35 @@ data class GameEntryEntity(
     val isPrimaryLaunch: Boolean = false,
     @ColumnInfo(defaultValue = "0")
     val mountVirtualCdRom: Boolean = false,
+    val rendererSource: String? = ConfigValueSource.AUTO.name,
+    val wineRuntimeSource: String? = ConfigValueSource.AUTO.name,
+    val virtualDesktopSource: String? = ConfigValueSource.AUTO.name,
+    @ColumnInfo(defaultValue = "'AUTO'")
+    val launchTrack: String = LaunchTrack.AUTO.name,
+    @ColumnInfo(defaultValue = "'AUTO'")
+    val launchTrackSource: String = ConfigValueSource.AUTO.name,
+    /** Relative to the application's filesDir. Scanned covers are relative to gameDirPath. */
+    val customCoverPath: String? = null,
 ) {
+    fun parsedLaunchTrack(): LaunchTrack =
+        LaunchTrack.entries.firstOrNull { it.name == launchTrack } ?: LaunchTrack.AUTO
+
+    private fun source(raw: String?): ConfigValueSource =
+        if (raw == null || raw == ConfigValueSource.AUTO.name) ConfigValueSource.AUTO else ConfigValueSource.MANUAL
+
+    fun parsedRendererSource() = source(rendererSource)
+    fun parsedWineRuntimeSource() = source(wineRuntimeSource)
+    fun parsedVirtualDesktopSource() = source(virtualDesktopSource)
+    fun parsedLaunchTrackSource() = source(launchTrackSource)
+
+    fun isWebEntry(): Boolean = when (parsedLaunchTrack()) {
+        LaunchTrack.NATIVE_WEBVIEW -> true
+        LaunchTrack.WINDOWS_WINE -> false
+        LaunchTrack.AUTO -> executableName.substringAfterLast('/').let {
+            it.equals("index.html", true) || it.equals("app.asar", true)
+        }
+    }
+
     fun parsedLocale(): GameLocale =
         runCatching { GameLocale.valueOf(selectedLocale) }.getOrDefault(GameLocale.AUTO)
 
@@ -102,7 +133,20 @@ data class GameWorkGroup(
     val latestAddedEpochMs: Long,
     val coverRelativePath: String?,
     val extractedIconPath: String?,
+    val customCoverPath: String? = null,
 ) {
+    /** Resolve the two independent roots before choosing the cover to display. */
+    fun coverFile(filesDir: File): File? {
+        fun existing(root: File, relative: String?): File? {
+            if (relative.isNullOrBlank()) return null
+            return runCatching {
+                val base = root.canonicalFile
+                File(base, relative).canonicalFile.takeIf { it.toPath().startsWith(base.toPath()) && it.isFile }
+            }.getOrNull()
+        }
+        return existing(filesDir, customCoverPath) ?: existing(File(gameDirPath), coverRelativePath)
+    }
+
     companion object {
         fun groupEntries(entries: List<GameEntryEntity>): List<GameWorkGroup> {
             if (entries.isEmpty()) return emptyList()
@@ -129,6 +173,7 @@ data class GameWorkGroup(
                         latestAddedEpochMs = sortedVariants.maxOf { it.addedAtEpochMs },
                         coverRelativePath = bestCover,
                         extractedIconPath = bestIcon,
+                        customCoverPath = sortedVariants.firstNotNullOfOrNull { it.customCoverPath?.takeIf(String::isNotBlank) },
                     )
                 }
                 .sortedWith(

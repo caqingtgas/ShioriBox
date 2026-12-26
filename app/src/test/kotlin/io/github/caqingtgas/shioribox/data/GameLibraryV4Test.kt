@@ -1,0 +1,332 @@
+package io.github.caqingtgas.shioribox.data
+
+import androidx.sqlite.db.SupportSQLiteDatabase
+import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
+import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
+import io.github.caqingtgas.shioribox.core.model.LaunchTrack
+import io.github.caqingtgas.shioribox.core.model.PeArchitecture
+import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
+import io.github.caqingtgas.shioribox.core.saves.SaveRootType
+import io.github.caqingtgas.shioribox.diag.SessionTelemetryAnchor
+import io.github.caqingtgas.shioribox.diag.TelemetryCollector
+import io.github.caqingtgas.shioribox.diag.TelemetryQueueStore
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
+import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
+import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
+import io.github.caqingtgas.shioribox.runtime.web.WebVnAssetServer
+import io.github.caqingtgas.shioribox.runtime.web.WebVnSaveBridge
+import java.io.File
+import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.zip.ZipFile
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class GameLibraryV4Test {
+    @get:Rule val temp = TemporaryFolder()
+    private val files by lazy { temp.newFolder("files") }
+    private val dir by lazy { temp.newFolder("work") }
+
+    // Use core-runtime's file-backed JVM constructors without Android Context or an emulator.
+    private val runtime by lazy {
+        ShioriRuntimeManager::class.java.getConstructor(File::class.java, File::class.java)
+            .newInstance(files, temp.newFolder("cache"))
+    }
+    private val storage by lazy {
+        FastGameStorageManager::class.java.getConstructor(File::class.java, Function0::class.java)
+            .newInstance(runtime.getFastGamesDir(), { Long.MAX_VALUE })
+    }
+
+    private var rows = emptyList<GameEntryEntity>()
+    private val writes = mutableListOf<Pair<String, Any?>>()
+    // Capture the boundary between disk inspection and Room. No fake SQL engine.
+    private val dao = Proxy.newProxyInstance(
+        GameEntryDao::class.java.classLoader, arrayOf(GameEntryDao::class.java),
+    ) { _, method, args ->
+        when (method.name) {
+            "listAll" -> rows
+            "findByDirPath" -> rows.filter { it.gameDirPath == args[0] }
+            "getById" -> rows.find { it.id == args[0] }
+            "importScans" -> (args[0] as List<*>).filterIsInstance<GameEntryEntity>().also { rows = it }
+            "refreshScan" -> args[0]
+            "updateCustomCoverPathByDir" -> {
+                rows = rows.map { if (it.gameDirPath == args[0]) it.copy(customCoverPath = args[1] as String?) else it }
+                Unit
+            }
+            else -> {
+                check(method.name.startsWith("update")) { method.name }
+                writes += method.name to args[1]
+                Unit
+            }
+        }
+    } as GameEntryDao
+    private val repo by lazy {
+        GameLibraryRepository(files, "lib", dao, runtime, fastGameStorageManager = storage)
+    }
+
+    @Test
+    fun migrationAddsOnlyTheSixColumnsAndPreservesNullProvenance() {
+        val sql = mutableListOf<String>()
+        val db = Proxy.newProxyInstance(
+            SupportSQLiteDatabase::class.java.classLoader, arrayOf(SupportSQLiteDatabase::class.java),
+        ) { _, method, args ->
+            assertEquals("execSQL", method.name)
+            sql += args.single() as String
+        } as SupportSQLiteDatabase
+        ShioriDatabase.MIGRATION_3_4.migrate(db)
+        val prefix = "ALTER TABLE games ADD COLUMN "
+        assertEquals(
+            listOf(
+                "rendererSource TEXT", "wineRuntimeSource TEXT", "virtualDesktopSource TEXT",
+                "launchTrack TEXT NOT NULL DEFAULT 'AUTO'", "launchTrackSource TEXT NOT NULL DEFAULT 'AUTO'",
+                "customCoverPath TEXT",
+            ).map { prefix + it }, sql,
+        )
+    }
+
+    @Test
+    fun scanOnlyWritesChangedMetadataAndAutomaticChoices() = runBlocking {
+        File(dir, "index.html").writeText("start")
+        val old = repo.importGame(dir).copy(
+            playTimeSeconds = 15L, lastPlayedEpochMs = 100L, lastExitCode = 90,
+            selectedLocale = "JA_JP", customCoverPath = "covers/manual.jpg", isPrimaryLaunch = true,
+            rendererBackend = "WINED3D", wineRuntimeMode = "WOW64_BOX64", virtualDesktop = false,
+        )
+        val scan = old.copy(
+            engineId = "changed", rendererBackend = "DXVK_MODERN", wineRuntimeMode = "ARM64EC_FEX",
+            virtualDesktop = true, launchTrack = LaunchTrack.WINDOWS_WINE.name,
+            selectedLocale = "AUTO", playTimeSeconds = 0L, lastPlayedEpochMs = 0L,
+            customCoverPath = null, isPrimaryLaunch = false, lastExitCode = null,
+        )
+        dao.mergeScan(old, old)
+        assertTrue(writes.isEmpty())
+        dao.mergeScan(old, scan)
+        assertEquals(
+            listOf("updateScanMetadata", "updateRendererIfAuto", "updateWineRuntimeIfAuto",
+                "updateVirtualDesktopIfAuto", "updateLaunchTrackIfAuto"),
+            writes.map { it.first },
+        )
+        writes.clear()
+        val manual = old.copy(
+            rendererSource = "MANUAL", wineRuntimeSource = "MANUAL",
+            virtualDesktopSource = "MANUAL", launchTrackSource = "MANUAL",
+        )
+        dao.mergeScan(manual, scan)
+        assertEquals(listOf("updateScanMetadata"), writes.map { it.first })
+        writes.clear()
+        val migrated = old.copy(rendererSource = null, wineRuntimeSource = null, virtualDesktopSource = null)
+        dao.mergeScan(migrated, scan)
+        assertEquals(listOf("changed", "WINED3D", "WOW64_BOX64", false, "WINDOWS_WINE"), writes.map { it.second })
+    }
+
+    @Test
+    fun webOnlyEntriesImportRescanAndServeWithoutWine() = runBlocking {
+        for (entry in listOf("index.html", "www/index.html", "resources/app.asar", "jp/www/index.html")) {
+            val root = temp.newFolder()
+            val file = File(root, entry).apply { parentFile!!.mkdirs() }
+            val html = "<html>test</html>"
+            if (file.extension == "asar") {
+                val header = """{"files":{"index.html":{"size":${html.length},"offset":"0"}}}""".toByteArray()
+                val padded = (header.size + 3) and -4
+                val bytes = ByteBuffer.allocate(16 + padded + html.length).order(ByteOrder.LITTLE_ENDIAN)
+                    .putInt(4).putInt(8 + padded).putInt(4 + padded).putInt(header.size).put(header)
+                bytes.position(16 + padded)
+                file.writeBytes(bytes.put(html.toByteArray()).array())
+            } else file.writeText(html)
+
+            assertEquals(listOf(file), repo.discoverExecutables(root))
+            val imported = repo.importAllExecutables(root).single()
+            assertEquals(entry, imported.executableName)
+            assertTrue(imported.isWebEntry())
+            assertEquals(LaunchTrack.NATIVE_WEBVIEW, imported.parsedLaunchTrack())
+            assertEquals(ConfigValueSource.AUTO, imported.parsedLaunchTrackSource())
+            assertEquals(PeArchitecture.UNKNOWN, imported.parsedArchitecture())
+            assertTrue(repo.probeWebGame(imported).canRunInNativeWebView)
+            val rescanned = checkNotNull(repo.rescanGame(imported))
+            assertEquals(imported.id, rescanned.id)
+            assertEquals(imported.launchTrack, rescanned.launchTrack)
+            val config = repo.buildWebLaunchConfig(rescanned)
+            val server = WebVnAssetServer(config)
+            server.resolveRequest(server.entryUrl).use { response ->
+                assertEquals(200, response.statusCode)
+                assertEquals(html, response.inputStream.reader().readText())
+            }
+            assertEquals(File(files, "web_saves/${imported.workKey()}"), config.saveDataDir)
+            assertFalse(runCatching { repo.buildLaunchRequest(imported) }.isSuccess)
+        }
+    }
+
+    @Test
+    fun nodeDependenciesFallBackAndNewImportsKeepTheRecommendedDriver() = runBlocking {
+        File(dir, "index.html").writeText("<html></html>")
+        File(dir, "plugin.node").writeText("native")
+        val exe = File(dir, "start.exe").apply { writeText("MZ") }
+        val inspector = GameInspector(files, dao, { "Adreno 740" }, runtime::getLogsDir)
+        val scanned = inspector.importEntries(dir, listOf(exe), true, true).single()
+        assertEquals(LaunchTrack.WINDOWS_WINE, scanned.parsedLaunchTrack())
+        assertEquals(VulkanDriverMode.TURNIP, scanned.parsedVulkanDriver())
+        assertTrue(repo.probeWebGame(scanned).requiresWindowsFallback)
+        assertTrue(runCatching { repo.buildWebLaunchConfig(scanned) }.isFailure)
+        File(dir, "plugin.node").delete()
+        assertTrue(repo.probeWebGame(scanned).canRunInNativeWebView)
+        assertTrue(checkNotNull(repo.rescanGame(scanned)).isWebEntry())
+    }
+
+    @Test
+    fun ownerCanLaunchFromFastStorageAndUsesTheOriginalWorkKey() = runBlocking {
+        val exe = File(dir, "start.exe").apply { writeText("MZ") }
+        val game = repo.importGame(dir, exe).copy(peArchitecture = PeArchitecture.X86_64.name)
+        storage.importToFastStorage(game.gameDirPath, { false }).getOrThrow()
+        val owner = "owner"
+        assertTrue(repo.acquireSessionOccupancy(dir.path, owner))
+        try {
+            assertFalse(repo.acquireSessionOccupancy(dir.path, "other"))
+            assertTrue(runCatching { repo.buildLaunchRequest(game) }.isFailure)
+            assertTrue(runCatching { repo.buildLaunchRequest(game, activeSessionId = "other") }.isFailure)
+            val request = repo.buildLaunchRequest(game, verboseDiagnostics = true, activeSessionId = owner)
+            assertEquals(PeArchitecture.X86_64, request.peArchitecture)
+            assertEquals(ShioriRuntimeManager.workKeyForDirectory(dir), request.workKey)
+            assertEquals(File(runtime.getFastGamesDir(), request.workKey), request.gameDir)
+            assertTrue(request.executableFile.isFile)
+            assertTrue(storage.markSessionPendingSync(dir.path, owner))
+            assertTrue(runCatching { repo.buildLaunchRequest(game, activeSessionId = owner) }.isFailure)
+            storage.syncModifiedFilesBackToExternal(dir.path, sessionId = owner).getOrThrow()
+        } finally {
+            assertTrue(repo.releaseSessionOccupancy(dir.path, owner))
+        }
+        assertFalse(storage.isBusyForDir(dir.path))
+    }
+
+    @Test
+    fun webAndUnitySaveArchiveRoundTripUsesOnlyTheChosenWork() = runBlocking {
+        File(dir, "index.html").writeText("<html></html>")
+        val entry = repo.importGame(dir)
+        val config = repo.buildWebLaunchConfig(entry)
+        WebVnSaveBridge(config).use { assertTrue(it.setItem("slot", "first")) }
+        fun profile(key: String) = File(
+            runtime.getPrefixDir(key, false), ".wine/drive_c/users/xuser/AppData/LocalLow/vendor/${dir.name}/slot.sav",
+        ).apply { parentFile!!.mkdirs() }
+        val save = profile(entry.workKey()).apply { writeText("first") }
+        val other = profile(ShioriRuntimeManager.workKeyForDirectory(temp.newFolder())).apply { writeText("other") }
+        val (zip, manifest) = repo.exportSaves(entry).getOrThrow()
+        assertEquals(setOf(SaveRootType.APPDATA_LOCALLOW, SaveRootType.WEBVIEW_DATA), manifest.entries.map { it.rootType }.toSet())
+        save.writeText("changed")
+        WebVnSaveBridge(config).use { assertTrue(it.setItem("slot", "changed")) }
+        repo.importSaves(entry, zip).getOrThrow()
+        assertEquals("first", save.readText())
+        assertEquals("other", other.readText())
+        WebVnSaveBridge(config).use { assertEquals("""{"slot":"first"}""", it.snapshot()) }
+    }
+
+    @Test
+    fun diagnosticExportUsesThePickedWorkEvenWhenAnotherPlayerLogIsNewer() = runBlocking {
+        val exe = File(dir, "start.exe").apply { writeText("MZ") }
+        val entry = repo.importGame(dir, exe)
+        fun player(key: String) = File(
+            runtime.getPrefixDir(key, false), ".wine/drive_c/users/xuser/AppData/LocalLow/vendor/product/Player.log",
+        ).apply { parentFile!!.mkdirs() }
+        player(entry.workKey()).apply { writeText("current work"); setLastModified(1000L) }
+        player(ShioriRuntimeManager.workKeyForDirectory(temp.newFolder())).writeText("different work")
+        val zip = repo.exportDiagnosticBundle("selected", entry, rawDebugMode = true).getOrThrow()
+        ZipFile(zip).use { archive ->
+            fun log(name: String) = archive.getInputStream(archive.getEntry("logs/$name")).reader().use { it.readText() }
+            assertTrue(log("unity_player.log").contains("current work"))
+            assertFalse(log("unity_player.log").contains("different work"))
+            val snapshot = log("env_snapshot.txt")
+            assertTrue(snapshot.contains("isolatedPrefix=${runtime.getPrefixDir(entry.workKey(), false)}"))
+            assertTrue(snapshot.contains(runtime.getTemplateDir(true).path))
+            assertTrue(snapshot.contains(runtime.getTemplateDir(false).path))
+            assertTrue(snapshot.contains(runtime.getRuntimesDir().path))
+            assertTrue(snapshot.contains("Turnip HAL"))
+        }
+    }
+
+    @Test
+    fun exitPackUsesTheSessionPrefixAndRejectsBothTriggersAfterRePairing() = runBlocking {
+        val prefs = AppPreferences(AppPreferencesV4Test.Preferences().store, AppPreferencesV4Test.Preferences().store) {}
+        val config = prefs.pairTelemetry("https://first.example.test", "first-test-value")
+        val queue = TelemetryQueueStore(temp.newFolder("queue"))
+        val collector = TelemetryCollector(prefs, runtime, repo, queue)
+        val entry = repo.importGame(dir, File(dir, "start.exe").apply { writeText("MZ") })
+        val home = runtime.getPrefixDir(entry.workKey(), true)
+        val wine = File(home, ".wine").apply { mkdirs() }
+        val anchor = SessionTelemetryAnchor.capture(config, home, dir)
+        File(wine, "user.reg").writeText("[Software\\\\NewKey] 1\n\"x\"=\"y\"\n")
+        File(wine, "drive_c/users/xuser/AppData/LocalLow/vendor/product/Player.log").apply {
+            parentFile!!.mkdirs()
+            writeText("session log")
+        }
+        val outcome = VnSessionOutcome(
+            sessionId = "test-exit", exitCode = 0, durationMs = 1000, logFile = null, rawLogSnippet = "tail",
+            findings = emptyList(), launcherExitCode = 13, effectivePrefixDir = home,
+            presentationMetricsSummary = "frames=60", audioMetricsSummary = "writes=12",
+        )
+        val id = checkNotNull(collector.collectExit(entry, outcome, anchor))
+        val pending = checkNotNull(queue.findPendingById(id))
+        assertEquals(anchor.targetOrigin, pending.targetOrigin)
+        assertEquals(anchor.pairingGeneration, pending.pairingGeneration)
+        ZipFile(queue.resolveZipFile(pending)).use { zip ->
+            fun text(name: String) = zip.getInputStream(zip.getEntry(name)).reader().use { it.readText() }
+            val metadata = text("metadata.json")
+            assertTrue(metadata.contains("frames=60"))
+            assertTrue(metadata.contains("writes=12"))
+            assertTrue(metadata.contains("\"launcherExitCode\":13"))
+            assertTrue(text("reg_diff.txt").contains("NewKey"))
+            assertTrue(text("env_snapshot.txt").contains(home.path))
+            val log = zip.entries().asSequence().single { it.name.endsWith("Player.log", true) }
+            assertEquals("session log", text(log.name))
+        }
+        prefs.pairTelemetry("https://second.example.test", "second-test-value")
+        assertEquals(null, collector.collectExit(entry, outcome, anchor))
+        assertEquals(null, collector.collectManual(entry, null, emptySet(), "", anchor))
+        assertEquals(1, queue.snapshotStatus().pendingCount)
+    }
+
+    @Test
+    fun manualCoverWinsAcrossVariantsAndSurvivesLaterExit() = runBlocking {
+        File(dir, "index.html").writeText("start")
+        val scanned = File(dir, "cover.jpg").apply { writeText("cover") }
+        val entry = repo.importGame(dir)
+        rows = listOf(entry, entry.copy(id = "second", isPrimaryLaunch = true))
+        fun cover() = GameWorkGroup.groupEntries(rows).single().coverFile(files)
+        assertEquals(scanned, cover())
+        assertTrue(repo.saveAutoExitCover(dir.path, "auto".toByteArray()))
+        assertEquals(File(files, "covers/${entry.workKey()}.jpg"), cover())
+        assertTrue(repo.saveAutoExitCover(dir.path, "next".toByteArray()))
+        assertEquals("next", cover()?.readText())
+        assertTrue(repo.saveCustomCover(dir.path, "manual".toByteArray()))
+        assertFalse(repo.saveAutoExitCover(dir.path, "late".toByteArray()))
+        assertEquals("manual", cover()?.readText())
+        assertTrue(rows.all { it.customCoverPath == rows.first().customCoverPath })
+        assertFalse(File(files, "covers").listFiles().orEmpty().any { it.extension == "tmp" })
+    }
+
+    @Test
+    fun repairsWriteOnlyTheirTargetAndNavigationHasNoDatabaseSideEffects() = runBlocking {
+        File(dir, "index.html").writeText("start")
+        val entry = repo.importGame(dir)
+        val expected = mapOf(
+            RepairActionType.DISABLE_VIDEO_SAFE_MODE to ("updateVideoSafeMode" to false),
+            RepairActionType.ENABLE_VIRTUAL_CDROM to ("updateMountVirtualCdRom" to true),
+            RepairActionType.SWITCH_TRACK_WINDOWS to ("updateLaunchTrack" to LaunchTrack.WINDOWS_WINE.name),
+            RepairActionType.SWITCH_TRACK_WEBVIEW to ("updateLaunchTrack" to LaunchTrack.NATIVE_WEBVIEW.name),
+        )
+        for ((type, call) in expected) {
+            writes.clear()
+            assertNotNull(repo.applyRepairAction(entry.id, type))
+            assertEquals(listOf(call), writes)
+        }
+        writes.clear()
+        for (type in listOf(RepairActionType.OPEN_RUNTIME_DX9, RepairActionType.OPEN_RUNTIME_PREFIX)) {
+            assertEquals(entry, repo.applyRepairAction(entry.id, type))
+            assertTrue(writes.isEmpty())
+        }
+    }
+}

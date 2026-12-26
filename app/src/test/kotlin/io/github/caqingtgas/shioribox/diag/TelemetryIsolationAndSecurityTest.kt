@@ -1,5 +1,7 @@
 package io.github.caqingtgas.shioribox.diag
 
+import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -7,10 +9,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.BufferedReader
 import java.io.Closeable
 import java.io.File
-import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketException
@@ -25,6 +25,107 @@ class TelemetryIsolationAndSecurityTest {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun launchAnchorRejectsGenerationAndOriginChangesIncludingLegacyCalls() {
+        val cfg = TelemetryConfig(true, "https://example.test:443/inbox", "test-value", pairingGeneration = 4L)
+        val prefix = tempFolder.newFolder("prefix_a")
+        val anchor = SessionTelemetryAnchor.capture(cfg, prefix)
+        assertTrue(anchor.matches(cfg))
+        assertEquals("https://example.test", anchor.targetOrigin)
+        assertFalse(anchor.matches(cfg.copy(endpointUrl = "https://second.example.test")))
+        assertFalse(anchor.matches(cfg.copy(pairingGeneration = 5L)))
+        assertFalse(anchor.matches(cfg.copy(enabled = false)))
+        val inactive = SessionTelemetryAnchor.capture(cfg.copy(enabled = false), prefix)
+        assertFalse(inactive.matches(cfg))
+        assertEquals(null, inactive.regBaseline)
+        assertEquals(null, anchor.baselineFor(tempFolder.newFolder("prefix_b")))
+        val baseline = checkNotNull(anchor.baselineFor(prefix))
+        val legacy = SessionTelemetryAnchor.fromBaseline(
+            baseline.copy(pairingGeneration = cfg.pairingGeneration, targetOrigin = anchor.targetOrigin, prefixDir = prefix),
+        )
+        assertTrue(checkNotNull(legacy).matches(cfg))
+        assertFalse(legacy.matches(cfg.copy(pairingGeneration = 5L)))
+        assertEquals(null, SessionTelemetryAnchor.fromBaseline(baseline))
+    }
+
+    @Test
+    fun refusalHaltsAllAutomaticRetriesAcrossRestartButPreservesExplicitRetry() {
+        for (code in listOf(401, 403)) {
+            val hits = AtomicInteger()
+            MockDiagServer { req ->
+                if (hits.incrementAndGet() == 1) {
+                    MockHttpResp(code, "{}")
+                } else {
+                    val id = req.headers.getValue("x-shiori-bundle-id")
+                    val sha = req.headers.getValue("x-shiori-sha256")
+                    MockHttpResp(201, """{"ok":true,"status":"accepted","bundleId":"$id","sha256":"$sha","bytes":${req.bodyBytes}}""")
+                }
+            }.use { server ->
+                val dir = tempFolder.newFolder("auth_$code")
+                val queue = TelemetryQueueStore(dir)
+                val cfg = TelemetryConfig(true, server.baseUrl, "loopback-test", pairingGeneration = 2L)
+                val origin = checkNotNull(normalizedUrlOrigin(server.baseUrl))
+                repeat(2) {
+                    val (item, zip) = packAndStage(queue, "denied_$it", cfg.pairingGeneration, origin)
+                    assertTrue(queue.enqueueStaged(item, zip))
+                }
+                val uploader = TelemetryUploader(allowInsecureLoopbackForTest = true)
+                fun drain(store: TelemetryQueueStore, auto: Boolean) = TelemetryCoordinator.drainQueueLockedCore(
+                    queueStore = store,
+                    uploader = uploader,
+                    readLiveConfig = { cfg },
+                    ignoreBackoff = true,
+                    requireAutoEnabled = auto,
+                    isConfigValid = { normalizedUrlOrigin(it.endpointUrl) == origin },
+                )
+                drain(queue, true)
+                val restarted = TelemetryQueueStore(dir)
+                assertEquals(code, restarted.snapshotStatus().authenticationErrorCode)
+                assertTrue(restarted.snapshotStatus().lastUploadStatus.orEmpty().contains("HTTP $code"))
+                assertEquals(null, restarted.earliestNextRetryEpochMs(expectedGeneration = 2L))
+                assertEquals(2, restarted.snapshotStatus().pendingCount)
+                assertTrue(restarted.peekEligible(includeManualOnly = true).all { it.attempts == 0 })
+                drain(restarted, true)
+                assertEquals(1, hits.get())
+                assertEquals(2, drain(restarted, false).uploaded)
+                assertEquals(null, restarted.snapshotStatus().authenticationErrorCode)
+                assertEquals(0, restarted.snapshotStatus().pendingCount)
+            }
+        }
+    }
+
+    @Test
+    fun queueReclaimsAbandonedTemporaryZipsOnlyOnStartupOrExplicitCleanup() {
+        val dir = tempFolder.newFolder()
+        val leftover = File(dir, ".tmp-bundle-1.zip").apply { writeText("partial") }
+        val unrelated = File(dir, ".unrelated.zip").apply { writeText("keep") }
+        val store = TelemetryQueueStore(dir)
+        assertFalse(leftover.exists())
+        leftover.writeText("busy")
+        store.snapshotStatus()
+        assertTrue(leftover.exists())
+        store.clearAll()
+        assertFalse(leftover.exists())
+        leftover.writeText("cancelled")
+        store.invalidateOnUnpair(3L)
+        assertFalse(leftover.exists())
+        assertTrue(unrelated.isFile)
+    }
+
+    @Test
+    fun exitMetadataCarriesHardwareMetricsAndIndependentLauncherCode() {
+        val outcome = VnSessionOutcome(
+            sessionId = "session", exitCode = 0, durationMs = 2500, logFile = null,
+            rawLogSnippet = "", findings = emptyList(), launcherExitCode = 42,
+            presentationMetricsSummary = "frames=120", audioMetricsSummary = "writes=80",
+        )
+        val meta = TelemetryCollector.outcomeMetadata(outcome)
+        assertEquals("0", meta.getValue("exitCode").jsonPrimitive.content)
+        assertEquals("42", meta.getValue("launcherExitCode").jsonPrimitive.content)
+        assertEquals("frames=120", meta.getValue("presentationMetricsSummary").jsonPrimitive.content)
+        assertEquals("writes=80", meta.getValue("audioMetricsSummary").jsonPrimitive.content)
+    }
 
     @Test
     fun crossOriginSwitchDuringMidPackAndMidSendDeliversZeroAutoBundlesToNewEndpointWhilePreservingManualFlush() {

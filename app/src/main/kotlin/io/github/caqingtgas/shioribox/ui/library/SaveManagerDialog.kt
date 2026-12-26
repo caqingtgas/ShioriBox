@@ -41,8 +41,10 @@ private fun saveRootLabel(type: SaveRootType): String = when (type) {
     SaveRootType.GAME_DIR -> "游戏目录内"
     SaveRootType.APPDATA_ROAMING -> "AppData / Roaming"
     SaveRootType.APPDATA_LOCAL -> "AppData / Local"
+    SaveRootType.APPDATA_LOCALLOW -> "AppData / LocalLow"
     SaveRootType.DOCUMENTS -> "我的文档 (Documents)"
     SaveRootType.SAVED_GAMES -> "保存的游戏 (Saved Games)"
+    SaveRootType.WEBVIEW_DATA -> "网页作品存档"
 }
 
 private fun formatBytes(bytes: Long): String = when {

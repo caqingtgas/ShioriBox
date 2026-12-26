@@ -2,11 +2,11 @@ package io.github.caqingtgas.shioribox.data
 
 import androidx.room.Dao
 import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
-import androidx.room.Update
+import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
 import kotlinx.coroutines.flow.Flow
+import java.io.File
 
 @Dao
 interface GameEntryDao {
@@ -25,11 +25,8 @@ interface GameEntryDao {
     @Query("SELECT * FROM games WHERE gameDirPath = :gameDirPath AND executableName = :executableName LIMIT 1")
     suspend fun findByPath(gameDirPath: String, executableName: String): GameEntryEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(entry: GameEntryEntity)
-
-    @Update
-    suspend fun update(entry: GameEntryEntity)
+    @Insert
+    suspend fun insert(entry: GameEntryEntity)
 
     @Query("UPDATE games SET selectedLocale = :locale WHERE id = :id")
     suspend fun updateLocale(id: String, locale: String)
@@ -40,14 +37,26 @@ interface GameEntryDao {
     @Query("UPDATE games SET disabledHookDllsJson = :disabledJson WHERE id = :id")
     suspend fun updateDisabledHookDlls(id: String, disabledJson: String)
 
-    @Query("UPDATE games SET rendererBackend = :renderer WHERE id = :id")
+    @Query("UPDATE games SET rendererBackend = :renderer, rendererSource = 'MANUAL' WHERE id = :id")
     suspend fun updateRenderer(id: String, renderer: String)
+
+    @Query(
+        "UPDATE games SET rendererBackend = :renderer, rendererSource = 'AUTO' " +
+            "WHERE id = :id AND (rendererSource IS NULL OR rendererSource = 'AUTO')"
+    )
+    suspend fun updateRendererIfAuto(id: String, renderer: String)
 
     @Query("UPDATE games SET vulkanDriverMode = :driver WHERE id = :id")
     suspend fun updateVulkanDriver(id: String, driver: String)
 
-    @Query("UPDATE games SET wineRuntimeMode = :runtime WHERE id = :id")
+    @Query("UPDATE games SET wineRuntimeMode = :runtime, wineRuntimeSource = 'MANUAL' WHERE id = :id")
     suspend fun updateWineRuntime(id: String, runtime: String)
+
+    @Query(
+        "UPDATE games SET wineRuntimeMode = :runtime, wineRuntimeSource = 'AUTO' " +
+            "WHERE id = :id AND (wineRuntimeSource IS NULL OR wineRuntimeSource = 'AUTO')"
+    )
+    suspend fun updateWineRuntimeIfAuto(id: String, runtime: String)
 
     @Query("UPDATE games SET translatorPreset = :preset WHERE id = :id")
     suspend fun updateTranslatorPreset(id: String, preset: String)
@@ -55,8 +64,32 @@ interface GameEntryDao {
     @Query("UPDATE games SET resolution = :resolution WHERE id = :id")
     suspend fun updateResolution(id: String, resolution: String)
 
-    @Query("UPDATE games SET virtualDesktop = :virtualDesktop WHERE id = :id")
+    @Query("UPDATE games SET virtualDesktop = :virtualDesktop, virtualDesktopSource = 'MANUAL' WHERE id = :id")
     suspend fun updateVirtualDesktop(id: String, virtualDesktop: Boolean)
+
+    @Query(
+        "UPDATE games SET virtualDesktop = :virtualDesktop, virtualDesktopSource = 'AUTO' " +
+            "WHERE id = :id AND (virtualDesktopSource IS NULL OR virtualDesktopSource = 'AUTO')"
+    )
+    suspend fun updateVirtualDesktopIfAuto(id: String, virtualDesktop: Boolean)
+
+    @Query("UPDATE games SET launchTrack = :track, launchTrackSource = 'MANUAL' WHERE id = :id")
+    suspend fun updateLaunchTrack(id: String, track: String)
+
+    @Query(
+        "UPDATE games SET launchTrack = :track, launchTrackSource = 'AUTO' " +
+            "WHERE id = :id AND (launchTrackSource IS NULL OR launchTrackSource = 'AUTO')"
+    )
+    suspend fun updateLaunchTrackIfAuto(id: String, track: String)
+
+    @Query("UPDATE games SET launchTrack = :track, launchTrackSource = 'AUTO' WHERE id = :id")
+    suspend fun resetLaunchTrack(id: String, track: String)
+
+    @Query("UPDATE games SET customCoverPath = :path WHERE id = :id")
+    suspend fun updateCustomCoverPath(id: String, path: String?)
+
+    @Query("UPDATE games SET customCoverPath = :path WHERE gameDirPath = :gameDirPath")
+    suspend fun updateCustomCoverPathByDir(gameDirPath: String, path: String?)
 
     @Query("UPDATE games SET autoFitWindow = :autoFitWindow WHERE id = :id")
     suspend fun updateAutoFitWindow(id: String, autoFitWindow: Boolean)
@@ -76,21 +109,32 @@ interface GameEntryDao {
         markPrimary(entryId)
     }
 
+    /** Look up the current row inside the transaction, after the potentially slow file scan. */
     @Transaction
-    suspend fun upsertBatch(
-        gameDirPath: String,
-        entries: List<GameEntryEntity>,
-        replacePrimaryId: String?,
-    ) {
-        if (replacePrimaryId != null) {
-            clearPrimaryInDir(gameDirPath)
+    suspend fun importScans(scans: List<GameEntryEntity>, makePrimary: Boolean): List<GameEntryEntity> {
+        val dir = scans.first().gameDirPath
+        val siblings = findByDirPath(dir)
+        val customCover = siblings.firstNotNullOfOrNull { it.customCoverPath }
+        val ids = scans.map { scan ->
+            require(scan.gameDirPath == dir)
+            val current = findByPath(dir, scan.executableName)
+            if (current == null) {
+                insert(scan.copy(title = siblings.firstOrNull()?.title ?: scan.title, customCoverPath = customCover))
+                scan.id
+            } else {
+                mergeScan(current, scan)
+                current.id
+            }
         }
-        for (entry in entries) {
-            upsert(entry)
-        }
-        if (replacePrimaryId != null) {
-            markPrimary(replacePrimaryId)
-        }
+        if (makePrimary || siblings.none { it.isPrimaryLaunch }) setPrimaryVariant(dir, ids.first())
+        return ids.map { checkNotNull(getById(it)) }
+    }
+
+    @Transaction
+    suspend fun refreshScan(scan: GameEntryEntity): GameEntryEntity? {
+        val current = getById(scan.id) ?: return null
+        mergeScan(current, scan)
+        return getById(scan.id)
     }
 
     @Transaction
@@ -105,7 +149,8 @@ interface GameEntryDao {
     }
 
     @Query(
-        "UPDATE games SET engineId = :engineId, engineDisplayName = :engineDisplayName, " +
+        "UPDATE games SET title = CASE WHEN title = :expectedTitle THEN :title ELSE title END, " +
+            "engineId = :engineId, engineDisplayName = :engineDisplayName, " +
             "peArchitecture = :peArchitecture, requiresVcRedist = :requiresVcRedist, " +
             "recommendedLocale = :recommendedLocale, detectedHookDllsJson = :detectedHookDllsJson, " +
             "coverRelativePath = COALESCE(:coverRelativePath, coverRelativePath), " +
@@ -124,27 +169,8 @@ interface GameEntryDao {
         coverRelativePath: String?,
         extractedIconPath: String?,
         variantLabel: String,
-    )
-
-    @Query(
-        "UPDATE games SET title = CASE WHEN title = :expectedTitle THEN :title ELSE title END, " +
-            "engineId = :engineId, engineDisplayName = :engineDisplayName, " +
-            "peArchitecture = :peArchitecture, " +
-            "extractedIconPath = COALESCE(:extractedIconPath, extractedIconPath), " +
-            "recommendedLocale = :recommendedLocale, " +
-            "variantLabel = CASE WHEN :variantLabel != '' THEN :variantLabel ELSE variantLabel END " +
-            "WHERE id = :id"
-    )
-    suspend fun updateEnrichedMetadata(
-        id: String,
-        expectedTitle: String,
         title: String,
-        engineId: String,
-        engineDisplayName: String,
-        peArchitecture: String,
-        extractedIconPath: String?,
-        recommendedLocale: String,
-        variantLabel: String,
+        expectedTitle: String,
     )
 
     @Query("DELETE FROM games WHERE id = :id")
@@ -167,4 +193,49 @@ interface GameEntryDao {
         exitCode: Int,
         diagnosisTitle: String?,
     )
+}
+
+/** Never write a scanned entity back wholesale. v3 had no provenance for these three fields.
+ * Keep divergent legacy values as manual choices, then follow the per-field source from v4 on. */
+internal suspend fun GameEntryDao.mergeScan(current: GameEntryEntity, scan: GameEntryEntity) {
+    val id = current.id
+    val dirName = File(current.gameDirPath).name
+    if ((current.title == dirName && scan.title != current.title) ||
+        scan.engineId != current.engineId || scan.engineDisplayName != current.engineDisplayName ||
+        scan.peArchitecture != current.peArchitecture || scan.requiresVcRedist != current.requiresVcRedist ||
+        scan.recommendedLocale != current.recommendedLocale || scan.detectedHookDllsJson != current.detectedHookDllsJson ||
+        (scan.coverRelativePath != null && scan.coverRelativePath != current.coverRelativePath) ||
+        (scan.extractedIconPath != null && scan.extractedIconPath != current.extractedIconPath) ||
+        (scan.variantLabel.isNotEmpty() && scan.variantLabel != current.variantLabel)
+    ) {
+        updateScanMetadata(
+            id, scan.engineId, scan.engineDisplayName, scan.peArchitecture, scan.requiresVcRedist,
+            scan.recommendedLocale, scan.detectedHookDllsJson, scan.coverRelativePath, scan.extractedIconPath,
+            scan.variantLabel, scan.title, dirName,
+        )
+    }
+    if (current.rendererSource == null && current.rendererBackend != scan.rendererBackend) {
+        updateRenderer(id, current.rendererBackend)
+    } else if (current.parsedRendererSource() == ConfigValueSource.AUTO &&
+        (current.rendererSource == null || current.rendererBackend != scan.rendererBackend)
+    ) {
+        updateRendererIfAuto(id, scan.rendererBackend)
+    }
+    if (current.wineRuntimeSource == null && current.wineRuntimeMode != scan.wineRuntimeMode) {
+        updateWineRuntime(id, current.wineRuntimeMode)
+    } else if (current.parsedWineRuntimeSource() == ConfigValueSource.AUTO &&
+        (current.wineRuntimeSource == null || current.wineRuntimeMode != scan.wineRuntimeMode)
+    ) {
+        updateWineRuntimeIfAuto(id, scan.wineRuntimeMode)
+    }
+    if (current.virtualDesktopSource == null && current.virtualDesktop != scan.virtualDesktop) {
+        updateVirtualDesktop(id, current.virtualDesktop)
+    } else if (current.parsedVirtualDesktopSource() == ConfigValueSource.AUTO &&
+        (current.virtualDesktopSource == null || current.virtualDesktop != scan.virtualDesktop)
+    ) {
+        updateVirtualDesktopIfAuto(id, scan.virtualDesktop)
+    }
+    if (current.parsedLaunchTrackSource() == ConfigValueSource.AUTO && current.launchTrack != scan.launchTrack) {
+        updateLaunchTrackIfAuto(id, scan.launchTrack)
+    }
 }
