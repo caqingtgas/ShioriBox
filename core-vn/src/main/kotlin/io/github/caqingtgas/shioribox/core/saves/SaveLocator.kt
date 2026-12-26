@@ -18,12 +18,13 @@ object SaveLocator {
         wineUser: String = "xuser",
         extraHints: List<String> = emptyList(),
         webViewDataDir: File? = null,
+        isIsolatedWorkPrefix: Boolean = false,
     ): List<SaveLocationSummary> {
         require(SavePaths.parts(wineUser).size == 1) { "Invalid Wine profile name" }
         val gameRoot = gameDir.canonicalFile.toPath()
         val driveC = winePrefixDriveC.canonicalFile.toPath()
         val userRoot = casePath(driveC, listOf("users", wineUser))
-        val roots = linkedMapOf(SaveRootType.GAME_DIR to gameRoot)
+        val roots = mutableListOf(SaveRootType.GAME_DIR to gameRoot)
         if (userRoot != null) {
             val profilePaths = linkedMapOf(
                 SaveRootType.APPDATA_ROAMING to listOf("AppData", "Roaming"),
@@ -32,11 +33,18 @@ object SaveLocator {
                 SaveRootType.DOCUMENTS to listOf("Documents"),
                 SaveRootType.SAVED_GAMES to listOf("Saved Games")
             )
-            for ((type, segments) in profilePaths) casePath(userRoot, segments)?.let { roots[type] = it }
+            for ((type, segments) in profilePaths) casePath(userRoot, segments)?.let { roots += type to it }
+        }
+        if (isIsolatedWorkPrefix) {
+            val users = casePath(driveC, listOf("users"))
+            for (user in users?.let(::children).orEmpty()) {
+                if (user == userRoot || user.fileName.toString().key() in SYSTEM_USERS) continue
+                casePath(user, listOf("AppData", "LocalLow"))?.let { roots += SaveRootType.APPDATA_LOCALLOW to it }
+            }
         }
 
         if (webViewDataDir != null && Files.isDirectory(webViewDataDir.toPath(), NOFOLLOW_LINKS)) {
-            roots[SaveRootType.WEBVIEW_DATA] = webViewDataDir.canonicalFile.toPath()
+            roots += SaveRootType.WEBVIEW_DATA to webViewDataDir.canonicalFile.toPath()
         }
         // Untyped single names are title aliases for profile lookup, never paths under the game.
         val (aliasHints, paths) = extraHints.mapNotNull(::parseHint).partition { it.type == null && it.parts.size == 1 }
@@ -74,13 +82,22 @@ object SaveLocator {
                     }.forEach { proposed.add(it) }
                 }
                 SaveRootType.WEBVIEW_DATA -> proposed.addAll(children(root))
+                SaveRootType.APPDATA_LOCALLOW -> if (isIsolatedWorkPrefix) {
+                    // Unity's company and product names often have no relation to Game.exe.
+                    for (vendor in children(root).filter(::isProductDirectory)) {
+                        val contents = children(vendor)
+                        if (vendor.fileName.toString().key() in aliases && contents.any { Files.isRegularFile(it, NOFOLLOW_LINKS) }) {
+                            proposed.add(vendor)
+                        } else contents.filterTo(proposed, ::isProductDirectory)
+                    }
+                } else scanProfile(root, aliases, proposed)
                 else -> scanProfile(root, aliases, proposed)
             }
             val unique = mutableListOf<Path>()
             for (path in proposed.sortedWith(compareBy({ it.nameCount }, { it.toString() }))) {
                 if (unique.none { path.startsWith(it) }) unique.add(path)
             }
-            unique.mapNotNull { summarize(type, root, it) }
+            unique.mapNotNull { summarize(type, root, it, isIsolatedWorkPrefix && type == SaveRootType.APPDATA_LOCALLOW) }
         }.sortedWith(compareBy({ it.rootType.ordinal }, { it.relativePath.key() }, { it.relativePath }))
     }
 
@@ -109,16 +126,28 @@ object SaveLocator {
         visit(root, 1)
     }
 
-    private fun summarize(type: SaveRootType, root: Path, path: Path): SaveLocationSummary? {
+    private fun isProductDirectory(path: Path): Boolean {
+        val name = path.fileName.toString().key()
+        return !name.startsWith('.') && name !in IGNORED_PROFILE_DIRS && name !in TEMP_DIRS &&
+            Files.isDirectory(path, NOFOLLOW_LINKS)
+    }
+
+    private fun summarize(type: SaveRootType, root: Path, path: Path, isolatedLocalLow: Boolean): SaveLocationSummary? {
         val relative = SavePaths.relative(root, path)
         try { SavePaths.parts(relative) } catch (_: IllegalArgumentException) { return null }
         var files = 0
         var bytes = 0L
         var modified = Long.MIN_VALUE
+        var hasPayload = !isolatedLocalLow
         try {
             Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
                 override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                     if (attrs.isRegularFile && !SavePaths.isProtected(SavePaths.relative(root, file))) {
+                        if (!hasPayload) {
+                            val name = file.fileName.toString().key()
+                            hasPayload = name !in TEMP_FILES && name.substringAfterLast('.', "") !in TEMP_EXTENSIONS &&
+                                root.relativize(file).none { it.toString().key() in TEMP_DIRS }
+                        }
                         files++
                         bytes += attrs.size()
                         modified = maxOf(modified, attrs.lastModifiedTime().toMillis())
@@ -128,7 +157,7 @@ object SaveLocator {
                 override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult = FileVisitResult.CONTINUE
             })
         } catch (_: IOException) { return null }
-        return if (files == 0) null else SaveLocationSummary(type, relative, path.toString(), files, bytes, modified)
+        return if (files == 0 || !hasPayload) null else SaveLocationSummary(type, relative, path.toString(), files, bytes, modified)
     }
 
     private fun casePath(root: Path, segments: List<String>): Path? = segments.fold(root as Path?) { current, piece ->
@@ -148,4 +177,8 @@ object SaveLocator {
     private val SAVE_EXTENSIONS = setOf("sav", "save", "rpgsave", "rmmzsave", "rvdata", "rvdata2", "rxdata", "lsd", "ksd", "kdt")
     private val GENERIC_EXE = setOf("game", "main", "start", "launcher", "setup", "unins000", "dxsetup", "config")
     private val IGNORED_PROFILE_DIRS = setOf("temp", "cache", "microsoft", "packages", "d3dscache", "crashdumps")
+    private val SYSTEM_USERS = setOf("public", "default", "default user", "all users", "systemprofile", "localservice", "networkservice")
+    private val TEMP_DIRS = setOf("crash", "crashes", "crashdumps", "crashreports", "temp", "tmp", "cache", "unitycrashhandler")
+    private val TEMP_FILES = setOf("player.log", "player-prev.log", "error.log", "output_log.txt")
+    private val TEMP_EXTENSIONS = setOf("tmp", "dmp", "mdmp", "crash")
 }

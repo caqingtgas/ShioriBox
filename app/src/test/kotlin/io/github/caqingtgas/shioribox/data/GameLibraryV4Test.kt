@@ -297,6 +297,43 @@ class GameLibraryV4Test {
     }
 
     @Test
+    fun dualArchitectureArchivesMergeSlotsAndRestoreIntoTheCurrentTarget() = runBlocking {
+        val game = repo.importGame(dir, File(dir, "Game.exe").apply { writeText("MZ") })
+            .copy(wineRuntimeMode = "ARM64EC_FEX")
+        val wow = runtime.getPrefixDir(game.workKey(), false)
+        val arm = runtime.getPrefixDir(game.workKey(), true)
+        fun slots(prefix: File, user: String = "xuser") =
+            File(prefix, ".wine/drive_c/users/$user/AppData/LocalLow/Studio/Novel")
+        val old = slots(wow).apply { mkdirs() }
+        File(old, "one.sav").writeText("wow")
+        File(old, "shared.sav").writeText("last session")
+        repo.recordLastWindowsSession(game.id, wow, false)
+        assertEquals(old.path, repo.locateSaves(game).single().absolutePath)
+        val current = slots(arm).apply { mkdirs() }
+        File(current, "two.sav").writeText("arm")
+        File(current, "shared.sav").writeText("old arm")
+        val extraProfile = slots(arm, "user2").apply { mkdirs() }
+        File(extraProfile, "three.sav").writeText("other profile")
+        val locations = repo.locateSaves(game)
+        assertEquals(3, locations.size)
+        assertEquals(old.path, locations.first().absolutePath)
+        val (archive, manifest) = repo.exportSaves(game).getOrThrow()
+        assertEquals(4, manifest.entries.size)
+        assertTrue(manifest.entries.all { it.rootType == SaveRootType.APPDATA_LOCALLOW })
+        File(old, "one.sav").writeText("keep wow")
+        File(current, "two.sav").delete()
+        repo.importSaves(game, archive).getOrThrow()
+        assertEquals("wow", File(current, "one.sav").readText())
+        assertEquals("arm", File(current, "two.sav").readText())
+        assertEquals("other profile", File(current, "three.sav").readText())
+        assertEquals("last session", File(current, "shared.sav").readText())
+        assertEquals("keep wow", File(old, "one.sav").readText())
+        val restarted = GameLibraryRepository(files, "lib", dao, runtime)
+        assertEquals(current.path, restarted.locateSaves(game).first().absolutePath)
+        assertFalse(File(files, "exports").listFiles().orEmpty().any { it.name.startsWith(".profiles-") })
+    }
+
+    @Test
     fun diagnosticExportUsesThePickedWorkEvenWhenAnotherPlayerLogIsNewer() = runBlocking {
         val exe = File(dir, "start.exe").apply { writeText("MZ") }
         val entry = repo.importGame(dir, exe)
