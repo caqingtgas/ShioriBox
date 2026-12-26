@@ -17,7 +17,8 @@ public class XClient implements XResourceManager.OnResourceLifecycleListener {
     public final XServer xServer;
     private boolean authenticated = false;
     public final Integer resourceIDBase;
-    private short sequenceNumber = 0;
+    private volatile short sequenceNumber = 0;
+    private boolean disconnected;
     private int requestLength;
     private byte requestData;
     private int initialLength;
@@ -63,7 +64,12 @@ public class XClient implements XResourceManager.OnResourceLifecycleListener {
         window.addEventListener(eventListener);
     }
 
-    public void sendEvent(Event event) {
+    synchronized void disconnectEvents() {
+        disconnected = true;
+    }
+
+    public synchronized void sendEvent(Event event) {
+        if (disconnected) return;
         try {
             event.send(sequenceNumber, outputStream);
         }

@@ -1,9 +1,10 @@
 package com.winlator.cmod.alsaserver;
 
+import com.winlator.cmod.core.XServerTelemetry;
 import com.winlator.cmod.sysvshm.SysVSharedMemory;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.util.Arrays;
 
 public class ALSAClient {
     public enum DataType {
@@ -24,75 +25,197 @@ public class ALSAClient {
     private boolean playing = false;
     private long streamPtr = 0;
 
-    static {
-        System.loadLibrary("winlator");
+    private static final int MAX_WRITES = 16;
+    private static final int MAX_STALLS = 3;
+    private ByteBuffer pending;
+    private boolean prepared, resumeAfterDrain, overflow;
+    private int reopens, drainFailures;
+    private long acceptedFrames;
+    // Last configuration + counters from closed streams, including disconnect/reopen.
+    private final long[] totals = new long[6];
+
+    public ALSAClient() {
+        this(true);
     }
 
-    public void release() {
-        if (sharedBuffer != null) {
-            SysVSharedMemory.unmapSHMSegment(sharedBuffer, sharedBuffer.capacity());
-            sharedBuffer = null;
-        }
+    ALSAClient(boolean loadNative) {
+        if (loadNative) System.loadLibrary("winlator");
+    }
 
-        stop(streamPtr);
+    public synchronized void release() {
+        closeStream();
+        unmapBuffer();
+        if (prepared) XServerTelemetry.log("ALSA", getAudioMetricsSummary());
+        prepared = playing = resumeAfterDrain = false;
+        pending = null;
+    }
+
+    private void unmapBuffer() {
+        if (sharedBuffer == null) return;
+        SysVSharedMemory.unmapSHMSegment(sharedBuffer, sharedBuffer.capacity());
+        sharedBuffer = null;
+    }
+
+    private void closeStream() {
+        if (streamPtr == 0) return;
+        if (playing) stop(streamPtr);
+        collect(totals);
         close(streamPtr);
-        playing = false;
         streamPtr = 0;
     }
 
-    public void prepare() {
+    private void collect(long[] summary) {
+        if (streamPtr == 0) return;
+        long[] live = metrics(streamPtr);
+        if (live == null) return;
+        for (int i = 0; i < 3; i++) summary[i] = live[i];
+        for (int i = 3; i < 6; i++) summary[i] += live[i];
+    }
+
+    public synchronized String getAudioMetricsSummary() {
+        long[] snapshot = totals.clone();
+        collect(snapshot);
+        return "rate=" + snapshot[0] + " capacityFrames=" + snapshot[1] + " burstFrames=" + snapshot[2]
+            + " shortWrites=" + snapshot[3] + " zeroWrites=" + snapshot[4] + " xruns=" + snapshot[5]
+            + " reopens=" + reopens + " drainFailures=" + drainFailures + " acceptedFrames=" + acceptedFrames
+            + " pendingBytes=" + (pending == null ? 0 : pending.remaining()) + " overflow=" + overflow;
+    }
+
+    public synchronized void prepare() {
+        if (!prepared) {
+            Arrays.fill(totals, 0);
+            acceptedFrames = reopens = drainFailures = 0;
+        }
+        closeStream();
+        unmapBuffer();
         position = 0;
         frameBytes = channelCount * dataType.byteCount;
-        release();
-
+        pending = null;
+        prepared = playing = resumeAfterDrain = overflow = false;
         if (!isValidBufferSize()) return;
+        prepared = true;
+        start();
+    }
 
+    public synchronized void start() {
+        if (!prepared || playing) return;
+        playing = true;
+        resumeAfterDrain = false;
+        if (streamPtr == 0) openStream();
+        else start(streamPtr);
+    }
+
+    private void openStream() {
         streamPtr = create(dataType.ordinal(), channelCount, sampleRate, bufferSize);
-        if (streamPtr > 0) start();
+        if (streamPtr != 0) start(streamPtr);
     }
 
-    public void start() {
-        if (streamPtr > 0 && !playing) {
-            start(streamPtr);
-            playing = true;
-        }
+    public synchronized void stop() {
+        if (streamPtr != 0 && playing) stop(streamPtr);
+        playing = resumeAfterDrain = false;
+        pending = null;
     }
 
-    public void stop() {
-        if (streamPtr > 0 && playing) {
-            stop(streamPtr);
-            playing = false;
-        }
+    public synchronized void pause() {
+        if (streamPtr != 0 && playing) pause(streamPtr);
+        playing = resumeAfterDrain = false;
     }
 
-    public void pause() {
-        if (streamPtr > 0) {
-            pause(streamPtr);
-            playing = false;
+    public synchronized void drain() {
+        if (!prepared || resumeAfterDrain) return;
+        if (!playing) start();
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        // A long series of positive short writes may span several normal write budgets.
+        while (pending != null && System.nanoTime() < deadline) {
+            int bytes = pending.remaining();
+            retryPending();
+            if (pending != null && pending.remaining() == bytes) break;
         }
+        // requestStop on an AAudio output plays queued frames before reaching STOPPED.
+        if (pending != null || streamPtr == 0 || !drainStream(streamPtr)) {
+            drainFailures++;
+            return;
+        }
+        playing = false;
+        resumeAfterDrain = true;
     }
 
-    public void drain() {
-        if (streamPtr > 0) flush(streamPtr);
-    }
-
-    public void writeDataToStream(ByteBuffer data) {
-        if (dataType == DataType.S16LE || dataType == DataType.FLOATLE) {
-            data.order(ByteOrder.LITTLE_ENDIAN);
-        }
-        else if (dataType == DataType.S16BE || dataType == DataType.FLOATBE) {
-            data.order(ByteOrder.BIG_ENDIAN);
-        }
-
-        if (playing) {
-            int numFrames = data.limit() / frameBytes;
-            int framesWritten = write(streamPtr, data, numFrames);
-            if (framesWritten > 0) position += framesWritten;
+    public synchronized void writeDataToStream(ByteBuffer data) {
+        if (resumeAfterDrain) start();
+        if (!playing || !data.hasRemaining()) return;
+        try {
+            ByteBuffer src = data.slice();
+            if (pending == null && src.isDirect()) {
+                submit(src);
+                if (!src.hasRemaining()) return;
+                savePending(src); // Never retain a view into the client's reusable shared memory.
+            } else {
+                savePending(src);
+                if (!overflow) retryPending();
+            }
+        } finally {
             data.rewind();
         }
     }
 
-    public int pointer() {
+    private void savePending(ByteBuffer src) {
+        int previous = pending != null ? pending.remaining() : 0;
+        long required = previous + (long)src.remaining();
+        // A disconnected device cannot apply unbounded back pressure. Close this connection
+        // explicitly through ALSARequestHandler if two seconds of PCM cannot be delivered.
+        long limit = Math.min(Integer.MAX_VALUE, Math.max(2L * sampleRate * frameBytes, 2L * getBufferSizeInBytes()));
+        if (required > limit) {
+            overflow = true;
+            return;
+        }
+        if (pending != null && pending.capacity() >= required) {
+            pending.compact();
+        } else {
+            long capacity = pending == null ? required : Math.max(required, 2L * pending.capacity());
+            ByteBuffer combined = ByteBuffer.allocateDirect((int)Math.min(capacity, limit));
+            if (pending != null) combined.put(pending);
+            pending = combined;
+        }
+        pending.put(src).flip();
+    }
+
+    private void retryPending() {
+        if (pending == null || !playing) return;
+        submit(pending);
+        if (!pending.hasRemaining()) pending = null;
+    }
+
+    private void submit(ByteBuffer pcm) {
+        int stalls = 0;
+        boolean retried = false;
+        if (streamPtr == 0) openStream();
+        for (int i = 0; i < MAX_WRITES && streamPtr != 0 && pcm.remaining() >= frameBytes; i++) {
+            int frames = pcm.remaining() / frameBytes;
+            // GetDirectBufferAddress ignores position. Each slice starts at the first unwritten frame.
+            int written = write(streamPtr, pcm.slice(), frames);
+            if (written < 0 || written > frames) {
+                closeStream(); // Preserve the SHM mapping, queued bytes and ALSA pointer.
+                if (retried) break;
+                retried = true;
+                reopens++;
+                openStream();
+            } else if (written == 0) {
+                if (++stalls == MAX_STALLS) break;
+            } else {
+                stalls = 0;
+                pcm.position(pcm.position() + written * frameBytes);
+                position += written;
+                acceptedFrames += written;
+            }
+        }
+    }
+
+    synchronized boolean hasOverflowed() {
+        return overflow;
+    }
+
+    public synchronized int pointer() {
+        retryPending();
         return position;
     }
 
@@ -141,24 +264,29 @@ public class ALSAClient {
     }
 
     private boolean isValidBufferSize() {
-        return (getBufferSizeInBytes() % frameBytes == 0) && bufferSize > 0;
+        return frameBytes > 0 && sampleRate > 0 && bufferSize > 0
+            && bufferSize <= Integer.MAX_VALUE / frameBytes;
     }
 
     public int computeLatencyMillis() {
         return (int)(((float)bufferSize / sampleRate) * 1000);
     }
 
-    private native long create(int format, byte channelCount, int sampleRate, int bufferSize);
+    native long create(int format, byte channelCount, int sampleRate, int bufferSize);
 
-    private native int write(long streamPtr, ByteBuffer buffer, int numFrames);
+    native int write(long streamPtr, ByteBuffer buffer, int numFrames);
 
-    private native void start(long streamPtr);
+    native void start(long streamPtr);
 
-    private native void stop(long streamPtr);
+    native void stop(long streamPtr);
 
-    private native void pause(long streamPtr);
+    native void pause(long streamPtr);
 
-    private native void flush(long streamPtr);
+    native void flush(long streamPtr);
 
-    private native void close(long streamPtr);
+    native boolean drainStream(long streamPtr);
+
+    native long[] metrics(long streamPtr);
+
+    native void close(long streamPtr);
 }

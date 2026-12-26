@@ -44,6 +44,11 @@ public class DoubleBufferedGPUImage extends GPUImage {
     }
 
     @Override
+    public void setPresentationMetrics(PresentationMetrics metrics) {
+        for (GPUImage slot : slots) slot.setPresentationMetrics(metrics);
+    }
+
+    @Override
     public boolean isValid() {
         return slots.length == 2 && slots[0].isValid() && slots[1].isValid();
     }

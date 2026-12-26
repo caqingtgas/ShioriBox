@@ -155,7 +155,7 @@ public class DRI3Extension implements Extension {
 
         long size = (long)stride * height;
 
-        if (modifiers == 1255) {
+        if (modifiers == GPUImage.DRI3_AHB) {
             pixmapFromHardwareBuffer(client, pixmapId, width, height, depth, fd);
         }
         else if (modifiers == 1274) {
@@ -180,12 +180,12 @@ public class DRI3Extension implements Extension {
 
     private void pixmapFromHardwareBuffer(XClient client, int pixmapId, short width, short height, byte depth, int fd) throws IOException, XRequestError {
         try {
-            if (fd < 0 || height <= 0) {
+            if (fd < 0 || width <= 0 || height <= 0) {
                 XServerTelemetry.log("DRI3", "pixmapFromHardwareBuffer invalid params pixmapId=" + pixmapId +
                     " size=" + width + "x" + height + " fd=" + fd);
                 throw new BadAlloc();
             }
-            GPUImage gpuImage = new GPUImage(fd);
+            GPUImage gpuImage = new GPUImage(fd, GPUImage.DRI3_AHB);
             if (!gpuImage.isValid() || gpuImage.getStride() <= 0 ||
                 gpuImage.getWidth() < width || gpuImage.getHeight() < height) {
                 XServerTelemetry.log("DRI3", "pixmapFromHardwareBuffer failed pixmapId=" + pixmapId +
@@ -197,13 +197,18 @@ public class DRI3Extension implements Extension {
                 throw new BadAlloc();
             }
             Visual visual = resolveVisual(client, depth);
-            Drawable drawable = client.xServer.drawableManager.createDrawable(pixmapId, gpuImage.getStride(), height, visual);
+            // X11 geometry is logical. The descriptor's pitch is used only for CPU rows.
+            Drawable drawable = client.xServer.drawableManager.createImportedDrawable(pixmapId, width, height, visual);
             if (drawable == null) {
                 XServerTelemetry.log("DRI3", "pixmapFromHardwareBuffer createDrawable null pixmapId=" + pixmapId);
                 gpuImage.destroy();
                 throw new BadIdChoice(pixmapId);
             }
             drawable.setTexture(gpuImage);
+            XServerTelemetry.logFirst("DRI3-AHB", "logical=" + width + "x" + height
+                + " ahb=" + gpuImage.getWidth() + "x" + gpuImage.getHeight()
+                + " stride=" + gpuImage.getStride() + " modifier=" + gpuImage.getModifier()
+                + " format=" + gpuImage.getBufferFormat() + " usage=0x" + Long.toHexString(gpuImage.getUsage()), 8);
             Pixmap pixmap = client.xServer.pixmapManager.createPixmap(drawable);
             if (pixmap != null) {
                 client.registerAsOwnerOfResource(pixmap);
@@ -219,7 +224,8 @@ public class DRI3Extension implements Extension {
 
     private void pixmapFromFd(XClient client, int pixmapId, short width, short height, int stride, int offset, byte depth, int fd, long size) throws IOException, XRequestError {
         try {
-            if (fd < 0 || size <= 0 || stride < 4 || height <= 0) {
+            if (fd < 0 || width <= 0 || height <= 0 || stride < width * 4 || (stride & 3) != 0
+                    || stride / 4 > Short.MAX_VALUE || size < (long)stride * height || size > Integer.MAX_VALUE) {
                 XServerTelemetry.log("DRI3", "pixmapFromFd invalid params pixmapId=" + pixmapId +
                     " size=" + width + "x" + height + " stride=" + stride + " bufSize=" + size + " fd=" + fd);
                 throw new BadAlloc();
@@ -231,18 +237,13 @@ public class DRI3Extension implements Extension {
                 throw new BadAlloc();
             }
 
-            short totalWidth = (short)(stride / 4);
-            if (totalWidth <= 0) {
-                SysVSharedMemory.unmapSHMSegment(buffer, buffer.capacity());
-                throw new BadAlloc();
-            }
             Visual visual = resolveVisual(client, depth);
-            Drawable drawable = client.xServer.drawableManager.createDrawable(pixmapId, totalWidth, height, visual);
+            Drawable drawable = client.xServer.drawableManager.createImportedDrawable(pixmapId, width, height, visual);
             if (drawable == null) {
                 SysVSharedMemory.unmapSHMSegment(buffer, buffer.capacity());
                 throw new BadIdChoice(pixmapId);
             }
-            drawable.setData(buffer);
+            drawable.setData(buffer, (short)(stride / 4));
             drawable.setTexture(null);
             drawable.setOnDestroyListener(onDestroyDrawableListener);
             Pixmap pixmap = client.xServer.pixmapManager.createPixmap(drawable);

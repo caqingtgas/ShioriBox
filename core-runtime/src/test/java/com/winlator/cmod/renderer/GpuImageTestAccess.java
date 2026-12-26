@@ -23,6 +23,18 @@ public final class GpuImageTestAccess {
             bridge.waitReturnStatus = status;
         }
 
+        public GPUImage imported() {
+            return new GPUImage(9, GPUImage.DRI3_AHB, bridge);
+        }
+
+        public void onFenceWait(Runnable callback) {
+            bridge.onWaitFenceEntered = callback;
+        }
+
+        public boolean mapped() {
+            return bridge.ops.stream().anyMatch(op -> op.startsWith("lock"));
+        }
+
         public int getDeletedGlTextureCount() {
             return bridge.deletedGlTextures.size();
         }

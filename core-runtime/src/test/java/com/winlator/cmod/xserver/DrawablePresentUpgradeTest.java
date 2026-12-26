@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class DrawablePresentUpgradeTest {
 
-    private static final Drawable.PixelCopier JAVA_COPIER =
+    static final Drawable.PixelCopier JAVA_COPIER =
         (srcX, srcY, dstX, dstY, width, height, srcStride, dstStride, srcData, dstData) -> {
             byte[] row = new byte[width * 4];
             for (int y = 0; y < height; y++) {

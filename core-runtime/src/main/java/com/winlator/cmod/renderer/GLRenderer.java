@@ -30,6 +30,7 @@ import com.winlator.cmod.xserver.WindowAttributes;
 import com.winlator.cmod.xserver.WindowManager;
 import com.winlator.cmod.xserver.XLock;
 import com.winlator.cmod.xserver.XServer;
+import com.winlator.cmod.xserver.extensions.PresentExtension;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
@@ -38,16 +39,21 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
-public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindowModificationListener, Pointer.OnPointerMotionListener {
+public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindowModificationListener, Pointer.OnPointerMotionListener, PresentExtension.Display {
     public final XServerView xServerView;
     private final XServer xServer;
+    private final PresentExtension present;
     public final VertexAttribute quadVertices = new VertexAttribute("position", 2);
+    private final int[] scissor = new int[4];
     private final float[] tmpXForm1 = XForm.getInstance();
     private final float[] tmpXForm2 = XForm.getInstance();
     private final CursorMaterial cursorMaterial = new CursorMaterial();
@@ -71,8 +77,8 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     private final EffectComposer effectComposer;
     private int drawnFrameCount = 0;
     private int lastLoggedWindowCount = -1;
-    private int updateContentCount = 0;
     private volatile boolean surfaceActive = false;
+    private volatile boolean resumeRequested;
     private volatile Thread glThread = null;
     private final AtomicReference<PendingFrameCapture> pendingFrameCapture = new AtomicReference<>(null);
     private static final int CAPTURE_JPEG_QUALITY = 72;
@@ -98,6 +104,58 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             this.meanLuma = meanLuma;
             this.captureMs = captureMs;
             this.error = error;
+        }
+    }
+
+    public static final class LayerCapture {
+        public final int windowId, x, y, width, height, stride, bufferFormat;
+        public final long modifier, usage;
+        public final boolean desktop, direct;
+        public final int nonBlack; // 3x3 samples of this layer, never the brightest sibling.
+        public final FrameCaptureResult frame;
+
+        private LayerCapture(LayerPixels p, FrameCaptureResult frame) {
+            windowId = p.id;
+            x = p.x;
+            y = p.y;
+            width = p.width;
+            height = p.height;
+            desktop = p.desktop;
+            direct = p.direct;
+            modifier = p.modifier;
+            usage = p.usage;
+            stride = p.stride;
+            bufferFormat = p.format;
+            nonBlack = sampleNonBlack(p.rgba, p.w, p.h, p.w);
+            this.frame = frame;
+        }
+    }
+
+    // Only owned pixel copies cross threads, never a live drawable, AHB mapping or GL handle.
+    private static final class LayerPixels {
+        final int id, x, y, width, height, w, h, stride, format;
+        final boolean desktop, direct;
+        final long modifier, usage;
+        final ByteBuffer rgba;
+
+        LayerPixels(RenderableWindow layer, int w, int h, ByteBuffer rgba) {
+            Drawable d = layer.content;
+            id = d.id;
+            x = layer.left;
+            y = layer.top;
+            width = layer.right - x;
+            height = layer.bottom - y;
+            desktop = layer.desktop;
+            direct = d.hasDirectDisplay();
+            Texture texture = d.getDisplayTexture();
+            GPUImage gpu = texture instanceof GPUImage ? ((GPUImage)texture).getFrontBuffer() : null;
+            stride = gpu == null ? d.getStride() : gpu.getStride();
+            modifier = gpu == null ? 0 : gpu.getModifier();
+            usage = gpu == null ? 0 : gpu.getUsage();
+            format = gpu == null ? 0 : gpu.getBufferFormat();
+            this.w = w;
+            this.h = h;
+            this.rgba = rgba;
         }
     }
 
@@ -569,6 +627,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     public GLRenderer(XServerView xServerView, XServer xServer) {
         this.xServerView = xServerView;
         this.xServer = xServer;
+        this.present = xServer.getExtension(PresentExtension.MAJOR_OPCODE);
         this.effectComposer = new EffectComposer(this);
         rootCursorDrawable = createRootCursorDrawable();
 
@@ -580,14 +639,16 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         });
 
         xServer.windowManager.addOnWindowModificationListener(this);
-        xServer.pointer.addOnPointerMotionListener(this);
+        try (XLock ignored = xServer.lock(XServer.Lockable.INPUT_DEVICE)) {
+            xServer.pointer.addOnPointerMotionListener(this);
+        }
     }
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         glThread = Thread.currentThread();
         surfaceActive = true;
-        Texture.onGlContextActive();
+        Texture.onGlContextCreated();
         GPUImage.checkIsSupported();
         String vendor = GLES20.glGetString(GLES20.GL_VENDOR);
         String rendererStr = GLES20.glGetString(GLES20.GL_RENDERER);
@@ -614,7 +675,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         surfaceWidth = width;
         surfaceHeight = height;
         surfaceActive = true;
-        Texture.drainPendingDeletionsOnGlThread();
+        Texture.onGlContextActive();
         if (activeRegion == null) updateScene();
         else updateActiveViewportSnapshot();
         ActiveViewportSnapshot snap = activeViewportSnapshot;
@@ -628,8 +689,22 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         return surfaceActive;
     }
 
+    public String getPresentationMetricsSummary() {
+        return present.getMetrics().summary();
+    }
+
+    @Override public void requestPresentation() { xServerView.requestRender(); }
+    @Override public void queuePresentationEvent(Runnable action) { xServerView.queueEvent(action); }
+
+    public void onResumeRequested() {
+        resumeRequested = true;
+    }
+
     public void onSurfaceDetached() {
+        resumeRequested = false;
+        if (!surfaceActive) return;
         surfaceActive = false;
+        present.onSurfaceDetached(this);
         PendingFrameCapture pending = pendingFrameCapture.getAndSet(null);
         if (pending != null) {
             pending.fail("surface_detached");
@@ -640,6 +715,13 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     @Override
     public void onDrawFrame(GL10 gl) {
         glThread = Thread.currentThread();
+        if (resumeRequested) {
+            // Preserved EGLContexts can resume without another onSurfaceCreated callback.
+            resumeRequested = false;
+            surfaceActive = true;
+            Texture.onGlContextActive();
+            viewportNeedsUpdate = true;
+        }
         if (!surfaceActive || surfaceWidth <= 0 || surfaceHeight <= 0) {
             PendingFrameCapture pending = pendingFrameCapture.getAndSet(null);
             if (pending != null) pending.fail("surface_inactive");
@@ -652,8 +734,83 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             updateActiveViewportSnapshot();
         }
 
+        present.onGlFrame(this);
         drawFrame();
         fulfillPendingFrameCaptureIfAny(activeViewportSnapshot);
+    }
+
+    /** Call from a worker. Topmost first, including covered desktops. No per-frame readback. */
+    public List<LayerCapture> capturePresentationLayers(int maxDimension, long timeoutMs) {
+        return capturePresentationLayers(maxDimension, 8, timeoutMs);
+    }
+
+    public List<LayerCapture> capturePresentationLayers(int maxDimension, int maxLayers, long timeoutMs) {
+        List<LayerCapture> result = new ArrayList<>();
+        if (!surfaceActive || maxLayers <= 0 || timeoutMs <= 0) return result;
+        long start = System.nanoTime();
+        long deadline = start + TimeUnit.MILLISECONDS.toNanos(Math.min(5000L, timeoutMs));
+        int dimension = Math.max(16, Math.min(512, maxDimension));
+        FutureTask<List<LayerPixels>> read = new FutureTask<>(
+            () -> readLayersOnGlThread(dimension, Math.min(16, maxLayers), deadline));
+        if (Thread.currentThread() == glThread) read.run();
+        else xServerView.queueEvent(read);
+        try {
+            for (LayerPixels layer : read.get(remainingMs(deadline), TimeUnit.MILLISECONDS)) {
+                if (System.nanoTime() >= deadline) break;
+                int[] argb = sampleRgbaBottomUpToArgb(layer.rgba, layer.w, layer.h, layer.w, layer.h);
+                FrameCaptureResult frame = encodeArgbPixelsToJpeg(argb, layer.w, layer.h, "gl_layer",
+                    start, deadline, null);
+                result.add(new LayerCapture(layer, frame));
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (TimeoutException | ExecutionException failure) {
+            XServerTelemetry.logFirst("GL-layers", failure.toString(), 3);
+        } finally {
+            read.cancel(false);
+        }
+        return result;
+    }
+
+    private List<LayerPixels> readLayersOnGlThread(int dimension, int count, long deadline) {
+        List<LayerPixels> layers = new ArrayList<>();
+        if (!surfaceActive || EGL14.EGL_NO_CONTEXT.equals(EGL14.eglGetCurrentContext())) return layers;
+        RenderTarget target = new RenderTarget();
+        float[] saved = tmpXForm2.clone();
+        try {
+            windowMaterial.use();
+            quadVertices.bind(windowMaterial.programId);
+            for (int i = renderableWindows.size() - 1; i >= 0 && layers.size() < count; i--) {
+                if (!surfaceActive || System.nanoTime() >= deadline) break;
+                RenderableWindow layer = renderableWindows.get(i);
+                int width = layer.right - layer.left, height = layer.bottom - layer.top;
+                if (width <= 0 || height <= 0) continue;
+                int[] size = computeScaledSize(width, height, dimension);
+                target.allocateFramebuffer(size[0], size[1]);
+                if (target.getFramebuffer() == 0) break;
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target.getFramebuffer());
+                GLES20.glViewport(0, 0, size[0], size[1]);
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+                windowMaterial.setUniformVec2("viewSize", width, height);
+                XForm.makeTranslation(tmpXForm2, -layer.left, -layer.top);
+                ByteBuffer rgba = ByteBuffer.allocateDirect(size[0] * size[1] * 4);
+                LayerPixels pixels;
+                synchronized (layer.content.renderLock) {
+                    if (!renderDrawable(layer.content, layer.rootX, layer.rootY, windowMaterial)) continue;
+                    pixels = new LayerPixels(layer, size[0], size[1], rgba);
+                }
+                // A real sample was submitted above, so its fence participates in Present Idle.
+                GLES20.glReadPixels(0, 0, size[0], size[1], GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, rgba);
+                if (GLES20.glGetError() == GLES20.GL_NO_ERROR) layers.add(pixels);
+            }
+        } finally {
+            System.arraycopy(saved, 0, tmpXForm2, 0, saved.length);
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+            quadVertices.disable();
+            target.destroy();
+            viewportNeedsUpdate = true;
+        }
+        return layers;
     }
 
     public FrameCaptureResult captureFrameThumbnail(int maxDimension, long timeoutMs) {
@@ -799,6 +956,9 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         int dstH = 0;
         String drawableErr = null;
 
+        int screenW = xServer.screenInfo.width;
+        int screenH = xServer.screenInfo.height;
+        List<LayerCandidate> candidates = new ArrayList<>();
         try (XLock lock = xServer.tryLock(lockBudgetMs, XServer.Lockable.WINDOW_MANAGER, XServer.Lockable.DRAWABLE_MANAGER)) {
             if (lock == null) {
                 return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
@@ -808,64 +968,64 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
                 return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
                     combineErrors(glFailure, "drawable_deadline_exceeded"));
             }
-            int screenW = xServer.screenInfo.width;
-            int screenH = xServer.screenInfo.height;
             Window root = xServer.windowManager.rootWindow;
-            List<LayerCandidate> candidates = new ArrayList<>();
             collectLiveDrawableLayers(root, root, root != null ? root.getX() : 0, root != null ? root.getY() : 0,
                 0, 0, screenW, screenH, 0, deadlineNs, candidates);
+        }
+        // Only the scene snapshot needs the manager locks. A removed drawable is skipped
+        // under its renderLock, which also protects mapped storage through the last read.
 
-            if (System.nanoTime() >= deadlineNs) {
-                return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
-                    combineErrors(glFailure, "drawable_deadline_exceeded"));
+
+        if (System.nanoTime() >= deadlineNs) {
+            return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                combineErrors(glFailure, "drawable_deadline_exceeded"));
+        }
+
+        SelectedComposition comp = selectLayersAndBbox(candidates, screenW, screenH, maxDim);
+        if (comp == null) {
+            drawableErr = candidates.isEmpty() ? "no_visible_drawable" : "invalid_drawable_scale";
+        } else {
+            int[] dstArgb = new int[comp.dstW * comp.dstH];
+            Arrays.fill(dstArgb, 0xFF000000);
+            int paintedLayers = 0;
+            for (LayerCandidate c : comp.layers) {
+                if (System.nanoTime() >= deadlineNs) {
+                    return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
+                        combineErrors(glFailure, "drawable_deadline_exceeded"));
+                }
+                Drawable content = c.liveDrawable;
+                if (content == null) continue;
+                synchronized (content.renderLock) {
+                    if (content.isRemoved() || content.width <= 0 || content.height <= 0) {
+                        continue;
+                    }
+                    Texture tex = content.getDisplayTexture();
+                    GPUImage frontGpu = (tex instanceof GPUImage) ? ((GPUImage) tex).getFrontBuffer() : null;
+                    ByteBuffer data = frontGpu != null ? frontGpu.lockForRead() : content.getData();
+                    if (data == null || data.capacity() < 4) {
+                        if (frontGpu != null && data != null) frontGpu.unlock();
+                        continue;
+                    }
+                    try {
+                        int gpuStride = frontGpu != null ? (frontGpu.getStride() & 0xFFFF) : 0;
+                        int stride = gpuStride > 0 ? gpuStride : content.getStride();
+                        paintBgraLayerOntoArgb(
+                            dstArgb, comp.dstW, comp.dstH,
+                            comp.minX, comp.minY, comp.bboxW, comp.bboxH,
+                            data, c.absX, c.absY, content.width, content.height, stride,
+                            c.effX1, c.effY1, c.effX2, c.effY2);
+                        paintedLayers++;
+                    } finally {
+                        if (frontGpu != null) frontGpu.unlock();
+                    }
+                }
             }
-
-            SelectedComposition comp = selectLayersAndBbox(candidates, screenW, screenH, maxDim);
-            if (comp == null) {
-                drawableErr = candidates.isEmpty() ? "no_visible_drawable" : "invalid_drawable_scale";
+            if (paintedLayers > 0) {
+                sampledArgb = dstArgb;
+                dstW = comp.dstW;
+                dstH = comp.dstH;
             } else {
-                int[] dstArgb = new int[comp.dstW * comp.dstH];
-                Arrays.fill(dstArgb, 0xFF000000);
-                int paintedLayers = 0;
-                for (LayerCandidate c : comp.layers) {
-                    if (System.nanoTime() >= deadlineNs) {
-                        return new FrameCaptureResult(null, 0, 0, "timeout", -1f, -1f, elapsedCaptureMs(startNs),
-                            combineErrors(glFailure, "drawable_deadline_exceeded"));
-                    }
-                    Drawable content = c.liveDrawable;
-                    if (content == null) continue;
-                    synchronized (content.renderLock) {
-                        if (content.width <= 0 || content.height <= 0) {
-                            continue;
-                        }
-                        Texture tex = content.getTexture();
-                        GPUImage frontGpu = (tex instanceof GPUImage) ? ((GPUImage) tex).getFrontBuffer() : null;
-                        ByteBuffer data = frontGpu != null ? frontGpu.lockForRead() : content.getData();
-                        if (data == null || data.capacity() < 4) {
-                            if (frontGpu != null && data != null) frontGpu.unlock();
-                            continue;
-                        }
-                        try {
-                            int gpuStride = frontGpu != null ? (frontGpu.getStride() & 0xFFFF) : 0;
-                            int stride = gpuStride > 0 ? gpuStride : content.width;
-                            paintBgraLayerOntoArgb(
-                                dstArgb, comp.dstW, comp.dstH,
-                                comp.minX, comp.minY, comp.bboxW, comp.bboxH,
-                                data, c.absX, c.absY, content.width, content.height, stride,
-                                c.effX1, c.effY1, c.effX2, c.effY2);
-                            paintedLayers++;
-                        } finally {
-                            if (frontGpu != null) frontGpu.unlock();
-                        }
-                    }
-                }
-                if (paintedLayers > 0) {
-                    sampledArgb = dstArgb;
-                    dstW = comp.dstW;
-                    dstH = comp.dstH;
-                } else {
-                    drawableErr = "empty_drawable_data";
-                }
+                drawableErr = "empty_drawable_data";
             }
         }
 
@@ -911,12 +1071,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
                 int effX2 = (int) Math.min((long) nextClipX2, (long) absX + content.width);
                 int effY2 = (int) Math.min((long) nextClipY2, (long) absY + content.height);
                 if (effX2 > effX1 && effY2 > effY1) {
-                    boolean hasData;
-                    synchronized (content.renderLock) {
-                        ByteBuffer data = content.getData();
-                        hasData = (data != null && data.capacity() >= 4) || content.hasPixelStorage();
-                    }
-                    if (hasData) {
+                    if (!content.isRemoved()) {
                         boolean desktopShell = isDesktopShellWindow(
                             window.getClassName(), window.getNetWmName(), window.getName());
                         out.add(new LayerCandidate(
@@ -1020,6 +1175,11 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     }
 
     public void drawFrame() {
+        if (effectComposer.hasEffects()) effectComposer.render();
+        else drawScene();
+    }
+
+    void drawScene() {
         ActiveViewportSnapshot snap = activeViewportSnapshot;
         if (snap == null || snap.viewWidth <= 0 || snap.viewHeight <= 0
                 || snap.regionWidth <= 0 || snap.regionHeight <= 0) return;
@@ -1051,7 +1211,6 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
         renderWindows(snap);
         if (cursorVisible) renderCursor(snap);
-        if (effectComposer.hasEffects()) effectComposer.render();
     }
 
     @Override
@@ -1085,24 +1244,10 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     @Override
     public void onUpdateWindowContent(Window window) {
-        updateContentCount++;
-        if (updateContentCount <= 10 || updateContentCount % 100 == 0) {
-            Drawable content = window.getContent();
-            String texType = (content != null && content.getTexture() != null)
-                ? content.getTexture().getClass().getSimpleName() : "null";
-            int nonBlack = -1;
-            if (content != null) {
-                synchronized (content.renderLock) {
-                    nonBlack = sampleNonBlackPixels(content);
-                }
-            }
-            XServerTelemetry.log("X11-WM", "onUpdateWindowContent #" + updateContentCount +
-                " winId=" + window.id + " name=" + window.getName() +
-                " drawable=" + (content != null ? (content.width + "x" + content.height) : "null") +
-                " tex=" + texType +
-                " nonBlack=" + (nonBlack >= 0 ? (nonBlack + "/9") : "n/a"));
-        }
-        if (surfaceActive) xServerView.requestRender();
+        // Direct presents have already been adopted by this draw. Diagnostics must not CPU-map
+        // a Vulkan buffer on the hot path or request a second frame for the same submission.
+        Drawable content = window.getContent();
+        if (surfaceActive && (content == null || !content.hasDirectDisplay())) xServerView.requestRender();
     }
 
     @Override
@@ -1130,62 +1275,58 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     }
 
     private static int sampleNonBlackPixels(Drawable content) {
-        if (content == null || content.width <= 0 || content.height <= 0) return -1;
-        Texture texture = content.getTexture();
+        if (content == null || content.width <= 0 || content.height <= 0 || content.hasDirectDisplay()) return -1;
+        Texture texture = content.getDisplayTexture();
         GPUImage frontGpu = (texture instanceof GPUImage) ? ((GPUImage) texture).getFrontBuffer() : null;
         ByteBuffer data = frontGpu != null ? frontGpu.lockForRead() : content.getData();
         if (data == null) return -1;
         try {
-            int capacity = data.capacity();
-            if (capacity < 4) return 0;
-
-            int stride = (frontGpu != null && frontGpu.getStride() > 0)
-                ? frontGpu.getStride()
-                : content.width;
-
-            int nonBlack = 0;
-            for (int gy = 0; gy < 3; gy++) {
-                int py = ((gy * 2 + 1) * content.height) / 6;
-                if (py >= content.height) py = content.height - 1;
-                for (int gx = 0; gx < 3; gx++) {
-                    int px = ((gx * 2 + 1) * content.width) / 6;
-                    if (px >= content.width) px = content.width - 1;
-                    long offset = ((long) py * stride + px) * 4L;
-                    if (offset >= 0 && offset + 4 <= capacity) {
-                        int idx = (int) offset;
-                        int b0 = data.get(idx) & 0xFF;
-                        int b1 = data.get(idx + 1) & 0xFF;
-                        int b2 = data.get(idx + 2) & 0xFF;
-                        if ((b0 | b1 | b2) != 0) {
-                            nonBlack++;
-                        }
-                    }
-                }
-            }
-            return nonBlack;
+            return sampleNonBlack(data, content.width, content.height,
+                frontGpu == null ? content.getStride() : frontGpu.getStride());
         } finally {
             if (frontGpu != null) frontGpu.unlock();
         }
     }
 
-    private void renderDrawable(Drawable drawable, int x, int y, ShaderMaterial material) {
-        if (drawable == null) return;
+    static int sampleNonBlack(ByteBuffer data, int width, int height, int stride) {
+        if (data == null || width <= 0 || height <= 0 || stride < width) return -1;
+        int count = 0;
+        for (int gy = 0; gy < 3; gy++) {
+            int py = ((gy * 2 + 1) * height) / 6;
+            for (int gx = 0; gx < 3; gx++) {
+                int px = ((gx * 2 + 1) * width) / 6;
+                long offset = ((long)py * stride + px) * 4;
+                if (offset + 4 > data.limit()) return -1;
+                int idx = (int)offset;
+                if ((data.get(idx) | data.get(idx + 1) | data.get(idx + 2)) != 0) count++;
+            }
+        }
+        return count;
+    }
+
+    private boolean renderDrawable(Drawable drawable, int x, int y, ShaderMaterial material) {
+        if (drawable == null) return false;
         synchronized (drawable.renderLock) {
-            Texture texture = drawable.getTexture();
-            if (texture == null) return;
+            Texture texture = drawable.getDisplayTexture();
+            if (texture == null || drawable.isRemoved()) return false;
             final GPUImage displayGpu;
             final Texture renderTex;
             final boolean serializeWithCpuWrite;
             if (texture instanceof GPUImage) {
                 displayGpu = ((GPUImage) texture).resolveDisplayableBuffer(drawable);
-                if (displayGpu == null || !displayGpu.isAllocated()) return;
+                if (displayGpu == null || !displayGpu.isAllocated()) {
+                    // A previously adopted import can fail to rebind after a context loss.
+                    if (drawable.hasDirectDisplay()) present.bindingFailed(drawable);
+                    return false;
+                }
                 renderTex = displayGpu;
-                serializeWithCpuWrite = (texture instanceof DoubleBufferedGPUImage)
-                    && ((DoubleBufferedGPUImage) texture).isDegradedSingleSlot();
+                // A slot may have switched from back to front while recovering a failed bind.
+                // Serialize only that writable slot, never the read-only Vulkan display path.
+                serializeWithCpuWrite = !displayGpu.isDisplayOnly();
             } else {
                 displayGpu = null;
                 texture.updateFromDrawable(drawable);
-                if (!texture.isAllocated()) return;
+                if (!texture.isAllocated()) return false;
                 renderTex = texture;
                 serializeWithCpuWrite = false;
             }
@@ -1198,18 +1339,23 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
                 GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, renderTex.getTextureId());
                 GLES20.glUniform1i(material.getUniformLocation("texture"), 0);
+                if (material == windowMaterial) {
+                    // The EGLImage covers the AHB's described width, never its CPU stride.
+                    float u = displayGpu == null ? 1f : (float)drawable.width / displayGpu.getWidth();
+                    float v = displayGpu == null ? 1f : (float)drawable.height / displayGpu.getHeight();
+                    GLES20.glUniform2f(material.getUniformLocation("uvScale"), u, v);
+                }
                 GLES20.glUniform1fv(material.getUniformLocation("xform"), tmpXForm1.length, tmpXForm1, 0);
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, quadVertices.count());
                 GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
-                if (displayGpu != null) {
-                    displayGpu.markGpuReadSubmittedOnGlThread();
-                }
+                drawable.markDisplayedOnGlThread(displayGpu);
             };
             if (serializeWithCpuWrite) {
                 displayGpu.runWithCpuAccessLock(submitDraw);
             } else {
                 submitDraw.run();
             }
+            return true;
         }
     }
 
@@ -1220,33 +1366,59 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
         int nextFrameNum = drawnFrameCount + 1;
         boolean shouldLogFrame = nextFrameNum <= 5 || renderableWindows.size() != lastLoggedWindowCount || nextFrameNum % 120 == 0;
-        int sampledNonBlack = -1;
-
-        try (XLock lock = xServer.lock(XServer.Lockable.DRAWABLE_MANAGER)) {
-            for (RenderableWindow window : renderableWindows) {
-                renderDrawable(window.content, window.rootX, window.rootY, windowMaterial);
-                if (shouldLogFrame && window.content != null) {
-                    synchronized (window.content.renderLock) {
-                        int k = sampleNonBlackPixels(window.content);
-                        if (k > sampledNonBlack) sampledNonBlack = k;
+        StringBuilder layers = shouldLogFrame ? new StringBuilder() : null;
+        int occluder = -1;
+        for (int i = renderableWindows.size() - 1; i > 0; i--) {
+            RenderableWindow w = renderableWindows.get(i);
+            if (w.coversViewport(snap) && w.scissor(snap, tmpXForm2, scissor)
+                    && scissor[2] == snap.viewWidth && scissor[3] == snap.viewHeight) {
+                synchronized (w.content.renderLock) {
+                    Texture texture = w.content.getDisplayTexture();
+                    if (texture != null && texture.isAllocated()) {
+                        occluder = i;
+                        break;
                     }
                 }
             }
         }
-
-        quadVertices.disable();
+        // Scene membership is owned by the GL thread. Drawable removal invalidates it before
+        // destroying storage under renderLock, so no X11 resource lock is needed while drawing.
+        GLES20.glEnable(GLES20.GL_SCISSOR_TEST);
+        try {
+            for (int i = 0; i < renderableWindows.size(); i++) {
+                RenderableWindow window = renderableWindows.get(i);
+                if ((window.desktop && i < occluder) || !window.scissor(snap, tmpXForm2, scissor)) continue;
+                GLES20.glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
+                renderDrawable(window.content, window.rootX, window.rootY, windowMaterial);
+                if (layers != null) {
+                    if (layers.length() != 0) layers.append(',');
+                    layers.append(window.content.id).append('=');
+                    synchronized (window.content.renderLock) {
+                        if (window.content.hasDirectDisplay()) layers.append("direct");
+                        else {
+                            int count = sampleNonBlackPixels(window.content);
+                            if (count < 0) layers.append("n/a");
+                            else layers.append(count).append("/9");
+                        }
+                    }
+                }
+            }
+        } finally {
+            GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
+            quadVertices.disable();
+        }
 
         int error = GLES20.glGetError();
         if (error != GLES20.GL_NO_ERROR) {
             Log.e("GLRenderer", "OpenGL Error: " + error);
-            XServerTelemetry.log("GL-ERR", "glGetError=0x" + Integer.toHexString(error) + " frame=" + drawnFrameCount);
+            XServerTelemetry.logFirst("GL-ERR", "glGetError=0x" + Integer.toHexString(error) + " frame=" + drawnFrameCount, 5);
         }
         drawnFrameCount++;
         if (shouldLogFrame) {
             lastLoggedWindowCount = renderableWindows.size();
             XServerTelemetry.log("GL", "drawFrame #" + drawnFrameCount + " renderableWindows=" + renderableWindows.size() +
                 " surface=" + surfaceWidth + "x" + surfaceHeight +
-                " nonBlack=" + (sampledNonBlack >= 0 ? (sampledNonBlack + "/9") : "n/a"));
+                " nonBlackByWindow=[" + layers + "]");
         }
 
     }
@@ -1306,7 +1478,8 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             renderableWindows.clear();
             StringBuilder sb = new StringBuilder();
             Window root = xServer.windowManager.rootWindow;
-            collectRenderableWindows(root, root.getX(), root.getY(), windows, sb);
+            collectRenderableWindows(root, root.getX(), root.getY(), windows, sb, 0, 0,
+                xServer.screenInfo.width, xServer.screenInfo.height);
             XServerTelemetry.log("GL", "updateScene count=" + renderableWindows.size() + " [" + sb + "]");
         }
         ActiveRegion next = computeActiveRegion(windows, xServer.screenInfo.width, xServer.screenInfo.height,
@@ -1317,9 +1490,15 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
     }
 
-    private void collectRenderableWindows(Window window, int x, int y, List<WindowRect> windows, StringBuilder sb) {
+    private void collectRenderableWindows(Window window, int x, int y, List<WindowRect> windows, StringBuilder sb,
+            int left, int top, int right, int bottom) {
         if (!window.attributes.isMapped()) return;
         if (window != xServer.windowManager.rootWindow) {
+            left = Math.max(left, x);
+            top = Math.max(top, y);
+            right = Math.min(right, x + window.getWidth());
+            bottom = Math.min(bottom, y + window.getHeight());
+            if (right <= left || bottom <= top) return;
             boolean viewable = true;
 
             String wmClass = window.getClassName();
@@ -1335,8 +1514,13 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
             if (viewable) {
                 Drawable content = window.getContent();
-                renderableWindows.add(new RenderableWindow(content, x, y));
-                if (content != null) windows.add(new WindowRect(x, y, content.width, content.height, wmClass));
+                if (content != null) {
+                    RenderableWindow layer = new RenderableWindow(content, x, y, left, top, right, bottom,
+                        isDesktopShellWindow(wmClass, window.getNetWmName(), window.getName()));
+                    renderableWindows.add(layer);
+                    windows.add(new WindowRect(layer.left, layer.top, layer.right - layer.left,
+                        layer.bottom - layer.top, wmClass));
+                }
                 if (sb.length() > 0) sb.append("; ");
                 sb.append("id=").append(window.id)
                     .append(" name=").append(window.getName())
@@ -1354,7 +1538,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
 
         for (Window child : window.getChildren()) {
-            collectRenderableWindows(child, child.getX() + x, child.getY() + y, windows, sb);
+            collectRenderableWindows(child, child.getX() + x, child.getY() + y, windows, sb, left, top, right, bottom);
         }
     }
 
@@ -1420,54 +1604,6 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     public EffectComposer getEffectComposer (){
         return effectComposer;
-    }
-
-    private void renderWindowEffect(Drawable drawable, int x, int y, ShaderMaterial material) {
-        // Implement the rendering effect logic here
-        synchronized (drawable.renderLock) {
-            Texture texture = drawable.getTexture();
-            if (texture == null) return;
-            final GPUImage displayGpu;
-            final Texture renderTex;
-            final boolean serializeWithCpuWrite;
-            if (texture instanceof GPUImage) {
-                displayGpu = ((GPUImage) texture).resolveDisplayableBuffer(drawable);
-                if (displayGpu == null || !displayGpu.isAllocated()) return;
-                renderTex = displayGpu;
-                serializeWithCpuWrite = (texture instanceof DoubleBufferedGPUImage)
-                    && ((DoubleBufferedGPUImage) texture).isDegradedSingleSlot();
-            } else {
-                displayGpu = null;
-                texture.updateFromDrawable(drawable);
-                if (!texture.isAllocated()) return;
-                renderTex = texture;
-                serializeWithCpuWrite = false;
-            }
-
-            XForm.set(tmpXForm1, x, y, drawable.width, drawable.height);
-            XForm.multiply(tmpXForm1, tmpXForm1, tmpXForm2);
-
-            Runnable submitDraw = () -> {
-                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, renderTex.getTextureId());
-                if (!GLES20.glIsTexture(renderTex.getTextureId())) {
-                    Log.e("GLRenderer", "Invalid texture binding!");
-                }
-
-                GLES20.glUniform1i(material.getUniformLocation("texture"), 0);
-                GLES20.glUniform1fv(material.getUniformLocation("xform"), tmpXForm1.length, tmpXForm1, 0);
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, quadVertices.count());
-                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
-                if (displayGpu != null) {
-                    displayGpu.markGpuReadSubmittedOnGlThread();
-                }
-            };
-            if (serializeWithCpuWrite) {
-                displayGpu.runWithCpuAccessLock(submitDraw);
-            } else {
-                submitDraw.run();
-            }
-        }
     }
 
     public void setUnviewableWMClasses(String... unviewableWMNames) {

@@ -134,24 +134,35 @@ public class InputDeviceManager implements Pointer.OnPointerMotionListener, Keyb
             }
         }
         else {
-            Window grabWindow = xServer.grabManager.getWindow();
-            if (grabWindow == null) {
-                grabWindow = pointWindow.getAncestorWithEventId(Event.BUTTON_PRESS);
-                if (grabWindow != null) xServer.grabManager.activatePointerGrab(grabWindow);
-            }
-
-            if (grabWindow != null && grabWindow.attributes.isEnabled()) {
-                Bitmask eventMask = createPointerEventMask();
-                eventMask.unset(button.flag());
-
-                short x = xServer.pointer.getX();
-                short y = xServer.pointer.getY();
-                short[] localPoint = grabWindow.rootPointToLocal(x, y);
-
-                Window child = grabWindow.isAncestorOf(pointWindow) ? pointWindow : null;
-                grabWindow.sendEvent(Event.BUTTON_PRESS, new ButtonPress(button.code(), xServer.windowManager.rootWindow, grabWindow, child, x, y, localPoint[0], localPoint[1], eventMask));
-            }
+            sendButton(button, Event.BUTTON_PRESS);
         }
+    }
+
+    private void sendButton(Pointer.Button button, int eventId) {
+        boolean press = eventId == Event.BUTTON_PRESS;
+        Window grab = xServer.grabManager.getWindow();
+        Window window = grab == null || xServer.grabManager.isOwnerEvents()
+            ? pointWindow.getAncestorWithEventId(eventId) : null;
+        if (grab == null && press && window != null) {
+            xServer.grabManager.activatePointerGrab(window);
+            grab = window;
+        }
+        if (grab != null && window != null && !xServer.grabManager.getClient().isInterestedIn(eventId, window)) {
+            // OwnerEvents falls back to the grab mask when normal delivery would go elsewhere.
+            window = null;
+        }
+        Window target = window != null ? window : grab;
+        if (target == null || !target.attributes.isEnabled()) return;
+        short x = xServer.pointer.getX(), y = xServer.pointer.getY();
+        short[] local = target.rootPointToLocal(x, y);
+        Window child = target.isAncestorOf(pointWindow) ? pointWindow : null;
+        while (child != null && child.getParent() != target) child = child.getParent();
+        Window root = xServer.windowManager.rootWindow;
+        Bitmask state = stateBeforeButton(button, press);
+        Event event = press
+            ? new ButtonPress(button.code(), root, target, child, x, y, local[0], local[1], state)
+            : new ButtonRelease(button.code(), root, target, child, x, y, local[0], local[1], state);
+        sendEvent(window, eventId, event);
     }
 
     @Override
@@ -163,21 +174,7 @@ public class InputDeviceManager implements Pointer.OnPointerMotionListener, Keyb
             }
         }
         else {
-            Bitmask eventMask = createPointerEventMask();
-            Window grabWindow = xServer.grabManager.getWindow();
-            Window window = grabWindow == null || xServer.grabManager.isOwnerEvents() ? pointWindow.getAncestorWithEventMask(eventMask) : null;
-
-            if (grabWindow != null || window != null) {
-                Window eventWindow = window != null ? window : grabWindow;
-
-                short x = xServer.pointer.getX();
-                short y = xServer.pointer.getY();
-                short[] localPoint = eventWindow.rootPointToLocal(x, y);
-
-                Window child = eventWindow.isAncestorOf(pointWindow) ? pointWindow : null;
-                ButtonRelease buttonRelease = new ButtonRelease(button.code(), xServer.windowManager.rootWindow, eventWindow, child, x, y, localPoint[0], localPoint[1], eventMask);
-                sendEvent(window, eventMask, buttonRelease);
-            }
+            sendButton(button, Event.BUTTON_RELEASE);
 
             if (xServer.pointer.getButtonMask().isEmpty() && xServer.grabManager.isReleaseWithButtons()) {
                 xServer.grabManager.deactivatePointerGrab();
@@ -260,6 +257,14 @@ public class InputDeviceManager implements Pointer.OnPointerMotionListener, Keyb
         eventWindow.sendEvent(Event.KEY_RELEASE, new KeyRelease(keycode, xServer.windowManager.rootWindow, eventWindow, child, x, y, localPoint[0], localPoint[1], keyButMask));
     }
 
+    // Pointer.setButton updates the live mask before invoking listeners. Core X11 KeyButMask
+    // contains eight modifiers and Buttons 1..5 only, independent of the event selection mask.
+    private Bitmask stateBeforeButton(Pointer.Button button, boolean pressed) {
+        Bitmask state = getKeyButMask();
+        if (button.code() <= 5) state.set(button.flag(), !pressed);
+        return state;
+    }
+
     private Bitmask createPointerEventMask() {
         Bitmask eventMask = new Bitmask();
         eventMask.set(Event.POINTER_MOTION);
@@ -288,9 +293,7 @@ public class InputDeviceManager implements Pointer.OnPointerMotionListener, Keyb
     }
 
     public Bitmask getKeyButMask() {
-        Bitmask keyButMask = new Bitmask();
-        keyButMask.join(xServer.pointer.getButtonMask());
-        keyButMask.join(xServer.keyboard.getModifiersMask());
-        return keyButMask;
+        return new Bitmask((xServer.pointer.getButtonMask().getBits() & 0x1f00)
+            | (xServer.keyboard.getModifiersMask().getBits() & 0xff));
     }
 }

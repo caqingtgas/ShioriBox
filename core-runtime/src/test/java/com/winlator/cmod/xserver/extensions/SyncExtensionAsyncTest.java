@@ -67,4 +67,23 @@ public class SyncExtensionAsyncTest {
         sync.setTriggered(30);
         assertEquals(1, resumed.getCount());
     }
+
+    @Test public void presentWaitAndIdleAreBoundToOriginalFenceIdentity() throws Exception {
+        SyncExtension sync = new SyncExtension();
+        sync.createFence(42, false);
+        Runnable delayed = sync.idleTrigger(42);
+        AtomicInteger submitted = new AtomicInteger(), skipped = new AtomicInteger();
+        sync.afterPresentFence(42, submitted::incrementAndGet, skipped::incrementAndGet);
+        assertEquals(0, submitted.get());
+        sync.destroyFence(42);
+        assertEquals(1, skipped.get());
+        sync.createFence(42, false);
+        delayed.run();
+        sync.afterPresentFence(42, submitted::incrementAndGet, skipped::incrementAndGet);
+        assertEquals(0, submitted.get());
+        sync.idleTrigger(42).run();
+        assertEquals(1, submitted.get());
+        sync.afterPresentFence(42, submitted::incrementAndGet, skipped::incrementAndGet);
+        assertEquals(2, submitted.get());
+    }
 }

@@ -25,6 +25,7 @@ public class GPUImage extends Texture {
         boolean describeHardwareBuffer(long hardwareBufferPtr, int[] outDims);
         ByteBuffer lockHardwareBuffer(long hardwareBufferPtr, boolean forWrite);
         void unlockHardwareBuffer(long hardwareBufferPtr);
+        void acquireHardwareBuffer(long hardwareBufferPtr);
         void releaseHardwareBuffer(long hardwareBufferPtr);
         int allocateGlTexture(GPUImage owner, short width, short height);
         void deleteGlTexture(GPUImage owner, int textureId);
@@ -64,6 +65,10 @@ public class GPUImage extends Texture {
         @Override public void unlockHardwareBuffer(long hardwareBufferPtr) {
             NativeLibrary.ensureLoaded();
             GPUImage.unlockHardwareBuffer(hardwareBufferPtr);
+        }
+        @Override public void acquireHardwareBuffer(long hardwareBufferPtr) {
+            NativeLibrary.ensureLoaded();
+            GPUImage.acquireHardwareBuffer(hardwareBufferPtr);
         }
         @Override public void releaseHardwareBuffer(long hardwareBufferPtr) {
             NativeLibrary.ensureLoaded();
@@ -114,7 +119,22 @@ public class GPUImage extends Texture {
     private short height;
     private boolean destroyed;
     private boolean cpuLocked;
-    private static boolean supported = false;
+    private static volatile boolean supported;
+    private long modifier;
+    private int bufferFormat;
+    private long usage;
+    private int displayOwners;
+    private boolean destroyRequested;
+    private volatile PresentationMetrics metrics;
+    private volatile long failedGeneration = -1, retryAfterNs;
+
+    public static final long DRI3_AHB = 1255L;
+
+    public long getModifier() { return modifier; }
+    public int getBufferFormat() { return bufferFormat; }
+    public long getUsage() { return usage; }
+    public boolean isDisplayOnly() { return modifier == DRI3_AHB; }
+    public void setPresentationMetrics(PresentationMetrics metrics) { this.metrics = metrics; }
 
     /** Protected constructor for composite wrappers (e.g. {@link DoubleBufferedGPUImage}). */
     protected GPUImage(short width, short height, boolean allocateNative) {
@@ -138,18 +158,29 @@ public class GPUImage extends Texture {
         this(socketFd, JNI_BRIDGE);
     }
 
+    public GPUImage(int socketFd, long modifier) {
+        this(socketFd, modifier, JNI_BRIDGE);
+    }
+
     GPUImage(int socketFd, NativeBridge bridge) {
+        this(socketFd, 0L, bridge);
+    }
+
+    GPUImage(int socketFd, long modifier, NativeBridge bridge) {
+        this.modifier = modifier;
         this.bridge = bridge;
         this.width = 0;
         this.height = 0;
         long ptr = bridge.hardwareBufferFromSocket(socketFd);
         if (ptr != 0L) {
-            int[] dims = new int[3];
+            int[] dims = new int[6];
             if (bridge.describeHardwareBuffer(ptr, dims) && dims[2] > 0) {
                 this.hardwareBufferPtr = ptr;
                 this.width = (short) dims[0];
                 this.height = (short) dims[1];
                 this.stride = (short) dims[2];
+                this.bufferFormat = dims[3];
+                this.usage = (dims[4] & 0xffffffffL) | ((long)dims[5] << 32);
             } else {
                 XServerTelemetry.log("GPUImage", "describeHardwareBuffer(socket) failed fd=" + socketFd);
                 bridge.releaseHardwareBuffer(ptr);
@@ -163,10 +194,12 @@ public class GPUImage extends Texture {
     private void initAllocatedBuffer(short w, short h) {
         long ptr = bridge.createHardwareBuffer(w, h);
         if (ptr != 0L) {
-            int[] dims = new int[3];
+            int[] dims = new int[6];
             if (bridge.describeHardwareBuffer(ptr, dims) && dims[2] > 0) {
                 this.hardwareBufferPtr = ptr;
                 this.stride = (short) dims[2];
+                this.bufferFormat = dims[3];
+                this.usage = (dims[4] & 0xffffffffL) | ((long)dims[5] << 32);
             } else {
                 XServerTelemetry.log("GPUImage", "describeHardwareBuffer failed size=" + w + "x" + h);
                 bridge.releaseHardwareBuffer(ptr);
@@ -214,77 +247,51 @@ public class GPUImage extends Texture {
 
     @Override
     public void allocateTexture(short width, short height, ByteBuffer data) {
-        if (isAllocated()) return;
-        final long ahbPtr;
-        long staleImageToDestroy = 0L;
+        // Never let destroy release the socket's last reference between obtaining the
+        // pointer and the native eglGetNativeClientBufferANDROID call.
         synchronized (nativeLock) {
-            if (destroyed || hardwareBufferPtr == 0L) {
-                XServerTelemetry.log("GPUImage", "allocateTexture skipped createImageKHR: hardwareBufferPtr==0 size=" +
-                    width + "x" + height);
-                return;
-            }
-            // Clear stale EGLImage/GL name if Android recreated the EGLContext on a new generation.
-            if (imageKHRPtr != 0L && !super.isAllocated()) {
-                staleImageToDestroy = imageKHRPtr;
-                imageKHRPtr = 0L;
-                synchronized (this) {
-                    textureId = 0;
-                    allocatedContextGeneration = 0L;
-                }
-            }
-            ahbPtr = hardwareBufferPtr;
+            if (!isAllocated()) bindImage(width, height);
         }
-        if (staleImageToDestroy != 0L) {
-            bridge.destroyImageKHR(staleImageToDestroy);
-        }
+    }
 
-        int generatedId = bridge.allocateGlTexture(this, width, height);
-        synchronized (this) {
-            textureId = generatedId;
-            if (generatedId > 0 && allocatedContextGeneration == 0L) {
-                allocatedContextGeneration = recordCurrentContextGeneration();
-            }
-        }
-        if (generatedId <= 0) {
-            XServerTelemetry.logFirst("GPUImage", "allocateGlTexture failed size=" + width + "x" + height, 5);
-            return;
-        }
+    public boolean canBindForDisplay() {
+        return isDisplayOnly() && isValid() && (failedGeneration != getActiveContextGeneration()
+            || System.nanoTime() >= retryAfterNs);
+    }
 
-        long imgPtr = bridge.createImageKHR(ahbPtr, generatedId);
-        if (imgPtr == 0L) {
-            System.err.println("Error: Failed to create EGL image");
-            XServerTelemetry.logFirst("GPUImage", "createImageKHR failed size=" + width + "x" + height +
-                " textureId=" + generatedId + ", releasing GL texture name", 10);
-            synchronized (this) {
-                if (textureId == generatedId) {
-                    textureId = 0;
-                    allocatedContextGeneration = 0L;
-                }
-            }
-            bridge.deleteGlTexture(this, generatedId);
-            return;
+    /** Guarded by nativeLock, including the native bind and failure cleanup. */
+    private void bindImage(short width, short height) {
+        if (destroyed || hardwareBufferPtr == 0L) return;
+        if (isDisplayOnly() && !canBindForDisplay()) return;
+        if (imageKHRPtr != 0L) {
+            // Context loss: discard the old GL name without deleting it from the new namespace.
+            bridge.destroyImageKHR(imageKHRPtr);
+            imageKHRPtr = 0L;
+            textureId = 0;
+            allocatedContextGeneration = 0L;
         }
-
-        boolean destroyImmediately = false;
-        synchronized (nativeLock) {
-            if (destroyed) {
-                destroyImmediately = true;
-                synchronized (this) {
-                    if (textureId == generatedId) {
-                        textureId = 0;
-                        allocatedContextGeneration = 0L;
-                    }
+        int id = bridge.allocateGlTexture(this, width, height);
+        if (id <= 0) return;
+        textureId = id;
+        if (allocatedContextGeneration == 0L) allocatedContextGeneration = recordCurrentContextGeneration();
+        try {
+            imageKHRPtr = bridge.createImageKHR(hardwareBufferPtr, textureId);
+        } finally {
+            if (imageKHRPtr == 0L) {
+                if (isDisplayOnly()) {
+                    retryAfterNs = System.nanoTime() + 500_000_000L;
+                    failedGeneration = getActiveContextGeneration();
                 }
-            } else {
-                imageKHRPtr = imgPtr;
+                textureId = 0;
+                allocatedContextGeneration = 0L;
+                bridge.deleteGlTexture(this, id);
+                XServerTelemetry.logFirst("GPUImage-bind", "EGLImage unavailable for " + width + "x" + height, 5);
             }
         }
-        if (destroyImmediately) {
-            bridge.destroyImageKHR(imgPtr);
-            bridge.deleteGlTexture(this, generatedId);
-        } else {
+        if (imageKHRPtr != 0L) {
+            failedGeneration = -1;
             XServerTelemetry.logFirst("GPUImage", "createImageKHR ok size=" + width + "x" + height +
-                " stride=" + (stride & 0xFFFF) + " textureId=" + generatedId, 10);
+                " stride=" + (stride & 0xFFFF) + " textureId=" + id, 10);
         }
     }
 
@@ -302,7 +309,7 @@ public class GPUImage extends Texture {
     public void markGpuReadSubmittedOnGlThread() {
         long newSync = bridge.createFenceSync();
         if (newSync == 0L) {
-            bridge.glFinishFallback();
+            finishGl();
             return;
         }
         long oldSyncToDestroy = 0L;
@@ -362,7 +369,7 @@ public class GPUImage extends Texture {
             needsFinish = !destroyed && gpuReadFenceFaulted;
         }
         if (!needsFinish) return;
-        bridge.glFinishFallback();
+        finishGl();
         long staleSync = 0L;
         synchronized (nativeLock) {
             if (!destroyed) {
@@ -406,7 +413,7 @@ public class GPUImage extends Texture {
             gpuReadSyncPtr = 0L;
         }
 
-        int status = bridge.waitFenceSync(sync, timeoutNs);
+        int status = waitFence(sync, timeoutNs);
         long syncToDestroy = 0L;
         long extraSyncToDestroy = 0L;
         final boolean ready;
@@ -480,6 +487,7 @@ public class GPUImage extends Texture {
      * {@code finally} block whenever non-null is returned.
      */
     public ByteBuffer lockForWrite() {
+        if (isDisplayOnly()) return null;
         cpuAccessLock.lock();
         if (!waitForGpuReadCompleteLocked(DEFAULT_GPU_WAIT_TIMEOUT_NS)) {
             cpuAccessLock.unlock();
@@ -549,6 +557,121 @@ public class GPUImage extends Texture {
         }
     }
 
+    private void finishGl() {
+        bridge.glFinishFallback();
+        PresentationMetrics m = metrics;
+        if (m != null) m.glFinish();
+    }
+
+    private int waitFence(long sync, long timeoutNs) {
+        long start = System.nanoTime();
+        int status = bridge.waitFenceSync(sync, timeoutNs);
+        PresentationMetrics m = metrics;
+        if (m != null) m.fenceWait(System.nanoTime() - start, status);
+        return status;
+    }
+
+    /**
+     * A cached EGLImage belongs to the pixmap. Each individual presentation owns a native
+     * reference and a distinct last-read fence, even when two windows share that pixmap.
+     */
+    public DisplayLease acquireForDisplay(Runnable onRetired) {
+        synchronized (nativeLock) {
+            if (!isDisplayOnly() || destroyRequested || !isValid()) return null;
+            bridge.acquireHardwareBuffer(hardwareBufferPtr);
+            displayOwners++;
+            return new DisplayLease(onRetired);
+        }
+    }
+
+    private static final class ReadFence {
+        final long generation;
+        final ReadFence previous;
+        long handle;
+        boolean faulted;
+
+        ReadFence(long generation, ReadFence previous) {
+            this.generation = generation;
+            this.previous = previous;
+        }
+    }
+
+    public final class DisplayLease {
+        private final Runnable onRetired;
+        private ReadFence last;
+        private boolean retired, released;
+
+        private DisplayLease(Runnable onRetired) { this.onRetired = onRetired; }
+
+        public GPUImage image() { return GPUImage.this; }
+
+        /** Caller holds the target drawable's renderLock from texture selection through here. */
+        public synchronized void sampledOnGlThread() {
+            if (retired) throw new IllegalStateException("Sampling a retired Present pixmap");
+            long generation = getActiveContextGeneration();
+            // Only draws in the same command stream are ordered. A new context's fence cannot
+            // replace an outstanding read from a previous generation (e.g. during resume).
+            if (last == null || last.generation != generation) last = new ReadFence(generation, last);
+            long next = bridge.createFenceSync();
+            if (next == 0) finishGl();
+            if (last.handle != 0) bridge.destroyFenceSync(last.handle);
+            last.handle = next;
+        }
+
+        public void retire() {
+            synchronized (this) {
+                if (retired) return;
+                retired = true;
+            }
+            onRetired.run();
+        }
+
+        public synchronized boolean isRetired() { return retired; }
+        public synchronized boolean needsGlFinish() {
+            for (ReadFence f = last; f != null; f = f.previous) if (f.faulted) return true;
+            return false;
+        }
+
+        /** Drain only the context that submitted this read, never a replacement context. */
+        public synchronized boolean finishOnGlThread() {
+            if (released || last == null) return true;
+            long current = currentContextGeneration();
+            if (current == 0) return false;
+            for (ReadFence f = last; f != null; f = f.previous) {
+                if (f.generation != current || (f.handle == 0 && !f.faulted)) continue;
+                finishGl();
+                if (f.handle != 0) bridge.destroyFenceSync(f.handle);
+                f.handle = 0;
+                f.faulted = false;
+            }
+            return !needsGlFinish();
+        }
+
+        /** Timeout retains the handle. A failed wait requires an explicit, same-context drain. */
+        public synchronized boolean tryRelease(long timeoutNs) {
+            if (released) return true;
+            if (!retired || needsGlFinish()) return false;
+            for (ReadFence f = last; f != null; f = f.previous) {
+                if (f.handle == 0) continue;
+                int status = waitFence(f.handle, timeoutNs);
+                if (status == FENCE_TIMEOUT) return false;
+                f.handle = 0; // JNI consumes the handle on either success or error.
+                if (status != FENCE_SIGNALED) {
+                    f.faulted = true;
+                    return false;
+                }
+            }
+            released = true;
+            boolean destroyNow;
+            synchronized (nativeLock) {
+                bridge.releaseHardwareBuffer(hardwareBufferPtr);
+                destroyNow = --displayOwners == 0 && destroyRequested;
+            }
+            if (destroyNow) destroy();
+            return true;
+        }
+    }
+
     public short getStride() {
         return stride;
     }
@@ -567,6 +690,8 @@ public class GPUImage extends Texture {
         final long imageToDestroy;
         long ahbToRelease = 0L;
         synchronized (nativeLock) {
+            destroyRequested = true;
+            if (destroyed || displayOwners > 0) return;
             destroyed = true;
             syncToDestroy = gpuReadSyncPtr;
             gpuReadSyncPtr = 0L;
@@ -625,6 +750,8 @@ public class GPUImage extends Texture {
     private static native ByteBuffer lockHardwareBuffer(long hardwareBufferPtr, boolean forWrite);
 
     private static native void unlockHardwareBuffer(long hardwareBufferPtr);
+
+    private static native void acquireHardwareBuffer(long hardwareBufferPtr);
 
     private static native void releaseHardwareBuffer(long hardwareBufferPtr);
 

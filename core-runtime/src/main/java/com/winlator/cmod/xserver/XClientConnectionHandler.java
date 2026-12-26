@@ -3,6 +3,7 @@ package com.winlator.cmod.xserver;
 import com.winlator.cmod.core.XServerTelemetry;
 import com.winlator.cmod.xconnector.Client;
 import com.winlator.cmod.xconnector.ConnectionHandler;
+import com.winlator.cmod.xserver.extensions.PresentExtension;
 
 public class XClientConnectionHandler implements ConnectionHandler {
     private final XServer xServer;
@@ -22,6 +23,10 @@ public class XClientConnectionHandler implements ConnectionHandler {
     @Override
     public void handleConnectionShutdown(Client client) {
         XServerTelemetry.log("X11", "Client disconnected fd=" + client.clientSocket.fd);
-        ((XClient)client.getTag()).freeResources();
+        XClient xClient = (XClient)client.getTag();
+        xClient.disconnectEvents();
+        PresentExtension present = xServer.getExtension(PresentExtension.MAJOR_OPCODE);
+        if (present != null) present.removeClient(xClient);
+        xClient.freeResources();
     }
 }
