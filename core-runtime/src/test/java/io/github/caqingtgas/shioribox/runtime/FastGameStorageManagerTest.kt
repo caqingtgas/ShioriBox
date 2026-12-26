@@ -200,6 +200,42 @@ class FastGameStorageV4Test {
         assertEquals("done", outside.readText())
     }
 
+    @Test fun abortOnlyClearsTheOwnersUnmodifiedPreparationAcrossRestart() = runBlocking {
+        assertTrue(manager.acquireSessionOccupancy(path, "external"))
+        assertTrue(manager.abortSessionOccupancy(path, "external"))
+        assertFalse(manager.isBusyForDir(path))
+        import()
+        outside.change("next")
+        assertTrue(manager.acquireSessionOccupancy(path, "cancel"))
+        assertTrue(meta().sessionDirty)
+        assertFalse(manager.abortSessionOccupancy(path, "someone-else"))
+        assertTrue(manager.isBusyForDir(path))
+        assertTrue(manager.abortSessionOccupancy(path, "cancel"))
+        assertFalse(manager.isBusyForDir(path))
+        assertFalse(meta().sessionDirty)
+        assertEquals("next", inside.readText())
+        val restarted = manager()
+        assertTrue(restarted.acquireSessionOccupancy(path, "launched"))
+        assertTrue(restarted.markSessionPendingSync(path, "launched"))
+        assertFalse(restarted.abortSessionOccupancy(path, "launched"))
+        assertTrue(restarted.isBusyForDir(path))
+        assertTrue(meta().sessionDirty)
+        restarted.syncModifiedFilesBackToExternal(path, sessionId = "launched").getOrThrow()
+        assertTrue(restarted.releaseSessionOccupancy(path, "launched"))
+        assertFalse(meta().sessionDirty)
+    }
+
+    @Test fun lateAbortCannotClearAnActualSaveWriteOrCopyItBack() = runBlocking {
+        import()
+        assertTrue(manager.acquireSessionOccupancy(path, "late"))
+        inside.change("save")
+        assertFalse(manager.abortSessionOccupancy(path, "late"))
+        assertFalse(manager.isBusyForDir(path))
+        assertTrue(meta().sessionDirty)
+        assertEquals("zero", outside.readText())
+        assertEquals("save", inside.readText())
+    }
+
     @Test fun dirtyColdStartRequiresExplicitRecoveryAndKeepsBothCopies() = runBlocking {
         import()
         assertTrue(manager.acquireSessionOccupancy(path, "crash"))

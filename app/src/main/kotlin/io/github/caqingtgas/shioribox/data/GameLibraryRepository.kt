@@ -293,6 +293,14 @@ class GameLibraryRepository internal constructor(
         return fastGameStorageManager?.releaseSessionOccupancy(key, sessionId) == true
     }
 
+    suspend fun abortSessionOccupancy(externalDirPath: String, sessionId: String): Boolean {
+        val key = FastGameStorageManager.normalizeExternalPath(externalDirPath)
+        val storage = fastGameStorageManager ?: return false
+        val aborted = storage.abortSessionOccupancy(key, sessionId)
+        if (aborted || !storage.isBusyForDir(key)) sessionOwners.remove(key, sessionId)
+        return aborted
+    }
+
     private fun launchDir(entity: GameEntryEntity, activeSessionId: String?): File {
         val storage = fastGameStorageManager ?: return File(entity.gameDirPath).canonicalFile
         val key = FastGameStorageManager.normalizeExternalPath(entity.gameDirPath)

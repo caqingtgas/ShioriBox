@@ -324,10 +324,42 @@ class FastGameStorageManager internal constructor(
             }.isSuccess
         } catch (ce: CancellationException) {
             // withContext can discard its result during dispatch back to a cancelled caller.
-            acquired?.let { releaseSessionOccupancy(it.norm, sessionId) }
+            acquired?.let { abortSessionOccupancy(it.norm, sessionId) }
             throw ce
         }
     }
+
+    /** Only for a cancelled launch before process creation. Never clear an exit job's dirty bit. */
+    suspend fun abortSessionOccupancy(externalDirPath: String, sessionId: String): Boolean =
+        withContext(NonCancellable + Dispatchers.IO) {
+            val copy = copyFor(externalDirPath)
+            copy.lock.withLock {
+                val live = _states.value[copy.norm]
+                if (copy.owner != sessionId || live?.sessionPhase != FastSessionPhase.RUNNING) return@withLock false
+                try {
+                    val meta = copy.load() ?: return@withLock true
+                    // A late abort must not bless any new or edited slot, even at identical size and mtime.
+                    val ctx = currentCoroutineContext()
+                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                    val unchanged = scan(copy.dir, ctx).files.all { (rel, stamp) ->
+                        val base = meta.baselineFiles[rel] ?: return@all false
+                        stamp.size == base.size && stamp.mtime == base.mtimeMs &&
+                            (base.commonSha256 == null ||
+                                transfer(RuntimeSavePaths.resolve(copy.dir, rel), stamp, ctx, buffer) == base.commonSha256)
+                    }
+                    if (!unchanged || meta.conflicts.isNotEmpty() || meta.skippedLargeFiles.isNotEmpty() ||
+                        meta.lastSyncErrorZh != null
+                    ) return@withLock false
+                    writeMeta(copy, meta.copy(sessionDirty = false))
+                    true
+                } catch (_: Exception) {
+                    false // The durable dirty marker remains available for explicit recovery.
+                } finally {
+                    owners.remove(copy.key, sessionId)
+                    copy.refresh()
+                }
+            }
+        }
 
     /** The owner remains held while the exit job is queued, including for external-only sessions. */
     fun markSessionPendingSync(externalDirPath: String, sessionId: String): Boolean {
@@ -1001,6 +1033,11 @@ class FastGameStorageManager internal constructor(
             publish(state(updated, if (releasing || (refreshInternal && complete)) phase else FastGameCopyPhase.READY, session))
             return Sync(updated, result)
         } catch (e: Exception) {
+            if (refreshInternal && e is CancellationException) {
+                // No writer received the prepared directory. A retry will recheck both trees.
+                publish(state(original))
+                throw e
+            }
             // The original baseline is still safe: on retry, successfully replaced pairs compare equal.
             val message = if (e is CancellationException) DIRTY_WARNING else e.message ?: "存档同步失败"
             val failed = original.copy(sessionDirty = true, lastSyncErrorZh = message)
