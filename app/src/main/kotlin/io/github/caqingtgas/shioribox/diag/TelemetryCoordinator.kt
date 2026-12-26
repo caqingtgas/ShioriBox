@@ -254,7 +254,7 @@ class TelemetryCoordinator(
                 val vulkanWrapperLogFile = File(logsDir, "vulkan_wrapper_$safeWrapperId.log").takeIf { it.isFile }
                 val launcherLogFile = File(logsDir, LauncherLogger.LOG_FILENAME).takeIf { it.isFile }
 
-                val gameDir = game?.gameDirPath?.let { File(it) }
+                val gameDir = game?.let { repository.resolveEffectiveGameDir(it) }
                 val expectedPrefixGen = outcome.prefixGenerationAtExit
                 val statusSnapshot = outcome.runtimeStatusAtExit
                     ?: runCatching { runtimeManager.getStatus() }.getOrNull()
@@ -424,7 +424,7 @@ class TelemetryCoordinator(
                 val vulkanWrapperLogFile = File(logsDir, "vulkan_wrapper_$safeWrapperId.log").takeIf { it.isFile }
                 val launcherLogFile = File(logsDir, LauncherLogger.LOG_FILENAME).takeIf { it.isFile }
 
-                val gameDir = game?.gameDirPath?.let { File(it) }
+                val gameDir = game?.let { repository.resolveEffectiveGameDir(it) }
                 val regDiffText = regBaseline?.let {
                     runCatching { RegistrySectionDiff.computeDiff(it, runtimeManager.getPrefixDir()) }.getOrNull()
                 }

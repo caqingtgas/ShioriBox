@@ -31,6 +31,7 @@ import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
 import io.github.caqingtgas.shioribox.core.saves.SaveLocator
 import io.github.caqingtgas.shioribox.core.saves.SaveRootType
 import io.github.caqingtgas.shioribox.diag.MultiEngineLogCollector
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
@@ -61,6 +62,7 @@ class GameLibraryRepository(
     private val gameDao: GameEntryDao,
     private val runtimeManager: ShioriRuntimeManager,
     private val hotfixRulesStore: HotfixRulesStore? = null,
+    private val fastGameStorageManager: FastGameStorageManager? = null,
 ) {
     private val json = Json { prettyPrint = true; ignoreUnknownKeys = true }
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -615,8 +617,28 @@ class GameLibraryRepository(
             gameDao.getById(gameId)
         }
 
+    /**
+     * Resolves the effective game directory for launching, save management, and engine log collection:
+     * returns the ready internal fast copy (`filesDir/fast_games/<dirKey>/`) when intact and the
+     * target executable passes non-empty + baseline size verification, otherwise safely falls back
+     * to the original external directory without deleting the fast copy or its saves.
+     */
+    fun resolveEffectiveGameDir(entity: GameEntryEntity): File {
+        val verified = fastGameStorageManager?.resolveReadyExecutable(entity.gameDirPath, entity.executableName)
+        if (verified != null) {
+            return verified.first
+        }
+        return File(entity.gameDirPath).canonicalFile
+    }
+
+    fun isUsingFastInternalStorage(entity: GameEntryEntity): Boolean =
+        fastGameStorageManager?.resolveReadyExecutable(entity.gameDirPath, entity.executableName) != null
+
     fun buildLaunchRequest(entity: GameEntryEntity, verboseDiagnostics: Boolean = false): VnLaunchRequest {
-        val gameDir = File(entity.gameDirPath).canonicalFile
+        if (fastGameStorageManager?.isBusyForDir(entity.gameDirPath) == true) {
+            throw IllegalStateException("该作品正在导入或释放内部高速空间，请稍候完成后再启动")
+        }
+        val gameDir = resolveEffectiveGameDir(entity)
         val exeFile = File(gameDir, entity.executableName).canonicalFile
         if (exeFile.path != gameDir.path && !exeFile.path.startsWith(gameDir.path + File.separator)) {
             throw SecurityException("游戏主程序路径越界：${entity.executableName}")
@@ -722,11 +744,13 @@ class GameLibraryRepository(
 
     suspend fun locateSaves(entity: GameEntryEntity): List<SaveLocationSummary> =
         withContext(Dispatchers.IO) {
-            val gameDir = File(entity.gameDirPath).canonicalFile
+            val gameDir = resolveEffectiveGameDir(entity)
+            val externalDirName = File(entity.gameDirPath).name
             val driveC = File(runtimeManager.getPrefixDir(), ".wine/drive_c")
             val siblings = gameDao.findByDirPath(entity.gameDirPath).ifEmpty { listOf(entity) }
             val hints = linkedSetOf<String>()
             if (entity.title.isNotBlank()) hints.add(entity.title)
+            if (externalDirName.isNotBlank()) hints.add(externalDirName)
             if (gameDir.name.isNotBlank()) hints.add(gameDir.name)
 
             val genericStems = setOf("game", "main", "start", "launcher", "setup", "unins000", "dxsetup", "config")
@@ -761,7 +785,7 @@ class GameLibraryRepository(
     suspend fun exportSaves(entity: GameEntryEntity): Result<Pair<File, SaveArchiveManifest>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val gameDir = File(entity.gameDirPath)
+                val gameDir = resolveEffectiveGameDir(entity)
                 val locations = locateSaves(entity)
                 require(locations.isNotEmpty()) { "未在游戏目录或容器用户目录中发现可导出的存档文件" }
                 val exportsDir = File(context.filesDir, "exports").apply { mkdirs() }
@@ -783,13 +807,26 @@ class GameLibraryRepository(
     suspend fun importSaves(entity: GameEntryEntity, inputZip: File): Result<SaveArchiveManifest> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val gameDir = File(entity.gameDirPath)
-                val backupDir = File(runtimeManager.getBackupsDir(), "${entity.id}_${System.currentTimeMillis()}")
-                SaveArchiveManager.importZip(
-                    inputZip = inputZip,
-                    targetRootDirs = buildSaveRootDirs(gameDir),
-                    backupDir = backupDir,
-                )
+                val storage = fastGameStorageManager
+                if (storage != null) {
+                    storage.withDirLockAndOptionalSync(entity.gameDirPath) { fastDir ->
+                        val gameDir = fastDir ?: File(entity.gameDirPath).canonicalFile
+                        val backupDir = File(runtimeManager.getBackupsDir(), "${entity.id}_${System.currentTimeMillis()}")
+                        SaveArchiveManager.importZip(
+                            inputZip = inputZip,
+                            targetRootDirs = buildSaveRootDirs(gameDir),
+                            backupDir = backupDir,
+                        )
+                    }
+                } else {
+                    val gameDir = File(entity.gameDirPath).canonicalFile
+                    val backupDir = File(runtimeManager.getBackupsDir(), "${entity.id}_${System.currentTimeMillis()}")
+                    SaveArchiveManager.importZip(
+                        inputZip = inputZip,
+                        targetRootDirs = buildSaveRootDirs(gameDir),
+                        backupDir = backupDir,
+                    )
+                }
             }
         }
 
@@ -847,7 +884,7 @@ class GameLibraryRepository(
                 collectLatestUnityPlayerLog()?.let { (label, content) ->
                     collected[label] = content
                 }
-                val gameDir = game?.gameDirPath?.let { File(it) }
+                val gameDir = game?.let { resolveEffectiveGameDir(it) }
                 val engineLogs = runCatching {
                     MultiEngineLogCollector.collectEngineLogs(
                         gameDir = gameDir,
@@ -1013,13 +1050,27 @@ class GameLibraryRepository(
 
         appendLine("\n=== Games DB ===")
         runCatching { gameDao.listAll() }.getOrDefault(emptyList()).forEach { g ->
+            val storageLocation = if (isUsingFastInternalStorage(g)) "FAST_INTERNAL" else "EXTERNAL"
             appendLine(
                 "- title=${g.title} [${g.variantLabel}] primary=${g.isPrimaryLaunch} autoFit=${g.autoFitWindow} " +
                     "| engine=${g.engineId}(${g.peArchitecture}) | locale=${g.selectedLocale}/${g.recommendedLocale} " +
                     "| runtime=${g.wineRuntimeMode} | renderer=${g.rendererBackend} | vk=${g.vulkanDriverMode} " +
-                    "| vd=${g.virtualDesktop}:${g.resolution} | cdrom=${g.mountVirtualCdRom} | icon=${g.extractedIconPath != null} | lastExit=${g.lastExitCode} " +
+                    "| vd=${g.virtualDesktop}:${g.resolution} | cdrom=${g.mountVirtualCdRom} | storage=$storageLocation | icon=${g.extractedIconPath != null} | lastExit=${g.lastExitCode} " +
                     "| path=${g.gameDirPath}/${g.executableName}",
             )
+        }
+
+        val fastStates = fastGameStorageManager?.states?.value.orEmpty()
+        appendLine("\n=== Fast Internal Storage ===")
+        if (fastStates.isEmpty()) {
+            appendLine("  (none)")
+        } else {
+            fastStates.values.sortedBy { it.dirKey }.forEach { st ->
+                appendLine(
+                    "  key=${st.dirKey} phase=${st.phase} bytes=${st.totalBytes} files=${st.fileCount} " +
+                        "lastSyncErr=${st.lastSyncErrorZh ?: "none"}",
+                )
+            }
         }
 
         if (!includeLivePrefixInspection) {

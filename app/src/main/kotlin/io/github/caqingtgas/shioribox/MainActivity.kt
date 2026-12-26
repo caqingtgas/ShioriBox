@@ -132,7 +132,11 @@ class MainActivity : ComponentActivity() {
                     onImportLocalRuntimePack = { importRuntimePackLauncher.launch(arrayOf("*/*")) },
                     onPickSaveImportFile = { importSaveZipLauncher.launch(arrayOf("application/zip", "*/*")) },
                     onLaunchGame = { game ->
-                        startActivity(VnGameActivity.createIntent(this, game.id))
+                        if (viewModel.isFastStorageBusy(game.gameDirPath)) {
+                            Toast.makeText(this, "正在导入或释放内部高速空间，请稍候完成后再启动", Toast.LENGTH_SHORT).show()
+                        } else {
+                            startActivity(VnGameActivity.createIntent(this, game.id))
+                        }
                     },
                     onOpenOfficialVcRedist = {
                         val intent = Intent(

@@ -49,6 +49,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameWorkGroup
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageState
 import io.github.caqingtgas.shioribox.update.ReleaseManifest
 import io.github.caqingtgas.shioribox.update.UpdateDownloadProgress
 
@@ -56,6 +58,7 @@ import io.github.caqingtgas.shioribox.update.UpdateDownloadProgress
 fun LibraryScreen(
     workGroups: List<GameWorkGroup>,
     selectedGroupDirPath: String?,
+    fastStorageStates: Map<String, FastGameStorageState> = emptyMap(),
     runtimeReady: Boolean,
     isMaintenanceBusy: Boolean = false,
     isExpandedWidth: Boolean,
@@ -256,9 +259,11 @@ fun LibraryScreen(
                 modifier = Modifier.weight(1f),
             ) {
                 items(workGroups, key = { it.gameDirPath }) { group ->
+                    val fastState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(group.gameDirPath)]
                     WorkShelfCard(
                         group = group,
                         isSelected = group.gameDirPath == selectedGroupDirPath,
+                        isFastInternalReady = fastState?.isReady == true,
                         onSelect = { onSelectGroup(group) },
                         onQuickLaunch = {
                             if (runtimeReady) onLaunchGame(group.activeEntry) else onGoToRuntime()
@@ -327,6 +332,7 @@ private fun EmptyBookshelf(
 private fun WorkShelfCard(
     group: GameWorkGroup,
     isSelected: Boolean,
+    isFastInternalReady: Boolean = false,
     onSelect: () -> Unit,
     onQuickLaunch: () -> Unit,
 ) {
@@ -434,20 +440,39 @@ private fun WorkShelfCard(
                     }
                 }
 
-                if (group.variants.size > 1) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
-                        shape = RoundedCornerShape(10.dp),
+                if (group.variants.size > 1 || isFastInternalReady) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(8.dp),
                     ) {
-                        Text(
-                            text = "${group.variants.size} 个启动项",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        )
+                        if (isFastInternalReady) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = "高速",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                        if (group.variants.size > 1) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(
+                                    text = "${group.variants.size} 个启动项",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
                     }
                 }
 

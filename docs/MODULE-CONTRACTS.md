@@ -1,7 +1,7 @@
-# ShioriBox（栞匣）模块接口契约（v3.1 冻结基线）
+# ShioriBox（栞匣）模块接口契约（v3.2 冻结基线）
 
-- **状态**：`v3.1` 已冻结生效（承接 `v3.0`，落地通用 PE OEP 页 `BOX64_NODYNAREC` 跨进程启动器自动防死循环、全 Adreno 32 位纯 D3D9 默认路由 `DXVK_SAREK`、`systemnnn` 内置默认 `CNC_DDRAW` 与旧库一次性受控迁移、`HangXRay v2` 降阈双目标采样及 `env_snapshot.txt` 热更规则状态补齐）
-- **基线锚点**：`v0.3.1` 候选（`versionCode = 22`，基于 `main/790eb01`，2026-12-25）
+- **状态**：`v3.2` 已冻结生效（承接 `v3.1`，新增单游戏目录级应用内部高速存储 `FastGameStorageManager`、短盘符 `dosdevices/f:` 与 `toWindowsDosPath` 透明映射、退游与释放前增量存档回写防卸载丢档闭环、`env_snapshot.txt` 存储模式标记及游戏详情页高速存储管理交互，严格保持零 Room v4 迁移与 D4/D7 零回归）
+- **基线锚点**：`v0.3.2` 候选（`versionCode = 23`，基于 `main/b826a2a`，2026-12-26）
 - **覆盖范围**：`:core-vn`（纯 JVM Kotlin）、`:core-runtime`（Android Library + NDK）、`:app`（Compose + Room v3 + Debug 诊断）之间的公开包名、数据模型、关键函数签名与不可破坏的运行时契约。
 
 ---
@@ -399,7 +399,13 @@ interface ActiveVnSession {
 - **硬不变量 D6（ARM64EC / FEXCore 与虚拟光驱 `E:`）**：
   - 仅在 `virtualDesktop == true` 时设置 `WINE_NO_DUPLICATE_EXPLORER=1`，无虚拟桌面下从子进程环境显式删除；
   - 仅在 `hasArm64EcWine()` 与 `findFexCoreDlls()` 同时满足时激活 ARM64EC 路线，部署 `libarm64ecfex.dll`/`libwow64fex.dll`、写入 `Wow64` 注册表并注入 `HODLL=libwow64fex.dll`、`FEX_MONOHACKS=1`、`FEX_SMC_CHECKS=mtrack` 及预设 TSO 参数；回切 `WOW64_BOX64` 时双向还原 `Wow64` 注册表；
-  - 虚拟光驱 `E:` 通过 `.shiori_virtual_cdrom_e` 记录归属目标，遇到外部已有 `dosdevices/e:` 映射时完整保留不覆写。
+  - 虚拟光驱 `E:` 通过 `.shiori_virtual_cdrom_e` 记录归属目标，遇到外部已有 `dosdevices/e:` 映射时完整保留不覆写；内部高速盘 `F:` 通过 `.shiori_fast_games_f` 托管映射至 `filesDir/fast_games`（遇到外部已有非托管 `dosdevices/f:` 时保留不覆写并回退 `Z:\...`），`toWindowsDosPath(file, externalStorageRoot, fastGamesRoot)` 优先将高速副本映射为短 ASCII `F:\<dirKey>\...`，`session.log` 头部输出 `# StorageMode=FAST_INTERNAL(F:)|EXTERNAL_FUSE(D:)|OTHER(Z:)`；
+  - `ShioriLaunchOrchestrator.isSessionActive()` 暴露只读运行态供高速存储导入/释放安全互斥。
+- **单游戏目录级内部高速存储契约（`FastGameStorageManager`）**：
+  - 布局：`filesDir/fast_games/<dirKey>/`（`<dirKey>` 为规范化外部 `gameDirPath` 的 16 位 SHA-256 十六进制前缀），同工作组多 `.exe` 变体共享同一副本，原外部目录只读保留作底本；
+  - 单一真相源：`.shiori_fast_meta.json`（含 `sourceDirPath`、`totalBytes`、`fileCount`、`copiedAtEpochMs`、`lastSyncedAtEpochMs`、`lastSyncErrorZh` 与复制后目标文件基线 `relPath -> {size, mtimeMs}`），零 Room Schema 变更，经 `states: StateFlow<Map<String, FastGameStorageState>>` 暴露实时状态；
+  - 空间预检与原子提交：`StatFs(filesDir)` 要求 `availableBytes >= sourceBytes + max(512 MiB, sourceBytes / 10)`；目录级互斥 + 枚举前即占位 `COPYING` + 活跃会话拒绝；流式写入 `.staging`（跳过符号链接防路径逃逸、支持协程取消、每 ~1 MiB 回报字节/文件进度）后校验清单可读性再原子切换；冷启动优先按 `dirKey` 恢复中断遗留的 `.bak` 防止丢档，并清扫孤立 `.staging`；
+  - 增量存档回写闭环：`syncModifiedFilesBackToExternal(externalDirPath)` 校验清单版本、`dirKey` 与请求外部目录一致后，仅将新增/修改且 `<= 32 MiB` 的非临时日志、非二进制程序文件（永不回写 `.exe/.dll/.sys/.ocx/.ax` 保护外部原件）经 `.shiori_tmp_*` 原子写回请求外部目录并刷新基线；任何 I/O 异常统一回退可重试状态并持久化 `lastSyncErrorZh`，存在超 32 MiB 未回写变动文件时重试亦保持告警不清零；`releaseFastCopy(...)` 在维护锁保护下删除内部目录，凡清单缺失/损坏/错配（跨重启经 `refreshKnownExternalDirs` 显式标 `CORRUPT` 告警不覆写）、回写失败或存在超过 32 MiB 未回写变动文件均中止删除并保留副本防丢档。
 - **诊断采集契约（Hang X-Ray v2 + 只读观测增强）**：
   - `WineProcessScope.captureLiveThreadSnapshot(maxProcesses = 12, maxThreadsPerProcess = 64, sampleDeltaMs = 100L)` 在 `stopGracefully` 终止进程前优先执行，优先排 `game` 与 `server`，线程按 CPU 降序，解析 `/proc/<pid>/task/<tid>/syscall` 全部 3 种格式并对照 `/proc/<pid>/maps` 输出 `module+0xoffset`、上下文切换，并在同一次 `100ms` 采样窗口内同时对「最热游戏线程」与「活跃 `wineserver`」采集 `HotDelta` 及只读 `HotIo`（`/proc/<pid>/io`）与 `HotFds`（`/proc/<pid>/fd`，含文件与目录句柄，上下文切换触发阈值 `HOT_CS_DELTA_THRESHOLD = 150L`，活跃非 epoll 阻塞 `wineserver` 同步采证）；对 `/proc/<pid>/maps`、`syscall`、`status` 读错（如 SELinux `EACCES`）显式记录 `mapsErr=...`、`sys=err(...)`、`cs=err(...)` 而非静默吞错；
   - `ShioriLaunchOrchestrator` 在 `verboseDiagnostics == true` 下以可见游戏窗口过滤口径记录 `firstWindowMapMs`，于 `5s / 15s / 30s / 60s` 及 `firstWin+2s` 写入轻量只读心跳（限时 `tryLock` 不阻塞退游检测）并按需刷新缓存快照；退出前于会话锁释放之前同步采集 `VnSessionOutcome.runtimeStatusAtExit`；`ActiveVnSession.prepareExitCanvasBeforeSurfaceDetach(timeoutMs)` 支持在 `GLSurfaceView` 卸载前有界缓存退出帧，`ActiveVnSession.captureLiveSnapshotReadOnly` 提供非侵入实时现场抓取；所有退出/心跳抓图均经调用方硬截止包装 `runBoundedCanvasCapture` 与限时 X11 锁保护，自然退出与手工退出均按总预算回填 `lastX11WindowTree`、`lastCanvasSnapshot` 与 `lastThreadSnapshot`（绝不因渲染卡顿阻塞原有 HangXRay 或退服流程）。
@@ -450,8 +456,8 @@ interface ActiveVnSession {
 - `GameLibraryRepository`：
   - 目录导入与体检：`importGame`、`importAllExecutables`、`rescanGame`、`refreshLegacyEntriesOnStartup`（启动无损补齐图标/引擎/PE 架构/标签/泛用子目录标题，对既有未迁移 `engineId == "unity"` 且 `virtualDesktop == false` 条目执行一次性 `virtualDesktop = true` 补齐，并对 Adreno 设备上既有未迁移 `WINED3D` 的 D3D9/D3D11/封包 `ai6win`（排除 64 位 Unity/Unreal、注册表工具与 Chromium）执行一次性 `DXVK_SAREK`/`DXVK_MODERN` 回填、对既有未迁移 `systemnnn` `WINED3D` 非 D3D 条目执行一次性 `CNC_DDRAW` 回填、对既有未迁移 32 位纯 D3D9 `DXVK_MODERN` 条目执行一次性 `DXVK_SAREK` 回填，全部经 `SharedPreferences` 迁移集与独立互斥锁尊重用户升级前后手动切回与一键修复）；
   - 跨 Activity 生命周期保序写盘：`persistAutoFitWindowAsync`（按 `gameId` 互斥串行）与 `recordSessionAsync`（应用级 `persistScope`，避免退出 `VnGameActivity` 取消数据库写盘）；
-  - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`、`applyRepairAction(gameId, action)`；
-  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus`、输出当前生效 `hotfixRulesVersion` / `builtinBaseline` / `quarantinedVersion`、展示容器已导入原生 DirectX 9.0c DLL 清单并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。
+  - 启动与一键修复：`buildLaunchRequest(entity, verboseDiagnostics)`（经 `resolveReadyExecutable` 校验内部副本清单与目标 `.exe` 非空及基线字节一致后透明重定向启动，忙碌中拒绝启动，缺失或截断时安全回退外部目录）、`resolveEffectiveGameDir(entity)`、`applyRepairAction(gameId, action)`；
+  - 存档与诊断导出：`locateSaves`、`exportSaves`、`importSaves`（均基于 `resolveEffectiveGameDir` 操作；高速副本下 `importSaves` 在同目录互斥锁内完成 ZIP 解包与即时增量回写外部目录并刷新基线）、`getDiagnosticLogStats`、`clearDiagnosticLogs`、`exportDiagnosticBundle`（Debug 调试模式下自动前置置顶 `env_snapshot.txt`、`logcat.log`、Unity `Player.log` 及近期会话/`xserver`/`vulkan_wrapper`/`wineserver` 日志）；`buildEnvironmentSnapshot(statusOverride)` 支持复用退出态 `RuntimeInstallStatus`、输出当前生效 `hotfixRulesVersion` / `builtinBaseline` / `quarantinedVersion`、各作品 `storage=FAST_INTERNAL|EXTERNAL` 物理位置标记与内部高速目录占用摘要、展示容器已导入原生 DirectX 9.0c DLL 清单并追加 `user.reg`/`system.reg` 第三方 `Software\*` 脱敏节名（仅节名、零键值，`extractThirdPartySoftwareSections`）；`captureProcessLogcat()` 采用 `main,system,crash` 多缓冲区流式有界尾读（`readBoundedTail`，默认 1500 行 / 256 KiB，空白时回退 `crash` 缓冲区尾 80 行）。
 
 ### 3.3 `AppPreferences`、统一正式包按需配对与双轨应用内更新 (`diag` / `update` / `rules`)
 - `data class UserSettings(val themeMode: ThemeMode = ThemeMode.DARK, val gestureConfig: TouchGestureConfig = TouchGestureConfig(), val showCapsuleOnLaunch: Boolean = true, val verboseDiagnostics: Boolean = false, val autoCheckUpdates: Boolean = true)`

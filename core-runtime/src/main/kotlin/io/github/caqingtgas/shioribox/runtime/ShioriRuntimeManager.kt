@@ -194,6 +194,7 @@ class ShioriRuntimeManager private constructor(
     fun getLogsDir(): File = File(filesRootDir, "logs").apply { mkdirs() }
     fun getBackupsDir(): File = File(filesRootDir, "backups").apply { mkdirs() }
     fun getComponentsDir(): File = File(filesRootDir, "components").apply { mkdirs() }
+    fun getFastGamesDir(): File = File(filesRootDir, "fast_games")
     fun getWineRoot(isArm64Ec: Boolean): File =
         File(getImageFsRoot(), if (isArm64Ec) "opt/proton-arm64ec" else "opt/proton-x86_64")
 
@@ -1745,6 +1746,16 @@ class ShioriRuntimeManager private constructor(
             if (extStorage != null) {
                 ensureSymlink(File(dosdevices, "d:"), extStorage.absolutePath)
             }
+            val fastGamesDir = getFastGamesDir().apply { mkdirs() }
+            ShioriLaunchOrchestrator.ensureFastGamesDriveLink(
+                prefixRoot = prefixRoot,
+                winePrefix = winePrefix,
+                fastGamesDir = fastGamesDir,
+                symlinkCreator = ::ensureSymlink,
+                onExternalMapping = {
+                    LauncherLogger.info(logsDir, "PrefixInit", "保留外部 F: 映射，未覆盖 dosdevices/f:")
+                },
+            )
 
             // 4. Ensure Noto Sans CJK is present in drive_c/windows/Fonts using NOFOLLOW copy
             val cachedFont = File(imageFs, "usr/share/fonts/${CjkProfileGenerator.NOTO_CJK_FILENAME}")

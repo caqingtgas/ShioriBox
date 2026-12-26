@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.diag.TelemetryPairingPayload
 import io.github.caqingtgas.shioribox.diag.endpointOrigin
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
 import io.github.caqingtgas.shioribox.ui.library.GameDetailPanel
 import io.github.caqingtgas.shioribox.ui.library.InfoBadge
 import io.github.caqingtgas.shioribox.ui.library.LibraryScreen
@@ -89,6 +90,7 @@ fun ShioriAppRoot(
 ) {
     val workGroups by viewModel.workGroups.collectAsState()
     val selectedGroupDir by viewModel.selectedGroupDirPath.collectAsState()
+    val fastStorageStates by viewModel.fastStorageStates.collectAsState()
     val runtimeStatus by viewModel.runtimeStatus.collectAsState()
     val runtimeProgress by viewModel.runtimeProgress.collectAsState()
     val catalog by viewModel.catalog.collectAsState()
@@ -199,6 +201,7 @@ fun ShioriAppRoot(
                             LibraryScreen(
                                 workGroups = workGroups,
                                 selectedGroupDirPath = selectedGroupDir,
+                                fastStorageStates = fastStorageStates,
                                 runtimeReady = runtimeStatus.isReadyToLaunch && !isMaintenanceBusy,
                                 isMaintenanceBusy = isMaintenanceBusy,
                                 isExpandedWidth = isExpandedLayout,
@@ -229,10 +232,15 @@ fun ShioriAppRoot(
                                     GameDetailPanel(
                                         group = selectedGroup,
                                         runtimeStatus = runtimeStatus,
+                                        fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(selectedGroup.gameDirPath)],
                                         isMaintenanceBusy = isMaintenanceBusy,
                                         onSelectVariant = { viewModel.switchActiveVariant(selectedGroup.gameDirPath, it.id) },
                                         onScanMoreVariants = viewModel::inspectDirectoryForImport,
                                         onLaunch = onLaunchGame,
+                                        onImportFastStorage = { viewModel.importGameToFastStorage(selectedGroup) },
+                                        onCancelFastStorageImport = { viewModel.cancelFastStorageImport(selectedGroup.gameDirPath) },
+                                        onReleaseFastStorage = { viewModel.releaseFastStorage(selectedGroup) },
+                                        onRetrySyncFastStorage = { viewModel.retrySyncFastStorageSaves(selectedGroup) },
                                         onLocaleChange = { viewModel.updateGameLocale(active.id, it) },
                                         onAutoFitWindowChange = { viewModel.updateGameAutoFitWindow(active.id, it) },
                                         onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(active.id, it) },
@@ -247,7 +255,7 @@ fun ShioriAppRoot(
                                         onOpenSaves = viewModel::openSaveManager,
                                         onRescan = viewModel::rescanGame,
                                         onDeleteVariant = viewModel::deleteVariant,
-                                        onDeleteGroup = viewModel::deleteWorkGroup,
+                                        onDeleteGroup = { grp, cleanFast -> viewModel.deleteWorkGroup(grp, cleanFast) },
                                         onGoToRuntime = { currentTab = TopDestination.RUNTIME },
                                     )
                                 }
@@ -321,6 +329,7 @@ fun ShioriAppRoot(
                 GameDetailPanel(
                     group = selectedGroup,
                     runtimeStatus = runtimeStatus,
+                    fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(selectedGroup.gameDirPath)],
                     isMaintenanceBusy = isMaintenanceBusy,
                     onSelectVariant = { viewModel.switchActiveVariant(selectedGroup.gameDirPath, it.id) },
                     onScanMoreVariants = viewModel::inspectDirectoryForImport,
@@ -328,6 +337,10 @@ fun ShioriAppRoot(
                         viewModel.selectWorkGroup(null)
                         onLaunchGame(it)
                     },
+                    onImportFastStorage = { viewModel.importGameToFastStorage(selectedGroup) },
+                    onCancelFastStorageImport = { viewModel.cancelFastStorageImport(selectedGroup.gameDirPath) },
+                    onReleaseFastStorage = { viewModel.releaseFastStorage(selectedGroup) },
+                    onRetrySyncFastStorage = { viewModel.retrySyncFastStorageSaves(selectedGroup) },
                     onLocaleChange = { viewModel.updateGameLocale(active.id, it) },
                     onAutoFitWindowChange = { viewModel.updateGameAutoFitWindow(active.id, it) },
                     onVideoSafeModeChange = { viewModel.updateGameVideoSafeMode(active.id, it) },
@@ -342,7 +355,7 @@ fun ShioriAppRoot(
                     onOpenSaves = viewModel::openSaveManager,
                     onRescan = viewModel::rescanGame,
                     onDeleteVariant = viewModel::deleteVariant,
-                    onDeleteGroup = viewModel::deleteWorkGroup,
+                    onDeleteGroup = { grp, cleanFast -> viewModel.deleteWorkGroup(grp, cleanFast) },
                     onGoToRuntime = {
                         viewModel.selectWorkGroup(null)
                         currentTab = TopDestination.RUNTIME

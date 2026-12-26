@@ -21,6 +21,8 @@ import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.data.UserSettings
 import io.github.caqingtgas.shioribox.diag.*
 import io.github.caqingtgas.shioribox.rules.RulesSyncOutcome
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageState
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.RuntimeProgress
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
@@ -46,6 +48,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -129,6 +132,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val settings: StateFlow<UserSettings> = preferences.settings
+
+    val fastStorageStates: StateFlow<Map<String, FastGameStorageState>> = app.fastGameStorageManager.states
+
+    private val fastImportJobs = ConcurrentHashMap<String, Job>()
 
     val telemetryConfig: StateFlow<TelemetryConfig> = preferences.telemetryConfig
     val telemetryQueueStatus: StateFlow<TelemetryQueueStatus> = app.telemetryCoordinator.queueStatus
@@ -219,15 +226,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch {
+            app.fastStorageNotices.collect { notice ->
+                _messages.tryEmit(notice)
+            }
+        }
+        viewModelScope.launch {
             games.collect { entries ->
                 val pending = _pendingPrimaryByDir.value
-                if (pending.isEmpty()) return@collect
-                val remaining = pending.filterNot { (dir, id) ->
-                    entries.none { it.gameDirPath == dir && it.id == id } ||
-                        entries.any { it.gameDirPath == dir && it.id == id && it.isPrimaryLaunch }
+                if (pending.isNotEmpty()) {
+                    val remaining = pending.filterNot { (dir, id) ->
+                        entries.none { it.gameDirPath == dir && it.id == id } ||
+                            entries.any { it.gameDirPath == dir && it.id == id && it.isPrimaryLaunch }
+                    }
+                    if (remaining.size != pending.size) {
+                        _pendingPrimaryByDir.value = remaining
+                    }
                 }
-                if (remaining.size != pending.size) {
-                    _pendingPrimaryByDir.value = remaining
+                val distinctDirs = entries.mapTo(linkedSetOf()) { it.gameDirPath }
+                if (distinctDirs.isNotEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching { app.fastGameStorageManager.refreshKnownExternalDirs(distinctDirs) }
+                    }
                 }
             }
         }
@@ -237,6 +256,103 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             _runtimeStatus.value = runtimeManager.getStatus()
             _logStats.value = repository.getDiagnosticLogStats()
+            runCatching {
+                app.fastGameStorageManager.cleanupOrphanStagingAndRefresh()
+                val dirs = games.value.mapTo(linkedSetOf()) { it.gameDirPath }
+                if (dirs.isNotEmpty()) {
+                    app.fastGameStorageManager.refreshKnownExternalDirs(dirs)
+                }
+            }
+        }
+    }
+
+    fun isFastStorageBusy(gameDirPath: String): Boolean =
+        app.fastGameStorageManager.isBusyForDir(gameDirPath)
+
+    fun importGameToFastStorage(group: GameWorkGroup) {
+        if (app.launchOrchestrator.isSessionActive()) {
+            _messages.tryEmit("当前有游戏正在运行，请先退出后再导入内部高速空间")
+            return
+        }
+        val normDir = FastGameStorageManager.normalizeExternalPath(group.gameDirPath)
+        if (fastImportJobs[normDir]?.isActive == true || app.fastGameStorageManager.isBusyForDir(normDir)) {
+            _messages.tryEmit("《${group.title}》正在处理高速存储，请稍候")
+            return
+        }
+        val job = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = app.fastGameStorageManager.importToFastStorage(
+                    externalDirPath = group.gameDirPath,
+                    sessionActiveCheck = { app.launchOrchestrator.isSessionActive() },
+                )
+                res.onSuccess { st ->
+                    _messages.tryEmit(
+                        "《${group.title}》已导入内部高速空间（${FastGameStorageManager.formatByteSizeZh(st.totalBytes)}），下次启动自动加速",
+                    )
+                }.onFailure { err ->
+                    _messages.tryEmit("导入失败：${err.message ?: "请检查可用空间与目录权限"}")
+                }
+            } catch (_: CancellationException) {
+                _messages.tryEmit("已取消导入《${group.title}》内部高速空间")
+            } finally {
+                fastImportJobs.remove(normDir)
+            }
+        }
+        fastImportJobs[normDir] = job
+    }
+
+    fun cancelFastStorageImport(gameDirPath: String) {
+        val normDir = FastGameStorageManager.normalizeExternalPath(gameDirPath)
+        fastImportJobs.remove(normDir)?.cancel()
+    }
+
+    fun releaseFastStorage(group: GameWorkGroup) {
+        if (app.launchOrchestrator.isSessionActive()) {
+            _messages.tryEmit("当前有游戏正在运行，请先退出后再释放内部空间")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.fastGameStorageManager.releaseFastCopy(
+                externalDirPath = group.gameDirPath,
+                sessionActiveCheck = { app.launchOrchestrator.isSessionActive() },
+                deleteRunner = { deleteAction ->
+                    app.launchOrchestrator.withMaintenanceLock("FAST_STORAGE_RELEASE") {
+                        deleteAction()
+                    }
+                },
+            )
+            res.onSuccess { sync ->
+                val detail = if (sync.syncedFileCount > 0) {
+                    "已回写 ${sync.syncedFileCount} 个变动文件并释放内部高速空间"
+                } else {
+                    "已释放《${group.title}》内部高速空间，原外部目录完好保留"
+                }
+                _messages.tryEmit(detail)
+            }.onFailure { err ->
+                _messages.tryEmit(err.message ?: "释放内部空间失败，已保留内部副本")
+            }
+        }
+    }
+
+    fun retrySyncFastStorageSaves(group: GameWorkGroup) {
+        if (app.launchOrchestrator.isSessionActive()) {
+            _messages.tryEmit("当前有游戏正在运行，请先退出后再同步存档")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = app.fastGameStorageManager.syncModifiedFilesBackToExternal(group.gameDirPath)
+            res.onSuccess { sync ->
+                if (sync.skippedLargeFiles.isNotEmpty()) {
+                    val preview = sync.skippedLargeFiles.take(3).joinToString("、")
+                    _messages.tryEmit("仍有超过 32 MiB 的变动文件未自动回写（$preview），请先手动导出或备份")
+                } else if (sync.syncedFileCount > 0) {
+                    _messages.tryEmit("已回写 ${sync.syncedFileCount} 个变动文件至原外部目录")
+                } else {
+                    _messages.tryEmit("内部存档与原外部目录已是同步状态")
+                }
+            }.onFailure { err ->
+                _messages.tryEmit("存档同步失败：${err.message ?: "请检查外部目录权限或手动导出存档"}")
+            }
         }
     }
 
@@ -438,14 +554,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteWorkGroup(group: GameWorkGroup) {
+    fun deleteWorkGroup(group: GameWorkGroup, alsoReleaseFastCopy: Boolean = false) {
         viewModelScope.launch {
+            if (app.fastGameStorageManager.isBusyForDir(group.gameDirPath)) {
+                _messages.tryEmit("该作品正在处理高速存储，请先等待或取消后再移除")
+                return@launch
+            }
+            val hasFastDirOnDisk = withContext(Dispatchers.IO) {
+                val fastDir = File(
+                    app.fastGameStorageManager.getFastGamesRoot(),
+                    FastGameStorageManager.computeDirKey(File(group.gameDirPath)),
+                )
+                fastDir.exists()
+            }
+            if (alsoReleaseFastCopy || hasFastDirOnDisk) {
+                if (app.launchOrchestrator.isSessionActive()) {
+                    _messages.tryEmit("当前有游戏正在运行，请先退出后再移除并释放内部高速空间")
+                    return@launch
+                }
+                val releaseRes = withContext(Dispatchers.IO) {
+                    app.fastGameStorageManager.releaseFastCopy(
+                        externalDirPath = group.gameDirPath,
+                        sessionActiveCheck = { app.launchOrchestrator.isSessionActive() },
+                        deleteRunner = { deleteAction ->
+                            app.launchOrchestrator.withMaintenanceLock("FAST_STORAGE_DELETE_GROUP") {
+                                deleteAction()
+                            }
+                        },
+                    )
+                }
+                if (releaseRes.isFailure) {
+                    _messages.tryEmit(
+                        "未能安全回写并清理内部高速副本，已保留作品记录：${releaseRes.exceptionOrNull()?.message ?: "请先导出存档"}",
+                    )
+                    return@launch
+                }
+            }
             _pendingPrimaryByDir.value = _pendingPrimaryByDir.value - group.gameDirPath
             repository.deleteWorkGroup(group.gameDirPath)
             if (_selectedGroupDirPath.value == group.gameDirPath) {
                 _selectedGroupDirPath.value = null
             }
-            _messages.tryEmit("已从书架移除《${group.title}》（本地游戏文件未被删除）")
+            val msg = if (alsoReleaseFastCopy || hasFastDirOnDisk) {
+                "已移除《${group.title}》并回写释放内部高速空间（原外部文件未删除）"
+            } else {
+                "已从书架移除《${group.title}》（本地游戏文件未被删除）"
+            }
+            _messages.tryEmit(msg)
         }
     }
 
@@ -686,7 +841,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _saveDialog.value = state.copy(locations = refreshed, isBusy = false)
             }
             result.onSuccess { manifest ->
-                _messages.tryEmit("已安全导入 ${manifest.entries.size} 个存档文件（被覆盖的原进度已自动备份）")
+                val syncErr = app.fastGameStorageManager.getStateForDir(state.game.gameDirPath)?.lastSyncErrorZh
+                if (syncErr != null) {
+                    _messages.tryEmit(
+                        "已导入 ${manifest.entries.size} 个存档至内部高速副本，但回写外部目录失败：$syncErr",
+                    )
+                } else {
+                    _messages.tryEmit("已安全导入 ${manifest.entries.size} 个存档文件（被覆盖的原进度已自动备份）")
+                }
             }.onFailure { err ->
                 _messages.tryEmit("存档导入失败：${err.message}")
             }

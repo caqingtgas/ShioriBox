@@ -27,6 +27,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -34,6 +36,8 @@ import androidx.compose.material.icons.rounded.FolderZip
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -42,6 +46,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -72,6 +77,9 @@ import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
 import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameWorkGroup
+import io.github.caqingtgas.shioribox.runtime.FastGameCopyPhase
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageState
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -144,10 +152,15 @@ fun formatPlayTime(seconds: Long): String {
 fun GameDetailPanel(
     group: GameWorkGroup,
     runtimeStatus: RuntimeInstallStatus,
+    fastStorageState: FastGameStorageState? = null,
     isMaintenanceBusy: Boolean = false,
     onSelectVariant: (GameEntryEntity) -> Unit,
     onScanMoreVariants: (File) -> Unit,
     onLaunch: (GameEntryEntity) -> Unit,
+    onImportFastStorage: () -> Unit = {},
+    onCancelFastStorageImport: () -> Unit = {},
+    onReleaseFastStorage: () -> Unit = {},
+    onRetrySyncFastStorage: () -> Unit = {},
     onLocaleChange: (GameLocale) -> Unit,
     onAutoFitWindowChange: (Boolean) -> Unit,
     onVideoSafeModeChange: (Boolean) -> Unit,
@@ -162,7 +175,7 @@ fun GameDetailPanel(
     onOpenSaves: (GameEntryEntity) -> Unit,
     onRescan: (GameEntryEntity) -> Unit,
     onDeleteVariant: (GameEntryEntity) -> Unit,
-    onDeleteGroup: (GameWorkGroup) -> Unit,
+    onDeleteGroup: (GameWorkGroup, Boolean) -> Unit,
     onGoToRuntime: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -176,6 +189,9 @@ fun GameDetailPanel(
     val disabledDlls = remember(game.disabledHookDllsJson) { game.parsedDisabledHookDlls() }
     var advancedExpanded by remember(game.id) { mutableStateOf(false) }
     var showDeleteDialog by remember(group.gameDirPath) { mutableStateOf(false) }
+    var showReleaseFastDialog by remember(group.gameDirPath) { mutableStateOf(false) }
+    val isFastBusy = fastStorageState?.isBusy == true
+    val isFastReady = fastStorageState?.isReady == true
 
     Column(
         modifier = modifier
@@ -292,7 +308,7 @@ fun GameDetailPanel(
                     if (isMaintenanceBusy || !runtimeStatus.isReadyToLaunch) onGoToRuntime()
                     else onLaunch(game)
                 },
-                enabled = !isMaintenanceBusy,
+                enabled = !isMaintenanceBusy && !isFastBusy,
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = 46.dp),
@@ -303,6 +319,7 @@ fun GameDetailPanel(
                 Spacer(Modifier.width(5.dp))
                 Text(
                     text = when {
+                        isFastBusy -> "高速存储处理中"
                         isMaintenanceBusy -> "底座维护中"
                         runtimeStatus.isReadyToLaunch -> "开始阅读"
                         else -> "安装底座"
@@ -314,6 +331,7 @@ fun GameDetailPanel(
             }
             OutlinedButton(
                 onClick = { onOpenSaves(game) },
+                enabled = !isFastBusy,
                 modifier = Modifier.heightIn(min = 46.dp),
                 shape = RoundedCornerShape(14.dp),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
@@ -330,12 +348,13 @@ fun GameDetailPanel(
             }
             IconButton(
                 onClick = {
-                    if (group.variants.size > 1) {
+                    if (group.variants.size > 1 || isFastReady) {
                         showDeleteDialog = true
                     } else {
-                        onDeleteGroup(group)
+                        onDeleteGroup(group, false)
                     }
                 },
+                enabled = !isFastBusy,
                 modifier = Modifier.size(40.dp),
             ) {
                 Icon(
@@ -393,6 +412,16 @@ fun GameDetailPanel(
                 }
             }
         }
+
+        // 高速存储卡（工作组级应用内部原生存储，消除 Android 16 外部存储 FUSE 卡顿）
+        FastStorageCard(
+            state = fastStorageState,
+            isMaintenanceBusy = isMaintenanceBusy,
+            onImport = onImportFastStorage,
+            onCancelImport = onCancelFastStorageImport,
+            onRequestRelease = { showReleaseFastDialog = true },
+            onRetrySync = onRetrySyncFastStorage,
+        )
 
         if (game.requiresVcRedist) {
             Surface(
@@ -699,6 +728,37 @@ fun GameDetailPanel(
         }
     }
 
+    if (showReleaseFastDialog && fastStorageState != null && fastStorageState.isReady) {
+        AlertDialog(
+            onDismissRequest = { showReleaseFastDialog = false },
+            title = { Text("释放《${group.title}》内部高速空间") },
+            text = {
+                Text(
+                    text = "释放前会先将内部变动存档回写至原外部目录，确认成功后删除内部副本（可释放 ${
+                        FastGameStorageManager.formatByteSizeZh(fastStorageState.totalBytes)
+                    }），原外部游戏文件不受影响。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showReleaseFastDialog = false
+                        onReleaseFastStorage()
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Text("回写并释放", maxLines = 1, softWrap = false)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReleaseFastDialog = false }) {
+                    Text("取消", maxLines = 1, softWrap = false)
+                }
+            },
+        )
+    }
+
     if (showDeleteDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
@@ -706,31 +766,51 @@ fun GameDetailPanel(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "当前作品包含 ${group.variants.size} 个启动项。移除仅清除书架记录，不会删除手机上的本地游戏文件。",
+                        text = buildString {
+                            if (group.variants.size > 1) {
+                                append("当前作品包含 ${group.variants.size} 个启动项。")
+                            }
+                            if (fastStorageState != null && fastStorageState.isReady) {
+                                append(
+                                    "该作品已占用 ${FastGameStorageManager.formatByteSizeZh(fastStorageState.totalBytes)} 内部高速空间，移除整部作品时会先回写变动存档并释放内部副本；原外部目录文件不会被删除。",
+                                )
+                            } else {
+                                append("移除仅清除书架记录，不会删除手机上的本地游戏文件。")
+                            }
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Button(
-                        onClick = {
-                            showDeleteDialog = false
-                            onDeleteVariant(game)
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text("仅移除当前启动项（${game.displayVariantTitle()}）", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (group.variants.size > 1) {
+                        Button(
+                            onClick = {
+                                showDeleteDialog = false
+                                onDeleteVariant(game)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("仅移除当前启动项（${game.displayVariantTitle()}）", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                     OutlinedButton(
                         onClick = {
                             showDeleteDialog = false
-                            onDeleteGroup(group)
+                            onDeleteGroup(group, isFastReady)
                         },
                         shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = "移除整部作品（共 ${group.variants.size} 项）",
+                            text = when {
+                                isFastReady && group.variants.size > 1 ->
+                                    "移除整部作品并回写释放内部空间"
+                                isFastReady ->
+                                    "移除作品并回写释放内部空间"
+                                else ->
+                                    "移除整部作品（共 ${group.variants.size} 项）"
+                            },
                             color = MaterialTheme.colorScheme.error,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -744,6 +824,274 @@ fun GameDetailPanel(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun FastStorageCard(
+    state: FastGameStorageState?,
+    isMaintenanceBusy: Boolean,
+    onImport: () -> Unit,
+    onCancelImport: () -> Unit,
+    onRequestRelease: () -> Unit,
+    onRetrySync: () -> Unit,
+) {
+    val phase = state?.phase ?: FastGameCopyPhase.NOT_IMPORTED
+    ElevatedCard(shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (phase == FastGameCopyPhase.READY) Icons.Rounded.Bolt else Icons.Rounded.Storage,
+                        contentDescription = null,
+                        tint = if (phase == FastGameCopyPhase.READY) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "高速存储",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val badgeText = when (phase) {
+                    FastGameCopyPhase.NOT_IMPORTED -> "外部存储"
+                    FastGameCopyPhase.COPYING -> "导入中 ${state?.progress?.percent ?: 0}%"
+                    FastGameCopyPhase.READY -> "内部高速"
+                    FastGameCopyPhase.SYNCING -> "同步存档"
+                    FastGameCopyPhase.RELEASING -> "释放中"
+                    FastGameCopyPhase.CORRUPT -> "清单异常"
+                }
+                if (phase == FastGameCopyPhase.READY) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else {
+                    InfoBadge(badgeText)
+                }
+            }
+
+            when (phase) {
+                FastGameCopyPhase.NOT_IMPORTED -> {
+                    Text(
+                        text = "复制到应用内部高速存储以消除外部读取卡顿；原外部目录保留作底本，退出自动回写存档。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = onImport,
+                        enabled = !isMaintenanceBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                    ) {
+                        Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导入内部高速空间", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                FastGameCopyPhase.COPYING -> {
+                    val progress = state?.progress
+                    if (progress != null && progress.totalBytes > 0L) {
+                        LinearProgressIndicator(
+                            progress = { (progress.percent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "${FastGameStorageManager.formatByteSizeZh(progress.copiedBytes)} / ${
+                                    FastGameStorageManager.formatByteSizeZh(progress.totalBytes)
+                                }",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = "${progress.copiedFiles}/${progress.totalFiles} 文件",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        if (progress.currentFileName.isNotBlank()) {
+                            Text(
+                                text = progress.currentFileName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onCancelImport,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 42.dp),
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("取消导入", maxLines = 1, softWrap = false)
+                    }
+                }
+
+                FastGameCopyPhase.SYNCING, FastGameCopyPhase.RELEASING -> {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                    )
+                    Text(
+                        text = if (phase == FastGameCopyPhase.SYNCING) {
+                            "正在将变动存档回写至原外部目录…"
+                        } else {
+                            "正在回写存档并释放内部空间…"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                FastGameCopyPhase.CORRUPT -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = state?.lastSyncErrorZh
+                                    ?: "检测到残留或清单损坏的内部高速副本；已自动回退外部目录运行，并保留内部文件防丢档，请先检查或导出存档。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+
+                FastGameCopyPhase.READY -> {
+                    val occupied = FastGameStorageManager.formatByteSizeZh(state?.totalBytes ?: 0L)
+                    val files = state?.fileCount ?: 0
+                    Text(
+                        text = "已占用 $occupied（$files 个文件），同目录多版本共享；退出时自动增量回写存档至原目录。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val syncErr = state?.lastSyncErrorZh
+                    if (!syncErr.isNullOrBlank()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = "上次存档回写失败：$syncErr",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                TextButton(
+                                    onClick = onRetrySync,
+                                    enabled = !isMaintenanceBusy,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.align(Alignment.End),
+                                ) {
+                                    Icon(Icons.Rounded.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("重试回写存档", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onRequestRelease,
+                        enabled = !isMaintenanceBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("释放内部空间", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
     }
 }
 

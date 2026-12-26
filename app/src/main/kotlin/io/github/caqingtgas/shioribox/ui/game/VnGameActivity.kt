@@ -96,6 +96,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -230,6 +231,13 @@ class VnGameActivity : ComponentActivity() {
                         val verbose = app.preferences.settings.value.verboseDiagnostics
                         val telemetryActive = app.preferences.telemetryConfig.value.isActive
                         val request = app.repository.buildLaunchRequest(game, verboseDiagnostics = verbose)
+                        val fastRootPath = runCatching {
+                            app.runtimeManager.getFastGamesDir().canonicalFile.path
+                        }.getOrNull()
+                        val launchedFromFastStorage = fastRootPath != null &&
+                            request.gameDir.canonicalPath.startsWith(fastRootPath + File.separator)
+                        val appRef = app
+                        val appCtx = applicationContext
                         sessionRegBaseline = if (telemetryActive) {
                             runCatching { app.telemetryCoordinator.captureRegistryBaseline() }.getOrNull()
                         } else {
@@ -269,6 +277,20 @@ class VnGameActivity : ComponentActivity() {
                                 runOnUiThread { launchBannerState.value = stage }
                             },
                             onFinished = { outcome ->
+                                if (launchedFromFastStorage) {
+                                    appRef.appIoScope.launch {
+                                        val syncResult = runCatching {
+                                            appRef.fastGameStorageManager.syncModifiedFilesBackToExternal(game.gameDirPath)
+                                        }.getOrElse { Result.failure(it) }
+                                        syncResult.onFailure { err ->
+                                            val notice = "《${game.title}》内部高速存档回写失败，已保留内部副本：${err.message ?: "请前往详情页重试或导出存档"}"
+                                            appRef.emitFastStorageNotice(notice)
+                                            withContext(Dispatchers.Main) {
+                                                Toast.makeText(appCtx, notice, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    }
+                                }
                                 runOnUiThread {
                                     activeSessionRef.set(null)
                                     view.attachSession(null)

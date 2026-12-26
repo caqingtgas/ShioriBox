@@ -134,6 +134,7 @@ private data class PreparedRuntimeLaunch(
     val reusedIdentity: WineProcessIdentity?,
     val windowsExePath: String,
     val box64NoDynarecHeader: String? = null,
+    val storageMode: String = "OTHER(Z:)",
 )
 
 class ShioriLaunchOrchestrator(
@@ -153,6 +154,7 @@ class ShioriLaunchOrchestrator(
         private const val MAINTENANCE_SESSION_ACTIVE = "当前有游戏正在运行，请先退出后再维护底座"
         private const val CLEANUP_NOT_CONFIRMED = "无法确认旧 Wine 进程和服务端锁已释放，未清理套接字或离线修改注册表"
         private const val CDROM_MARKER = ".shiori_virtual_cdrom_e"
+        private const val FAST_GAMES_DRIVE_MARKER = ".shiori_fast_games_f"
         internal const val MANAGED_DX9_OVERRIDES_MARKER = ".shiori_managed_dx9_overrides"
         private const val MAX_MANAGED_DX9_MARKER_BYTES = 16 * 1024L
         private const val MAX_UPSTREAM_CNC_DDRAW_INI_BYTES = 512 * 1024L
@@ -380,6 +382,59 @@ class ShioriLaunchOrchestrator(
                 }
             }
             patchDrive(true)
+        }
+
+        internal fun ensureFastGamesDriveLink(
+            prefixRoot: File,
+            winePrefix: File,
+            fastGamesDir: File,
+            symlinkCreator: (File, String) -> Unit = { linkFile, target ->
+                Files.deleteIfExists(linkFile.toPath())
+                Files.createSymbolicLink(linkFile.toPath(), File(target).toPath())
+            },
+            onExternalMapping: () -> Unit = {},
+        ): Boolean {
+            fastGamesDir.mkdirs()
+            val fastCanon = fastGamesDir.canonicalFile
+            require(fastCanon.isDirectory) { "内部高速目录无效：${fastGamesDir.absolutePath}" }
+            val dosdevices = File(winePrefix, "dosdevices")
+            ArchiveExtractor.createDirectoriesNoFollow(prefixRoot, dosdevices)
+            val linkFile = File(dosdevices, "f:")
+            val link = linkFile.toPath()
+            val marker = File(winePrefix, FAST_GAMES_DRIVE_MARKER)
+            val markerTarget = if (Files.isRegularFile(marker.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                marker.readText().takeIf { it.isNotEmpty() && File(it).isAbsolute }
+            } else null
+            val linkExists = Files.exists(link, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(link)
+            val linkTarget = if (Files.isSymbolicLink(link)) Files.readSymbolicLink(link).toString() else null
+
+            if (linkExists && Files.isSymbolicLink(link) && linkTarget == fastCanon.path) {
+                ArchiveExtractor.writeTextIfChangedNoFollow(prefixRoot, marker, fastCanon.path)
+                return true
+            }
+            val owned = markerTarget != null && (!linkExists || (Files.isSymbolicLink(link) && linkTarget == markerTarget))
+            if (linkExists && !owned) {
+                onExternalMapping()
+                return false
+            }
+
+            symlinkCreator(linkFile, fastCanon.path)
+            try {
+                ArchiveExtractor.writeTextIfChangedNoFollow(prefixRoot, marker, fastCanon.path)
+            } catch (err: Throwable) {
+                runCatching {
+                    Files.deleteIfExists(link)
+                    linkTarget?.let { symlinkCreator(linkFile, it) }
+                }
+                throw err
+            }
+            return true
+        }
+
+        internal fun storageModeLabelForDosPath(windowsDosPath: String): String = when {
+            windowsDosPath.startsWith("F:\\", ignoreCase = true) -> "FAST_INTERNAL(F:)"
+            windowsDosPath.startsWith("D:\\", ignoreCase = true) -> "EXTERNAL_FUSE(D:)"
+            else -> "OTHER(Z:)"
         }
 
         internal fun withMenuBuilderDisabled(overrides: String): String {
@@ -1255,11 +1310,24 @@ class ShioriLaunchOrchestrator(
         }
 
         /**
-         * Converts a canonical host file path into a Wine DOS path (`D:\...` when under Android
-         * external storage mapped to `dosdevices/d:`, otherwise `Z:\...`).
+         * Converts a canonical host file path into a Wine DOS path (`F:\...` when under internal
+         * fast storage mapped to `dosdevices/f:`, `D:\...` when under Android external storage
+         * mapped to `dosdevices/d:`, otherwise `Z:\...`).
          */
-        fun toWindowsDosPath(file: File, externalStorageRoot: File?): String {
+        fun toWindowsDosPath(
+            file: File,
+            externalStorageRoot: File?,
+            fastGamesRoot: File? = null,
+        ): String {
             val filePath = file.absolutePath
+            if (fastGamesRoot != null) {
+                val fastPath = fastGamesRoot.absolutePath.trimEnd('/')
+                if (filePath == fastPath) return "F:\\"
+                if (filePath.startsWith("$fastPath/")) {
+                    val rel = filePath.substring(fastPath.length + 1).replace('/', '\\')
+                    return "F:\\$rel"
+                }
+            }
             if (externalStorageRoot != null) {
                 val extPath = externalStorageRoot.absolutePath.trimEnd('/')
                 if (filePath == extPath) return "D:\\"
@@ -1892,7 +1960,20 @@ class ShioriLaunchOrchestrator(
         // Virtual desktop is driven via HKCU\Software\Wine\Explorer\Desktops so Wine spawns the
         // virtual desktop automatically while preserving the game's real exit code (never silently
         // failing inside `explorer.exe /desktop=... /storage/...` POSIX-path parsing!).
-        val windowsExePath = toWindowsDosPath(exeCanon, extStorage)
+        val fastGamesDir = runtimeManager.getFastGamesDir().apply { mkdirs() }.canonicalFile
+        val fastDriveMapped = runCatching {
+            ensureFastGamesDriveLink(prefixRoot, winePrefix, fastGamesDir) {
+                LauncherLogger.info(logsDir, "PrepareEnv", "保留外部 F: 映射，未覆盖 dosdevices/f:")
+            }
+        }.onFailure { err ->
+            LauncherLogger.error(logsDir, "PrepareEnv", "Failed to ensure dosdevices/f: symlink: ${err.message}", err)
+        }.getOrDefault(false)
+        val windowsExePath = toWindowsDosPath(
+            file = exeCanon,
+            externalStorageRoot = extStorage,
+            fastGamesRoot = fastGamesDir.takeIf { fastDriveMapped },
+        )
+        val storageMode = storageModeLabelForDosPath(windowsExePath)
         val cmd = mutableListOf<String>()
         if (!useArm64Ec) {
             cmd.add(box64Bin.absolutePath)
@@ -1910,7 +1991,7 @@ class ShioriLaunchOrchestrator(
         LauncherLogger.info(
             logsDir,
             "PrepareEnv",
-            "Prepared launch in ${System.currentTimeMillis() - t0}ms (renderer=$effectiveRenderer, useArm64Ec=$useArm64Ec, preset=${request.translatorPreset}, verbose=${request.verboseDiagnostics})",
+            "Prepared launch in ${System.currentTimeMillis() - t0}ms (renderer=$effectiveRenderer, useArm64Ec=$useArm64Ec, preset=${request.translatorPreset}, storage=$storageMode, verbose=${request.verboseDiagnostics})",
         )
 
         return PreparedRuntimeLaunch(
@@ -1928,6 +2009,7 @@ class ShioriLaunchOrchestrator(
             reusedIdentity = live.takeIf { warmHit },
             windowsExePath = windowsExePath,
             box64NoDynarecHeader = box64NoDynarecHeader,
+            storageMode = storageMode,
         )
     }
 
@@ -2367,6 +2449,7 @@ class ShioriLaunchOrchestrator(
                     writer.write("# ShioriBox Session $sessionId | ${request.gameTitle}\n")
                     writer.write("# Command=${plan.command.joinToString(" ")}\n")
                     writer.write("# WorkDir=${plan.workingDir.absolutePath}\n")
+                    writer.write("# StorageMode=${prepared.storageMode}\n")
                     writer.write("# Locale=${plan.effectiveLocale.unixLocale} Overrides=${plan.wineDllOverrides}\n")
                     writer.write("$healthLine\n")
                     prepared.box64NoDynarecHeader?.let { writer.write("$it\n") }
@@ -2828,6 +2911,9 @@ class ShioriLaunchOrchestrator(
             }
         }
     }
+
+    /** Returns whether a game session is currently running or winding down. */
+    fun isSessionActive(): Boolean = synchronized(sessionStateLock) { sessionActive }
 
     /** Releases an idle warm container. An in-flight session performs the reset as it exits. */
     fun shutdownWarmWineServer(reason: String = "MANUAL_RESET"): WarmServerResetResult {
