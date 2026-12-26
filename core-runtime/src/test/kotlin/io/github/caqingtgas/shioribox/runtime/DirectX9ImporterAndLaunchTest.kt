@@ -708,42 +708,6 @@ class DirectX9ImporterAndLaunchTest {
         }
     }
 
-    private suspend fun withLocalHttpServer(
-        contentLength: Long,
-        writeBody: (OutputStream) -> Unit,
-        block: suspend (Int) -> Unit,
-    ) {
-        val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
-        val worker = thread(isDaemon = true, name = "dx9-test-http") {
-            while (!server.isClosed) {
-                val client = runCatching { server.accept() }.getOrNull() ?: break
-                runCatching {
-                    client.use { sock ->
-                        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.US_ASCII))
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (line.isEmpty()) break
-                        }
-                        val out = sock.getOutputStream()
-                        val headers = "HTTP/1.1 200 OK\r\n" +
-                            "Content-Type: application/octet-stream\r\n" +
-                            "Content-Length: $contentLength\r\n" +
-                            "Connection: close\r\n\r\n"
-                        out.write(headers.toByteArray(Charsets.US_ASCII))
-                        out.flush()
-                        writeBody(out)
-                    }
-                }
-            }
-        }
-        try {
-            block(server.localPort)
-        } finally {
-            runCatching { server.close() }
-            worker.join(1_000)
-        }
-    }
-
     @Test
     fun unifiedLocalImportRoutesDx9FilesMarksCustomAndShioriPackRejectsDirectX9() {
         val filesDir = temp.newFolder("files_local_dx9")
@@ -914,5 +878,41 @@ class DirectX9ImporterAndLaunchTest {
         buf.putInt(secOffset + 16, 0x200) // SizeOfRawData
         buf.putInt(secOffset + 20, 0x200) // PointerToRawData
         return bytes
+    }
+}
+
+internal suspend fun withLocalHttpServer(
+    contentLength: Long,
+    writeBody: (OutputStream) -> Unit,
+    block: suspend (Int) -> Unit,
+) {
+    val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
+    val worker = thread(isDaemon = true, name = "runtime-test-http") {
+        while (!server.isClosed) {
+            val client = runCatching { server.accept() }.getOrNull() ?: break
+            runCatching {
+                client.use { sock ->
+                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.US_ASCII))
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val out = sock.getOutputStream()
+                    val headers = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: application/octet-stream\r\n" +
+                        "Content-Length: $contentLength\r\n" +
+                        "Connection: close\r\n\r\n"
+                    out.write(headers.toByteArray(Charsets.US_ASCII))
+                    out.flush()
+                    writeBody(out)
+                }
+            }
+        }
+    }
+    try {
+        block(server.localPort)
+    } finally {
+        runCatching { server.close() }
+        worker.join(1_000)
     }
 }

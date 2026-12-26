@@ -36,7 +36,11 @@ data class RuntimeInstallStatus(
     val openSourceFontsReady: Boolean = notoFontInstalled,
     val installedFontIds: Set<String> = emptySet(),
     val lavRegisteredArchs: Set<String> = emptySet(),
-)
+    val outdatedIds: Set<String> = emptySet(),
+) {
+    fun useArm64EcFor(requested: WineRuntimeMode): Boolean =
+        if (hasArm64EcStack == hasWow64Stack) requested == WineRuntimeMode.ARM64EC_FEX else hasArm64EcStack
+}
 
 data class DirectX9ImportSummary(
     val importedDllNames: List<String>,

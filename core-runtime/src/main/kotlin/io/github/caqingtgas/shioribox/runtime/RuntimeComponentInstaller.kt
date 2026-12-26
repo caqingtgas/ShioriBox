@@ -90,7 +90,7 @@ internal class RuntimeComponentInstaller(
 
             onProgress(RuntimeProgress(spec.id, "正在校验并部署 ${spec.displayNameZh}…", 80))
             val allSlotsVerifiedOfficial = deployArtifactForSpec(spec, partFile, onProgress)
-            files.recordInstalled(spec.id, spec.version, verifiedOfficial = allSlotsVerifiedOfficial)
+            files.recordInstalled(spec.id, spec.version, verifiedOfficial = allSlotsVerifiedOfficial, sha256 = expectedSha)
             onProgress(RuntimeProgress(spec.id, "${spec.displayNameZh} 已就绪", 100))
         } finally {
             partFile.delete()
@@ -170,7 +170,7 @@ internal class RuntimeComponentInstaller(
                 directX.ensurePrefixDirsForDx9Import()
                 val (summary, slots) = directX.importUserDirectX9FileDetailed(tmpFile, name, onProgress)
                 val verified = digest.equals(spec.expectedSha256, true) && directX.allSlotsVerified(slots)
-                files.recordInstalled(spec.id, if (verified) spec.version else "local-custom", verified)
+                files.recordInstalled(spec.id, if (verified) spec.version else "local-custom", verified, digest)
                 val origin = if (verified) "官方校验通过" else "本地自定义"
                 return "DirectX 9.0c 兼容组件 (${summary.importedDllNames.size} 种组件 / ${summary.installedFileCount} 个文件 · $origin)"
             }
@@ -181,7 +181,7 @@ internal class RuntimeComponentInstaller(
         if (name == RuntimeCatalog.CLEAN_IMAGEFS_FILENAME) require(verified) { "洁净镜像 SHA-256 校验失败" }
         val format = if (lower.endsWith(".zip")) "zip" else spec.archiveFormat
         deployArtifactForSpec(spec.copy(archiveFormat = format), tmpFile, onProgress)
-        files.recordInstalled(id, if (verified) spec.version else "local-custom", verified)
+        files.recordInstalled(id, if (verified) spec.version else "local-custom", verified, digest)
         onProgress(RuntimeProgress(id, "${spec.displayNameZh} 已就绪", 100))
         return "${spec.displayNameZh} ($name · ${if (verified) "官方校验通过" else "本地自定义包"})"
     }
@@ -397,14 +397,30 @@ internal class RuntimeComponentInstaller(
                 )
                 require(File(staging, "usr/lib").isRealDirectory()) { "Bionic imagefs 校验失败：缺少 usr/lib 目录" }
                 // Restore the entire overlay, including AdrenoTools hooks, after replacing the base.
+                val state = files.readState()
                 for (id in listOf("vulkan-wrapper", "mesa-zink-gl")) {
                     val source = File(files.runtimes, "graphics/$id")
                     if (source.isRealDirectory()) overlayGraphics(source, staging)
+                    else if (state.isCustom(id)) preserveLegacyGraphics(id, staging)
                 }
             },
             validate = { staging -> ArchiveExtractor.verifyAllSymlinksStayInsideRoot(staging.toPath()) },
         )
         prefixes.writeDynamicVulkanWrapperIcd(files.getImageFsRoot())
+    }
+
+    // v0.3.3 unpacked custom graphics libraries directly into imagefs, without a separate overlay.
+    private fun preserveLegacyGraphics(id: String, staging: File) {
+        val names = if (id == "vulkan-wrapper") {
+            listOf("libvulkan_wrapper.so", "libadrenotools.so", "libmain_hook.so", "libhook_impl.so",
+                "libfile_redirect_hook.so", "libgsl_alloc_hook.so")
+        } else listOf("libGL.so.1.5.0", "libglapi.so.0.0.0")
+        for (name in names) {
+            val path = "usr/lib/$name"
+            val source = File(files.getImageFsRoot(), path)
+            ArchiveExtractor.assertNoSymlinkAncestors(files.filesRootDir, source)
+            if (source.isRegular()) ArchiveExtractor.safeCopyFileNoFollow(source, staging, File(staging, path))
+        }
     }
 
     private fun deployWineArchive(archive: File, isArm64Ec: Boolean) {
@@ -573,10 +589,10 @@ internal class RuntimeComponentInstaller(
                 }
             }
             entries.sortedBy { if (it.first.type == RuntimeComponentType.IMAGEFS) 0 else 1 }
-                .forEachIndexed { index, (spec, file) ->
+                .forEachIndexed { index, (spec, file, digest) ->
                     onProgress(RuntimeProgress(spec.id, "安装 ${file.name}…", 50 + index * 45 / entries.size))
                     deployArtifactForSpec(spec, file, onProgress)
-                    files.recordInstalled(spec.id, spec.version, verifiedOfficial = true)
+                    files.recordInstalled(spec.id, spec.version, verifiedOfficial = true, sha256 = digest)
                 }
         } finally {
             ArchiveExtractor.deleteRecursivelyNoFollow(staging)

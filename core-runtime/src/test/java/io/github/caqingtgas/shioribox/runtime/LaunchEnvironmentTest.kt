@@ -137,6 +137,7 @@ class LaunchEnvironmentTest {
 
     @Test
     fun dxvkStatusAndRendererRequireAnActual32BitD3d9() {
+        files.seedManagedPins(setOf("dxvk-1.11.1-sarek"))
         val base = File(manager.getComponentsDir(), "dxvk/dxvk-1.11.1-sarek")
         for (arch in listOf("syswow64", "system32")) {
             for (dll in listOf("d3d11.dll", "dxgi.dll")) File(base, "$arch/$dll").writeFixture()

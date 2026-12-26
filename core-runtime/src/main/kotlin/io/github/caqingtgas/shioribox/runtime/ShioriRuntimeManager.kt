@@ -108,10 +108,20 @@ class ShioriRuntimeManager private constructor(
         for (id in listOf("dxvk-1.11.1-sarek", "dxvk-2.4.1")) {
             if (RendererDeployment.isDxvkReady(File(getComponentsDir(), "dxvk/$id"))) installed += id
         }
+        val unverified = installed.filterTo(linkedSetOf(), state::isCustom)
+        val outdated = RuntimeCatalog.effectiveComponents()
+            .filter { it.id in installed && it.id !in unverified && !state.matchesPin(it) }
+            .mapTo(linkedSetOf()) { it.id }
+        installed.removeAll(outdated)
+
+        // DirectX 9 consists of user-selected DLL slots, not a managed runtime archive.
         val dx9 = listUserDirectX9InstalledFiles()
-        if (dx9.isNotEmpty()) installed += DIRECTX9_COMPONENT_ID
-        val unverified = state.unverifiedCustomIds.intersect(installed).toMutableSet()
-        if (dx9.isNotEmpty() && DIRECTX9_COMPONENT_ID !in state.installedVersions) unverified += DIRECTX9_COMPONENT_ID
+        if (dx9.isNotEmpty()) {
+            installed += DIRECTX9_COMPONENT_ID
+            if (state.isCustom(DIRECTX9_COMPONENT_ID) || DIRECTX9_COMPONENT_ID !in state.installedVersions) {
+                unverified += DIRECTX9_COMPONENT_ID
+            }
+        }
         val armStack = installed.containsAll(RuntimeCatalog.ARM64EC_STACK_IDS)
         val wowStack = installed.containsAll(RuntimeCatalog.WOW64_STACK_IDS)
         val missing = (RuntimeCatalog.REQUIRED_BASE_IDS - installed).toMutableList()
@@ -128,10 +138,10 @@ class ShioriRuntimeManager private constructor(
             imageFsVersion = state.installedVersions["bionic-imagefs"],
             wineBinaryPath = if (arm || wow) File(getWineRoot(selectedWine), "bin/wine").absolutePath else null,
             box64BinaryPath = files.box64.takeIf { it.isRegular() }?.absolutePath,
-            notoFontInstalled = "noto-sans-cjk" in fontIds,
+            notoFontInstalled = "noto-sans-cjk" in installed,
             lavFiltersInstalled = "lavfilters-0.79.2-x86" in installed,
             prefixInitialized = templates.isNotEmpty(),
-            arm64EcInstalled = arm,
+            arm64EcInstalled = "proton-wine-11.0-7-arm64ec" in installed,
             cncDdrawInstalled = "cnc-ddraw" in installed,
             dxvkSarekInstalled = "dxvk-1.11.1-sarek" in installed,
             dxvkModernInstalled = "dxvk-2.4.1" in installed,
@@ -140,11 +150,12 @@ class ShioriRuntimeManager private constructor(
             userDirectX9FileCount = dx9.size,
             hasArm64EcStack = armStack,
             hasWow64Stack = wowStack,
-            turnipInstalled = driver != null,
-            turnipLibraryName = driver?.libraryName,
-            openSourceFontsReady = fontIds.containsAll(CjkProfileGenerator.OPEN_SOURCE_FONT_FILES.keys),
-            installedFontIds = fontIds,
+            turnipInstalled = "turnip" in installed,
+            turnipLibraryName = driver?.libraryName?.takeIf { "turnip" in installed },
+            openSourceFontsReady = installed.containsAll(CjkProfileGenerator.OPEN_SOURCE_FONT_FILES.keys),
+            installedFontIds = fontIds.intersect(installed),
             lavRegisteredArchs = templates.filter { it.lavRegistered }.mapTo(linkedSetOf()) { it.arch },
+            outdatedIds = outdated,
         )
     }
 

@@ -12,6 +12,19 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
+internal fun RuntimeInstallState.seedManagedPins(ids: Set<String>) {
+    for (spec in RuntimeCatalog.effectiveComponents().filter { it.id in ids }) {
+        recordInstalled(spec.id, spec.version, verifiedOfficial = true, sha256 = spec.expectedSha256)
+    }
+}
+
+internal fun RuntimeInstallState.seedBase() {
+    for (lib in listOf("libvulkan_wrapper.so", "libGL.so.1.5.0")) File(getImageFsRoot(), "usr/lib/$lib").writeFixture()
+    for (name in CjkProfileGenerator.OPEN_SOURCE_FONT_FILES.values) File(fonts, name).writeFixture()
+    for (name in RuntimeInstallState.LAV_FILTERS) File(lav, name).writeFixture()
+    seedManagedPins(RuntimeCatalog.REQUIRED_BASE_IDS)
+}
+
 internal fun RuntimeInstallState.seedStack(arm: Boolean) {
     val wine = getWineRoot(arm)
     val native = if (arm) "aarch64-windows" else "x86_64-windows"
@@ -35,6 +48,7 @@ internal fun RuntimeInstallState.seedStack(arm: Boolean) {
         ".wine/drive_c/users/xuser/Documents/slot.dat" to "original",
         ".wine/dosdevices/z:" to "invalid upstream link",
     ))
+    seedManagedPins(if (arm) RuntimeCatalog.ARM64EC_STACK_IDS else RuntimeCatalog.WOW64_STACK_IDS)
 }
 
 class WinePrefixManagerTest {
@@ -44,10 +58,7 @@ class WinePrefixManagerTest {
 
     @Test
     fun baseAndEitherCompleteStackCanLaunchWithoutCreatingOtherStack() {
-        val image = manager.getImageFsRoot()
-        for (lib in listOf("libvulkan_wrapper.so", "libGL.so.1.5.0")) File(image, "usr/lib/$lib").writeFixture()
-        for (name in CjkProfileGenerator.OPEN_SOURCE_FONT_FILES.values) File(files.fonts, name).writeFixture()
-        for (name in RuntimeInstallState.LAV_FILTERS) File(files.lav, name).writeFixture()
+        files.seedBase()
         assertEquals(RuntimeCatalog.REQUIRED_BASE_IDS, manager.getStatus().installedIds)
         assertFalse(manager.getStatus().isReadyToLaunch)
         files.seedStack(true)

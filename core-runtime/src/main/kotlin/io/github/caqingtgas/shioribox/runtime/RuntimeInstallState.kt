@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
+import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
+import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -26,7 +28,19 @@ internal object PrefixGeneration {
 internal data class InstalledRuntimeState(
     val installedVersions: Map<String, String> = emptyMap(),
     val unverifiedCustomIds: Set<String> = emptySet(),
-)
+    // Older installations only recorded the version. Never infer the archive digest from it.
+    val installedSha256: Map<String, String> = emptyMap(),
+) {
+    fun isCustom(id: String) = id in unverifiedCustomIds || installedVersions[id] == "local-custom"
+
+    fun matchesPin(spec: RuntimeComponentSpec): Boolean {
+        if (installedVersions[spec.id] != spec.version) return false
+        val digest = installedSha256[spec.id] ?: return false
+        return digest.equals(spec.expectedSha256, ignoreCase = true) ||
+            (spec.id == "bionic-imagefs" &&
+                RuntimeCatalog.matchesOfflineDigest(spec, RuntimeCatalog.CLEAN_IMAGEFS_FILENAME, digest))
+    }
+}
 
 @Serializable
 internal data class TurnipMetadata(val libraryName: String, val minApi: Int)
@@ -182,7 +196,7 @@ internal class RuntimeInstallState(
             .getOrDefault(InstalledRuntimeState())
     }
 
-    fun recordInstalled(id: String, version: String, verifiedOfficial: Boolean) {
+    fun recordInstalled(id: String, version: String, verifiedOfficial: Boolean, sha256: String? = null) {
         val current = readState()
         val updatedUnverified = if (verifiedOfficial) {
             current.unverifiedCustomIds - id
@@ -192,6 +206,9 @@ internal class RuntimeInstallState(
         val updated = current.copy(
             installedVersions = current.installedVersions + (id to version),
             unverifiedCustomIds = updatedUnverified,
+            installedSha256 = if (verifiedOfficial && sha256 != null) {
+                current.installedSha256 + (id to sha256)
+            } else current.installedSha256 - id,
         )
         ArchiveExtractor.safeWriteTextNoFollow(
             rootDir = filesRootDir,
@@ -202,10 +219,11 @@ internal class RuntimeInstallState(
 
     fun clearInstalledRecord(id: String) {
         val current = readState()
-        if (id !in current.installedVersions && id !in current.unverifiedCustomIds) return
+        if (id !in current.installedVersions && id !in current.unverifiedCustomIds && id !in current.installedSha256) return
         val updated = current.copy(
             installedVersions = current.installedVersions - id,
             unverifiedCustomIds = current.unverifiedCustomIds - id,
+            installedSha256 = current.installedSha256 - id,
         )
         ArchiveExtractor.safeWriteTextNoFollow(
             rootDir = filesRootDir,

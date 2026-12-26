@@ -2,7 +2,6 @@ package io.github.caqingtgas.shioribox.data
 
 import android.os.Build
 import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
-import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManager
 import io.github.caqingtgas.shioribox.core.saves.SaveArchiveManifest
 import io.github.caqingtgas.shioribox.core.saves.SaveLocationSummary
@@ -27,9 +26,7 @@ internal fun ShioriRuntimeManager.prefixFor(
     game: GameEntryEntity,
     status: RuntimeInstallStatus = getStatus(),
 ): File {
-    val preferArm = game.parsedWineRuntime() == WineRuntimeMode.ARM64EC_FEX
-    val useArm64Ec = if (status.hasArm64EcStack == status.hasWow64Stack) preferArm else status.hasArm64EcStack
-    return getPrefixDir(game.workKey(), useArm64Ec)
+    return getPrefixDir(game.workKey(), status.useArm64EcFor(game.parsedWineRuntime()))
 }
 
 internal fun GameEntryEntity.webConfig(filesDir: File, gameDir: File, probe: WebGameProbeResult) =

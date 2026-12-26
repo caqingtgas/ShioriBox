@@ -8,7 +8,6 @@ import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
 import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
-import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.rules.HotfixLaunchEnvPolicy
 import io.github.caqingtgas.shioribox.runtime.WineSessionResources.Companion.CLEANUP_NOT_CONFIRMED
 import io.github.caqingtgas.shioribox.runtime.WineSessionResources.Companion.MAINTENANCE_IN_PROGRESS
@@ -63,11 +62,12 @@ class ShioriLaunchOrchestrator(
         }
     }
 
-    internal fun resolveWineContainer(request: VnLaunchRequest): WineContainer {
+    internal fun resolveWineContainer(
+        request: VnLaunchRequest,
+        status: RuntimeInstallStatus = runtimeManager.getStatus(),
+    ): WineContainer {
         val files = runtimeManager.files
-        val armReady = files.hasWine(true) && files.findFexCoreDlls() != null
-        val wowReady = files.hasWine(false) && files.box64.isRegular()
-        val arm = armReady && (request.wineRuntime == WineRuntimeMode.ARM64EC_FEX || !wowReady)
+        val arm = status.useArm64EcFor(request.wineRuntime)
         val home = runtimeManager.getPrefixDir(runtimeManager.resolveWorkKey(request), arm)
         return WineContainer(arm, files.getWineRoot(arm), files.getImageFsRoot(), home)
     }
@@ -80,13 +80,17 @@ class ShioriLaunchOrchestrator(
         onStage: (String) -> Unit = {},
     ): ActiveVnSession {
         val logsDir = runtimeManager.getLogsDir()
-        val container = resolveWineContainer(request)
-        val resources = WineSessionResources(runtimeManager, request, container, surfaceHost)
         acquireSessionSlotOrThrow(logsDir, onStage)
-        try {
+        val resources = try {
             onStage("校验运行环境…")
             val status = runtimeManager.getStatus()
             require(status.isReadyToLaunch) { "运行环境尚未就绪（缺少：${status.missingRequiredIds.joinToString(", ")}）" }
+            WineSessionResources(runtimeManager, request, resolveWineContainer(request, status), surfaceHost)
+        } catch (error: Throwable) {
+            releaseSessionSlot()
+            throw error
+        }
+        try {
             val prepareStarted = System.nanoTime()
             val prepared = prepareSession(resources, onStage)
             val prepareMs = msSince(prepareStarted)

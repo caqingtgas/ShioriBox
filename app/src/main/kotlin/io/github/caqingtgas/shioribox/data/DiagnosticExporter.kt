@@ -269,6 +269,7 @@ internal class DiagnosticExporter(
         appendLine("=== Runtime Status ===")
         appendLine("ready=${status.isReadyToLaunch} prefixInit=${status.prefixInitialized} installed=${status.installedIds.sorted()}")
         appendLine("missing=${status.missingRequiredIds} wine=${status.wineBinaryPath} box64=${status.box64BinaryPath}")
+        appendLine("outdated=${status.outdatedIds.sorted()} custom=${status.unverifiedCustomIds.sorted()}")
         appendLine(
             formatHotfixRulesStatusLine(
                 activeVersion = HotfixRulesHolder.current()?.rulesVersion,
