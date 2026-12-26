@@ -98,7 +98,7 @@ internal class WineProcessScope(
     private val prefixPaths = container.winePrefix.pathSpellings()
     private val runtimePaths = container.imageFsRoot.pathSpellings() + container.wineRoot.pathSpellings()
     private val trustedSystemPaths = listOf("c:\\windows\\system32\\", "c:\\windows\\syswow64\\")
-    private val headless = setOf("services.exe", "winedevice.exe", "rpcss.exe", "plugplay.exe", "mountmgr.exe", "nsi.exe")
+    private val headless = setOf("services.exe", "winedevice.exe", "rpcss.exe", "plugplay.exe", "mountmgr.exe", "nsi.exe", "svchost.exe")
     private val sessionHelpers = headless + setOf("explorer.exe", "wineboot.exe", "start.exe", "wineconsole.exe")
     private val servers = setOf("wineserver", "wineserver32", "wineserver64")
     private val loaders = setOf("box64", "wine", "wine64", "wine-preloader", "wine64-preloader")
@@ -332,6 +332,7 @@ internal class WineProcessScope(
         maxThreadsPerProcess: Int = 64,
         sampleDeltaMs: Long = 100L,
         onDeltaWait: (Long) -> Unit = Thread::sleep,
+        onBurstWait: (Long) -> Unit = Thread::sleep,
     ): String {
         val observed = snapshot().processes
             .sortedWith(
@@ -465,15 +466,23 @@ internal class WineProcessScope(
         val deltaBlock = runCatching {
             val preIoByTarget = hotTargets.map { it to readProcIo(it.procDir) }
             onDeltaWait(deltaMs)
-            val lines = ArrayList<String>(hotTargets.size * 3)
+            // Pass 1: capture endpoint stat + IO + FDs for ALL targets right at deltaMs so
+            // target 1's 20ms syscall burst never skews target 2's HotDelta/HotIo window.
+            data class CapturedTarget(
+                val hot: HotTarget,
+                val lines: MutableList<String>,
+                val captureSyscallBurst: Boolean,
+            )
+            val captured = ArrayList<CapturedTarget>(preIoByTarget.size)
             for ((hot, io0) in preIoByTarget) {
                 runCatching {
+                    val targetLines = ArrayList<String>(4)
                     val (state2, u2s, s2s) = parseThreadStat(File(hot.tidDir, "stat").readText())
                     val dU = (u2s.toLongOrNull() ?: hot.u0) - hot.u0
                     val dS = (s2s.toLongOrNull() ?: hot.s0) - hot.s0
                     val w2 = runCatching { File(hot.tidDir, "wchan").readText().trim().ifBlank { "-" } }.getOrDefault("?")
                     val detail2 = buildHotThreadDetail(hot.tidDir, hot.maps)
-                    lines.add("HotDelta(${deltaMs}ms) pid=${hot.pid} tid=${hot.tid} state=$state2 dU=+$dU dS=+$dS wchan=$w2${detail2.formatted}")
+                    targetLines.add("HotDelta(${deltaMs}ms) pid=${hot.pid} tid=${hot.tid} state=$state2 dU=+$dU dS=+$dS wchan=$w2${detail2.formatted}")
                     val vcs2 = detail2.vcs
                     val nvcs2 = detail2.nvcs
                     val deltaCs = if (hot.vcs0 != null && vcs2 != null) {
@@ -489,13 +498,32 @@ internal class WineProcessScope(
                         val hotIoLine = if (io0.rchar != null && io0.syscr != null && io1.rchar != null && io1.syscr != null) {
                             val dRchar = (io1.rchar - io0.rchar).coerceAtLeast(0L)
                             val dSyscr = (io1.syscr - io0.syscr).coerceAtLeast(0L)
-                            "HotIo(${deltaMs}ms) pid=${hot.pid} dCs=$csLabel dRchar=+$dRchar dSyscr=+$dSyscr rchar=${io1.rchar} syscr=${io1.syscr}"
+                            val writeSuffix = if (io0.wchar != null && io0.syscw != null && io1.wchar != null && io1.syscw != null) {
+                                val dWchar = (io1.wchar - io0.wchar).coerceAtLeast(0L)
+                                val dSyscw = (io1.syscw - io0.syscw).coerceAtLeast(0L)
+                                " dWchar=+$dWchar dSyscw=+$dSyscw wchar=${io1.wchar} syscw=${io1.syscw}"
+                            } else {
+                                ""
+                            }
+                            "HotIo(${deltaMs}ms) pid=${hot.pid} dCs=$csLabel dRchar=+$dRchar dSyscr=+$dSyscr rchar=${io1.rchar} syscr=${io1.syscr}$writeSuffix"
                         } else {
                             "HotIo(${deltaMs}ms) pid=${hot.pid} dCs=$csLabel ioErr=${io1.error ?: io0.error ?: "unavailable"}"
                         }
-                        lines.add(hotIoLine)
-                        lines.add("HotFds pid=${hot.pid} ${summarizeActiveStorageFds(hot.procDir)}")
+                        targetLines.add(hotIoLine)
+                        targetLines.add("HotFds pid=${hot.pid} ${summarizeActiveStorageFds(hot.procDir)}")
                     }
+                    captured.add(CapturedTarget(hot, targetLines, shouldCaptureIo))
+                }
+            }
+            // Pass 2: run bounded 10x2ms syscall bursts after all endpoint deltas have been recorded.
+            val lines = ArrayList<String>(captured.size * 4)
+            for (item in captured) {
+                lines.addAll(item.lines)
+                if (item.captureSyscallBurst) {
+                    lines.add(
+                        "HotSyscalls(${HOT_SYSCALL_BURST_SAMPLES}x${HOT_SYSCALL_BURST_INTERVAL_MS}ms) " +
+                            "pid=${item.hot.pid} tid=${item.hot.tid} ${sampleHotSyscallBurst(item.hot.tidDir, onBurstWait)}",
+                    )
                 }
             }
             lines.joinToString("\n")
@@ -513,6 +541,41 @@ internal class WineProcessScope(
         parseProcIo(File(procDir, "io").readText())
     } catch (t: Throwable) {
         ProcIoStats(error = formatProcReadError(t))
+    }
+
+    internal fun sampleHotSyscallBurst(
+        tidDir: File,
+        onBurstWait: (Long) -> Unit = Thread::sleep,
+    ): String {
+        val counts = LinkedHashMap<String, Int>()
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(HOT_SYSCALL_BURST_MAX_MS)
+        var samplesTaken = 0
+        for (i in 0 until HOT_SYSCALL_BURST_SAMPLES) {
+            if (i > 0) {
+                if (System.nanoTime() >= deadlineNs) break
+                onBurstWait(HOT_SYSCALL_BURST_INTERVAL_MS)
+            }
+            val sysTag = try {
+                val raw = File(tidDir, "syscall").readText().trim()
+                val nr = raw.split(WHITESPACE, limit = 2).firstOrNull().orEmpty()
+                if (nr.isEmpty()) "empty" else nr
+            } catch (t: Throwable) {
+                "err(${formatProcReadError(t)})"
+            }
+            val wchan = try {
+                File(tidDir, "wchan").readText().trim().ifBlank { "-" }
+            } catch (t: Throwable) {
+                "err(${formatProcReadError(t)})"
+            }
+            val bucket = "sys=$sysTag($wchan)"
+            counts[bucket] = (counts[bucket] ?: 0) + 1
+            samplesTaken++
+        }
+        val summary = counts.entries
+            .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
+            .take(8)
+            .joinToString(", ") { "${it.key}x${it.value}" }
+        return "n=$samplesTaken [$summary]"
     }
 
     internal fun summarizeActiveStorageFds(procDir: File): String {
@@ -838,6 +901,9 @@ internal class WineProcessScope(
     internal companion object {
         private const val KILL_OUTPUT_CHARS = 512
         internal const val HOT_CS_DELTA_THRESHOLD = 150L
+        internal const val HOT_SYSCALL_BURST_SAMPLES = 10
+        internal const val HOT_SYSCALL_BURST_INTERVAL_MS = 2L
+        private const val HOT_SYSCALL_BURST_MAX_MS = 150L
         private val IDLE_SERVER_WCHANS = setOf("do_epoll_wait", "ep_poll", "poll_schedule_timeout", "-", "?")
         private const val MAX_FD_SCAN_ENTRIES = 512
         private const val MAX_REPORTED_STORAGE_FDS = 8
@@ -888,20 +954,26 @@ internal class WineProcessScope(
 internal data class ProcIoStats(
     val rchar: Long? = null,
     val syscr: Long? = null,
+    val wchar: Long? = null,
+    val syscw: Long? = null,
     val error: String? = null,
 )
 
 internal fun parseProcIo(raw: String): ProcIoStats {
     var rchar: Long? = null
     var syscr: Long? = null
+    var wchar: Long? = null
+    var syscw: Long? = null
     for (line in raw.lineSequence()) {
         when {
             line.startsWith("rchar:") -> rchar = line.substringAfter(':').trim().toLongOrNull()
             line.startsWith("syscr:") -> syscr = line.substringAfter(':').trim().toLongOrNull()
+            line.startsWith("wchar:") -> wchar = line.substringAfter(':').trim().toLongOrNull()
+            line.startsWith("syscw:") -> syscw = line.substringAfter(':').trim().toLongOrNull()
         }
     }
     val error = if (rchar == null || syscr == null) "missing_fields" else null
-    return ProcIoStats(rchar = rchar, syscr = syscr, error = error)
+    return ProcIoStats(rchar = rchar, syscr = syscr, wchar = wchar, syscw = syscw, error = error)
 }
 
 internal fun formatProcReadError(t: Throwable): String {

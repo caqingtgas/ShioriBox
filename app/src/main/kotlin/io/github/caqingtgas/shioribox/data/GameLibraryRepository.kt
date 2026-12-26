@@ -70,6 +70,7 @@ class GameLibraryRepository(
     private val pendingAutoFit = ConcurrentHashMap<String, Boolean>()
     private val virtualDesktopMutex = Mutex()
     private val rendererMigrationMutex = Mutex()
+    private val wineRuntimeMigrationMutex = Mutex()
     private val legacyMigrationLock = Any()
 
     fun observeGames(): Flow<List<GameEntryEntity>> = gameDao.observeAll()
@@ -244,6 +245,7 @@ class GameLibraryRepository(
     suspend fun refreshLegacyEntriesOnStartup() = withContext(Dispatchers.IO) {
         val all = runCatching { gameDao.listAll() }.getOrDefault(emptyList())
         val gpuRenderer = runtimeManager.getGpuRendererString()
+        val arm64EcReady = runtimeManager.getStatus().arm64EcInstalled && runtimeManager.findFexCoreDlls() != null
         for (entry in all) {
             val canonDir = runCatching { File(entry.gameDirPath).canonicalFile }.getOrNull() ?: continue
             val canonExe = runCatching { File(canonDir, entry.executableName).canonicalFile }.getOrNull() ?: continue
@@ -405,6 +407,42 @@ class GameLibraryRepository(
                     }
                 }
             }
+
+            if (arm64EcReady) {
+                wineRuntimeMigrationMutex.withLock {
+                    val latestRuntime = runCatching { gameDao.getById(entry.id)?.wineRuntimeMode }.getOrNull()
+                        ?: entry.wineRuntimeMode
+                    val migratedIds = readCrossProcLauncherArm64EcBackfilledIds()
+                    val isRegHelper = GameDirectoryScanner.isRegistryHelper(canonExe)
+                    if (!isRegHelper &&
+                        latestRuntime.equals(WineRuntimeMode.WOW64_BOX64.name, ignoreCase = true) &&
+                        entry.id !in migratedIds
+                    ) {
+                        val peForRuntime = inspectedPe ?: PeInspector.inspect(canonExe).also { inspectedPe = it }
+                        val isCrossProcLauncher = GameDirectoryScanner.isCrossProcessLauncher(
+                            executableFile = canonExe,
+                            gameDir = canonDir,
+                            pe = peForRuntime,
+                        )
+                        val targetRuntime = resolveCrossProcessLauncherArm64EcBackfillTarget(
+                            currentWineRuntime = latestRuntime,
+                            isCrossProcessLauncher = isCrossProcLauncher,
+                            isRegistryHelper = false,
+                            arm64EcReady = true,
+                            alreadyMigratedIds = migratedIds,
+                            entryId = entry.id,
+                        )
+                        if (targetRuntime != null) {
+                            val updated = runCatching {
+                                gameDao.updateWineRuntime(entry.id, targetRuntime.name)
+                            }.isSuccess
+                            if (updated) {
+                                markCrossProcLauncherArm64EcBackfilled(entry.id)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -432,6 +470,12 @@ class GameLibraryRepository(
     private fun readD3d9SarekBackfilledIds(): Set<String> = readMigrationIdSet(KEY_D3D9_SAREK_BACKFILLED_IDS)
 
     private fun markD3d9SarekBackfilled(gameId: String) = markMigrationId(KEY_D3D9_SAREK_BACKFILLED_IDS, gameId)
+
+    private fun readCrossProcLauncherArm64EcBackfilledIds(): Set<String> =
+        readMigrationIdSet(KEY_CROSS_PROC_LAUNCHER_ARM64EC_BACKFILLED_IDS)
+
+    private fun markCrossProcLauncherArm64EcBackfilled(gameId: String) =
+        markMigrationId(KEY_CROSS_PROC_LAUNCHER_ARM64EC_BACKFILLED_IDS, gameId)
 
     private fun markAllRendererMigrationsDone(gameId: String) = synchronized(legacyMigrationLock) {
         val prefs = context.getSharedPreferences(PREFS_LEGACY_MIGRATIONS, Context.MODE_PRIVATE)
@@ -535,7 +579,10 @@ class GameLibraryRepository(
     }
 
     suspend fun updateWineRuntime(gameId: String, runtime: WineRuntimeMode) = withContext(Dispatchers.IO) {
-        gameDao.updateWineRuntime(gameId, runtime.name)
+        wineRuntimeMigrationMutex.withLock {
+            markCrossProcLauncherArm64EcBackfilled(gameId)
+            gameDao.updateWineRuntime(gameId, runtime.name)
+        }
     }
 
     suspend fun updateTranslatorPreset(gameId: String, preset: TranslatorPreset) = withContext(Dispatchers.IO) {
@@ -610,7 +657,10 @@ class GameLibraryRepository(
                     gameDao.updateRenderer(gameId, RendererBackend.WINED3D.name)
                 }
                 RepairActionType.SWITCH_DRIVER_SYSTEM -> gameDao.updateVulkanDriver(gameId, VulkanDriverMode.SYSTEM.name)
-                RepairActionType.SWITCH_WINE_WOW64_BOX64 -> gameDao.updateWineRuntime(gameId, WineRuntimeMode.WOW64_BOX64.name)
+                RepairActionType.SWITCH_WINE_WOW64_BOX64 -> wineRuntimeMigrationMutex.withLock {
+                    markCrossProcLauncherArm64EcBackfilled(gameId)
+                    gameDao.updateWineRuntime(gameId, WineRuntimeMode.WOW64_BOX64.name)
+                }
                 RepairActionType.INSTALL_VC_REDIST,
                 RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE -> Unit
             }
@@ -1249,6 +1299,7 @@ class GameLibraryRepository(
         private const val KEY_D3D9_DXVK_BACKFILLED_IDS = "d3d9_dxvk_backfilled_ids"
         private const val KEY_SYSTEMNNN_CNC_BACKFILLED_IDS = "systemnnn_cnc_backfilled_ids"
         private const val KEY_D3D9_SAREK_BACKFILLED_IDS = "d3d9_sarek_backfilled_ids"
+        private const val KEY_CROSS_PROC_LAUNCHER_ARM64EC_BACKFILLED_IDS = "cross_proc_launcher_arm64ec_backfilled_ids"
         private val ALL_RENDERER_MIGRATION_KEYS = listOf(
             KEY_D3D9_DXVK_BACKFILLED_IDS,
             KEY_SYSTEMNNN_CNC_BACKFILLED_IDS,
@@ -1272,6 +1323,20 @@ class GameLibraryRepository(
         ): Boolean = engineId.equals("unity", ignoreCase = true) &&
             !currentVirtualDesktop &&
             entryId !in alreadyMigratedIds
+
+        internal fun resolveCrossProcessLauncherArm64EcBackfillTarget(
+            currentWineRuntime: String,
+            isCrossProcessLauncher: Boolean,
+            isRegistryHelper: Boolean,
+            arm64EcReady: Boolean,
+            alreadyMigratedIds: Set<String>,
+            entryId: String,
+        ): WineRuntimeMode? {
+            if (!arm64EcReady || isRegistryHelper || !isCrossProcessLauncher) return null
+            if (!currentWineRuntime.equals(WineRuntimeMode.WOW64_BOX64.name, ignoreCase = true)) return null
+            if (entryId in alreadyMigratedIds) return null
+            return WineRuntimeMode.ARM64EC_FEX
+        }
 
         internal fun resolveD3d9DxvkBackfillTarget(
             engineId: String,

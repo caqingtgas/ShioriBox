@@ -186,10 +186,13 @@ public class DRI3Extension implements Extension {
                 throw new BadAlloc();
             }
             GPUImage gpuImage = new GPUImage(fd);
-            if (gpuImage.getVirtualData() == null || gpuImage.getStride() <= 0) {
+            if (!gpuImage.isValid() || gpuImage.getStride() <= 0 ||
+                gpuImage.getWidth() < width || gpuImage.getHeight() < height) {
                 XServerTelemetry.log("DRI3", "pixmapFromHardwareBuffer failed pixmapId=" + pixmapId +
-                    " size=" + width + "x" + height + " stride=" + gpuImage.getStride() +
-                    " hasData=" + (gpuImage.getVirtualData() != null) + " fd=" + fd);
+                    " reqSize=" + width + "x" + height +
+                    " ahbSize=" + gpuImage.getWidth() + "x" + gpuImage.getHeight() +
+                    " stride=" + gpuImage.getStride() +
+                    " valid=" + gpuImage.isValid() + " fd=" + fd);
                 gpuImage.destroy();
                 throw new BadAlloc();
             }

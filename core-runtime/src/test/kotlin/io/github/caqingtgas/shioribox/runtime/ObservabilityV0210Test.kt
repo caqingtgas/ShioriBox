@@ -630,6 +630,92 @@ class ObservabilityV0210Test {
             "Expected wineserver HotFds including file and dir:\n$snap",
             snap.contains("HotFds pid=40 storageFds=2 [fd11=storage-dual/effect.arc(1024B), fd12=storage-dual/SaveData.arc/(dir)]"),
         )
+        assertTrue("Expected HotSyscalls burst line:\n$snap", snap.contains("HotSyscalls(10x2ms) pid=40 tid=40 n=10"))
+    }
+
+    @Test
+    fun svchostIsClassifiedAsHeadlessServiceAndHotIoCapturesWriteStatsAndSyscallBurst() {
+        val base = temp.newFolder("container-svchost")
+        val proc = temp.newFolder("proc-svchost")
+        val container = WineContainer(true, File(base, "wine"), File(base, "fs"), base)
+
+        // 1. Both full-path and bare svchost.exe must NOT keep gameClientState == RUNNING.
+        File(proc, "50").apply {
+            mkdir()
+            File(this, "stat").writeText("50 (svchost.exe) S " + (List(18) { "0" } + 101L).joinToString(" "))
+            File(this, "cmdline").writeText("C:\\windows\\system32\\svchost.exe\u0000-k\u0000LocalServiceNetworkRestricted\u0000")
+            File(this, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+            val td = File(this, "task/50").apply { mkdirs() }
+            File(td, "comm").writeText("svchost.exe\n")
+            File(td, "stat").writeText("50 (svchost.exe) S 0 0 0 0 0 0 0 0 0 0 1 2 0 0 0 0 0 0 101\n")
+            File(td, "wchan").writeText("do_sys_poll\n")
+        }
+        File(proc, "51").apply {
+            mkdir()
+            File(this, "stat").writeText("51 (svchost.exe) S " + (List(18) { "0" } + 102L).joinToString(" "))
+            File(this, "cmdline").writeText("svchost.exe\u0000-k\u0000LocalServiceNetworkRestricted\u0000")
+            File(this, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+            val td = File(this, "task/51").apply { mkdirs() }
+            File(td, "comm").writeText("svchost.exe\n")
+            File(td, "stat").writeText("51 (svchost.exe) S 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 102\n")
+            File(td, "wchan").writeText("do_sys_poll\n")
+        }
+        val serverProc = File(proc, "52").apply {
+            mkdir()
+            File(this, "stat").writeText("52 (wineserver) R " + (List(18) { "0" } + 100L).joinToString(" "))
+            File(this, "cmdline").writeText("${container.wineServerBin.absolutePath}\u0000")
+            File(this, "environ").writeText("WINEPREFIX=${container.winePrefix.absolutePath}\u0000")
+            File(this, "io").writeText("rchar: 1000\nwchar: 2000\nsyscr: 10\nsyscw: 20\n")
+            val td = File(this, "task/52").apply { mkdirs() }
+            File(td, "comm").writeText("wineserver\n")
+            File(td, "stat").writeText("52 (wineserver) R 0 0 0 0 0 0 0 0 0 0 100 200 0 0 0 0 0 0 100\n")
+            File(td, "wchan").writeText("0\n")
+            File(td, "syscall").writeText("56 0x3 0x200 0x0 0x0 0x0 0x0 0x7ff000 0x70002000\n")
+            File(td, "status").writeText("voluntary_ctxt_switches:\t100\nnonvoluntary_ctxt_switches:\t5\n")
+            File(this, "fd").mkdir()
+        }
+
+        val scope = WineProcessScope(container, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 })
+        assertEquals(
+            "svchost.exe alone must report STOPPED so LauncherHandoff exits cleanly",
+            WineStopState.STOPPED,
+            scope.gameClientState(File("sample_launcher.exe")),
+        )
+
+        var burstStep = 0
+        val snap = scope.captureLiveThreadSnapshot(
+            maxProcesses = 6,
+            maxThreadsPerProcess = 8,
+            sampleDeltaMs = 50L,
+            onDeltaWait = {
+                atomicWriteText(
+                    File(serverProc, "task/52/status"),
+                    "voluntary_ctxt_switches:\t400\nnonvoluntary_ctxt_switches:\t15\n",
+                )
+                atomicWriteText(
+                    File(serverProc, "io"),
+                    "rchar: 17000\nwchar: 26000\nsyscr: 260\nsyscw: 320\n",
+                )
+            },
+            onBurstWait = {
+                burstStep++
+                if (burstStep >= 4) {
+                    atomicWriteText(File(serverProc, "task/52/syscall"), "63 0x6 0x100 0x40 0x0 0x0 0x0 0x7ff000 0x70002000\n")
+                    atomicWriteText(File(serverProc, "task/52/wchan"), "pipe_read\n")
+                }
+            },
+        )
+        assertTrue("Full-path svchost.exe must be role=service:\n$snap", snap.contains("PID=50 role=service cmd=svchost.exe"))
+        assertTrue("Bare svchost.exe must be role=helper (not game):\n$snap", snap.contains("PID=51 role=helper cmd=svchost.exe"))
+        assertFalse("svchost.exe must never be role=game:\n$snap", snap.contains("role=game cmd=svchost.exe"))
+        assertTrue(
+            "HotIo must include write deltas and totals:\n$snap",
+            snap.contains("HotIo(50ms) pid=52 dCs=+310 dRchar=+16000 dSyscr=+250 rchar=17000 syscr=260 dWchar=+24000 dSyscw=+300 wchar=26000 syscw=320"),
+        )
+        assertTrue(
+            "HotSyscalls burst must aggregate 10 samples cleanly:\n$snap",
+            snap.contains("HotSyscalls(10x2ms) pid=52 tid=52 n=10 [sys=63(pipe_read)x6, sys=56(0)x4]"),
+        )
     }
 
     private fun solidBgraBuffer(width: Int, height: Int, stride: Int, b: Int, g: Int, r: Int): ByteBuffer {

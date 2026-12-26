@@ -121,12 +121,6 @@ internal class LauncherHandoff(private val quietNanos: Long = TimeUnit.MILLISECO
     }
 }
 
-internal data class Box64NoDynarecPlan(
-    val rangeSpec: String,
-    val reason: String,
-    val targetNames: List<String>,
-)
-
 private data class PreparedRuntimeLaunch(
     val plan: PreparedLaunchPlan,
     val signature: WarmServerSignature,
@@ -1145,150 +1139,9 @@ class ShioriLaunchOrchestrator(
             runtimeRevision = runtimeRevision,
         )
 
-        private const val BOX64_LAUNCHER_MAX_BYTES = 512L * 1024L
-        private const val BOX64_NODYNAREC_PAGE_BYTES = 0x1000L
-        private const val BOX64_NODYNAREC_MAX_ENVELOPE_BYTES = 64L * 1024L
-        private const val BOX64_NODYNAREC_MIN_VA = 0x10000L
-        private const val BOX64_NODYNAREC_MAX_VA = 0xFFFF_F000L
-        internal const val BOX64_NODYNAREC_FALLBACK_RANGE = "0x400000-0x410000"
-        private const val MAX_SIBLING_SCAN_ENTRIES = 512
-        private val LAUNCHER_STEM_SUFFIX_REGEX = Regex(
-            "(?:[_-]|\\s)*(?:cn|chs|cht|sc|tc|zh|en|jp|patch|loader|launcher|hook|mod|inject|injector)$",
-            RegexOption.IGNORE_CASE,
-        )
-
-        /**
-         * Detects a generic 32-bit non-graphics cross-process launcher (such as a translation or
-         * compatibility DLL injector that traps a sibling executable's OEP with `EB FE` and patches
-         * it via `WriteProcessMemory` / `process_vm_writev`) and computes a tight `BOX64_NODYNAREC`
-         * interpreter window covering the sibling target's OEP page(s).
-         *
-         * Must NEVER emit `BOX64_NODYNAREC_DELAY` (Box64 0.4.4 clears the range on the 2nd pthread,
-         * which Wine's DLL initialization creates before the child executable reaches its OEP).
-         */
-        internal fun resolveBox64NoDynarecPlan(
-            executableFile: File,
-            workingDir: File,
-            useArm64Ec: Boolean,
-        ): Box64NoDynarecPlan? {
-            if (useArm64Ec) return null
-            val exePath = executableFile.toPath()
-            if (!Files.isRegularFile(exePath, LinkOption.NOFOLLOW_LINKS)) return null
-            if (GameDirectoryScanner.isRegistryHelper(executableFile)) return null
-            val dirPath = workingDir.toPath()
-            if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) return null
-
-            val launcherPe = PeInspector.inspect(executableFile)
-            if (!launcherPe.isValidPe || launcherPe.architecture != PeArchitecture.X86_32) return null
-            val hasGraphicsImport = launcherPe.usesDirect3d9 ||
-                launcherPe.usesDirect3d11 ||
-                launcherPe.usesDirectDraw ||
-                launcherPe.requiresD3dx9 ||
-                "opengl32.dll" in launcherPe.importedDlls
-            if (hasGraphicsImport) return null
-
-            val importsPsapi = "psapi.dll" in launcherPe.importedDlls
-            val exeSize = executableFile.length()
-            val isSmallLauncher = exeSize in 1L until BOX64_LAUNCHER_MAX_BYTES
-            if (!importsPsapi && !isSmallLauncher) return null
-
-            val selfCanon = runCatching { executableFile.canonicalPath }.getOrDefault(executableFile.absolutePath)
-            var hasCompanionDll = false
-            val siblingExes = mutableListOf<File>()
-            val entries = workingDir.listFiles().orEmpty()
-            var scanned = 0
-            for (child in entries) {
-                if (scanned >= MAX_SIBLING_SCAN_ENTRIES) break
-                scanned++
-                if (!Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS)) continue
-                val ext = child.extension.lowercase(Locale.ROOT)
-                if (ext == "dll") {
-                    hasCompanionDll = true
-                } else if (ext == "exe") {
-                    val childCanon = runCatching { child.canonicalPath }.getOrDefault(child.absolutePath)
-                    if (childCanon == selfCanon || child.name.equals(executableFile.name, ignoreCase = true)) continue
-                    if (GameDirectoryScanner.isRegistryHelper(child)) continue
-                    siblingExes.add(child)
-                }
-            }
-            if (!hasCompanionDll || siblingExes.isEmpty()) return null
-
-            data class SiblingCandidate(val file: File, val entryPointVa: Long?)
-            val x86Siblings = siblingExes.mapNotNull { sib ->
-                val pe = PeInspector.inspect(sib)
-                if (pe.architecture == PeArchitecture.X86_32) {
-                    val validVa = pe.entryPointVa?.takeIf { it in BOX64_NODYNAREC_MIN_VA..BOX64_NODYNAREC_MAX_VA }
-                    SiblingCandidate(sib, validVa)
-                } else null
-            }
-            if (x86Siblings.isEmpty()) return null
-
-            val primaryCanonSet = runCatching {
-                GameDirectoryScanner.discoverPrimaryExecutables(workingDir)
-                    .mapTo(hashSetOf()) { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
-            }.getOrDefault(emptySet())
-            val prioritized = x86Siblings.filter {
-                runCatching { it.file.canonicalPath }.getOrDefault(it.file.absolutePath) in primaryCanonSet
-            }.ifEmpty { x86Siblings }
-
-            val pagesWithTarget = prioritized.mapNotNull { cand ->
-                val va = cand.entryPointVa ?: return@mapNotNull null
-                val start = va and -BOX64_NODYNAREC_PAGE_BYTES
-                val end = start + BOX64_NODYNAREC_PAGE_BYTES
-                if (start > 0L && end > start) Triple(cand, start, end) else null
-            }
-
-            fun formatRange(start: Long, end: Long): String =
-                "0x${start.toString(16)}-0x${end.toString(16)}"
-
-            val (rangeSpec, selectedNames, reasonSuffix) = if (pagesWithTarget.isEmpty()) {
-                Triple(
-                    BOX64_NODYNAREC_FALLBACK_RANGE,
-                    prioritized.map { it.file.name }.sorted(),
-                    "fallback_no_oep",
-                )
-            } else {
-                val minStart = pagesWithTarget.minOf { it.second }
-                val maxEnd = pagesWithTarget.maxOf { it.third }
-                if (maxEnd - minStart <= BOX64_NODYNAREC_MAX_ENVELOPE_BYTES) {
-                    Triple(
-                        formatRange(minStart, maxEnd),
-                        pagesWithTarget.map { it.first.file.name }.sorted(),
-                        "oep_envelope",
-                    )
-                } else {
-                    val strippedStem = LAUNCHER_STEM_SUFFIX_REGEX
-                        .replace(executableFile.nameWithoutExtension, "")
-                        .trim()
-                    val stemMatches = if (strippedStem.isNotEmpty()) {
-                        pagesWithTarget.filter {
-                            it.first.file.nameWithoutExtension.equals(strippedStem, ignoreCase = true)
-                        }
-                    } else emptyList()
-                    if (stemMatches.size == 1) {
-                        val hit = stemMatches.first()
-                        Triple(
-                            formatRange(hit.second, hit.third),
-                            listOf(hit.first.file.name),
-                            "oep_stem_match",
-                        )
-                    } else {
-                        Triple(
-                            BOX64_NODYNAREC_FALLBACK_RANGE,
-                            prioritized.map { it.file.name }.sorted(),
-                            "fallback_envelope_exceeded",
-                        )
-                    }
-                }
-            }
-            if (!HotfixRulesVerifier.isValidBox64NoDynarecRange(rangeSpec)) return null
-            val trigger = if (importsPsapi) "psapi_launcher" else "small_launcher"
-            return Box64NoDynarecPlan(
-                rangeSpec = rangeSpec,
-                reason = "$trigger:$reasonSuffix",
-                targetNames = selectedNames,
-            )
-        }
+        // Automatic Box64 BOX64_NODYNAREC injection was retired in v0.3.3 after real-device
+        // telemetry proved 32-bit cross-process launchers should route to ARM64EC + FEXCore.
+        // Signed cloud hotfix rules may still supply a validated client-only BOX64_NODYNAREC range.
 
         internal fun wineServerPrestartEnvironment(
             gameEnvironment: Map<String, String>,
@@ -1855,7 +1708,6 @@ class ShioriLaunchOrchestrator(
         // Locale variables for libvnlocale.so + Wine ntdll
         env.putAll(CjkProfileGenerator.buildLocaleEnvVars(effectiveLocale))
 
-        var autoBox64NoDynarecPlan: Box64NoDynarecPlan? = null
         // Box64 AVG-stability tuned presets (aligned with Winlator-CMOD Bionic defaults)
         if (useArm64Ec) {
             applyFexCoreEnv(env, request)
@@ -1896,15 +1748,6 @@ class ShioriLaunchOrchestrator(
             if (applyUnityBox64Overrides(env, request)) {
                 LauncherLogger.info(logsDir, "Box64", "Applied Unity/Mono-safe DynaRec flags (BIGBLOCK=0, CALLRET=0, WEAKBARRIER=1)")
             }
-            autoBox64NoDynarecPlan = resolveBox64NoDynarecPlan(exeCanon, workingDir, useArm64Ec = false)
-            autoBox64NoDynarecPlan?.let { noDyn ->
-                env["BOX64_NODYNAREC"] = noDyn.rangeSpec
-                LauncherLogger.info(
-                    logsDir,
-                    "Box64",
-                    "Auto-enabled client-only BOX64_NODYNAREC=${noDyn.rangeSpec} (${noDyn.reason}; targets=${noDyn.targetNames.joinToString(",")})",
-                )
-            }
         }
 
         // Signed cloud hotfix launch environment overrides (applied after Box64/FEX/Zink/DXVK defaults
@@ -1929,17 +1772,10 @@ class ShioriLaunchOrchestrator(
                 )
             }
         }
-        // Never allow BOX64_NODYNAREC_DELAY to cancel the OEP range prematurely on Wine helper threads.
+        // Never allow BOX64_NODYNAREC_DELAY to cancel a hotfix range prematurely on Wine helper threads.
         env.remove("BOX64_NODYNAREC_DELAY")
-        val effectiveNoDynarec = env["BOX64_NODYNAREC"]
-        val box64NoDynarecHeader = effectiveNoDynarec?.let { range ->
-            val autoPlan = autoBox64NoDynarecPlan
-            val detail = if (autoPlan != null && autoPlan.rangeSpec == range) {
-                "source=auto reason=${autoPlan.reason} targets=${autoPlan.targetNames.joinToString(",")}"
-            } else {
-                "source=hotfix"
-            }
-            "# Box64NoDynarec=$range $detail"
+        val box64NoDynarecHeader = env["BOX64_NODYNAREC"]?.let { range ->
+            "# Box64NoDynarec=$range source=hotfix"
         }
 
         if (dllOverrides.isNotBlank()) {

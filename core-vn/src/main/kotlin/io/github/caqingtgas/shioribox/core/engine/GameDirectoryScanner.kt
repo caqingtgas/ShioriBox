@@ -4,7 +4,10 @@ import io.github.caqingtgas.shioribox.core.dll.HookDllScanner
 import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
 import io.github.caqingtgas.shioribox.core.model.GameInspectionReport
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.PeArchitecture
+import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.core.pe.PeInspector
 import java.io.File
 import java.nio.file.Files
@@ -56,6 +59,60 @@ object GameDirectoryScanner {
 
     fun isRegistryHelper(file: File): Boolean =
         file.extension.equals("exe", true) && isRegistryHelperName(file.nameWithoutExtension.key())
+
+    /**
+     * Generic detector for 32-bit non-graphics cross-process launchers (such as translation or
+     * compatibility DLL injectors that spawn a sibling 32-bit game executable suspended and inject
+     * a companion DLL). Such launchers trigger cross-process thread-context spin bugs under Box64
+     * WoW64 and should prefer Proton ARM64EC + FEXCore when installed.
+     */
+    fun isCrossProcessLauncher(
+        executableFile: File,
+        gameDir: File,
+        pe: PeInspectionResult? = null,
+    ): Boolean {
+        val exe = resolveExecutable(gameDir, executableFile)
+        val exeStem = exe.nameWithoutExtension.key()
+        if (!isFile(exe) || isRegistryHelper(exe) || isAuxiliaryName(exeStem) || exeStem in MENU_HELPERS) return false
+        val workingDir = exe.parentFile ?: gameDir
+        if (!isDirectory(workingDir)) return false
+
+        val launcherPe = pe ?: PeInspector.inspect(exe)
+        if (!launcherPe.isValidPe || launcherPe.architecture != PeArchitecture.X86_32) return false
+        val hasGraphicsImport = launcherPe.usesDirect3d9 ||
+            launcherPe.usesDirect3d11 ||
+            launcherPe.usesDirectDraw ||
+            launcherPe.requiresD3dx9 ||
+            "opengl32.dll" in launcherPe.importedDlls
+        if (hasGraphicsImport) return false
+
+        val importsPsapi = "psapi.dll" in launcherPe.importedDlls
+        val isSmallLauncher = exe.length() in 1L until CROSS_PROCESS_LAUNCHER_MAX_BYTES
+        if (!importsPsapi && !isSmallLauncher) return false
+
+        val selfCanon = runCatching { exe.canonicalPath }.getOrDefault(exe.absolutePath)
+        var hasCompanionDll = false
+        val siblingExes = mutableListOf<File>()
+        val entries = workingDir.listFiles().orEmpty()
+        var scanned = 0
+        for (child in entries) {
+            if (scanned >= MAX_LAUNCHER_SIBLING_SCAN_ENTRIES) break
+            scanned++
+            if (!isFile(child)) continue
+            when (child.extension.key()) {
+                "dll" -> hasCompanionDll = true
+                "exe" -> {
+                    val childCanon = runCatching { child.canonicalPath }.getOrDefault(child.absolutePath)
+                    if (childCanon == selfCanon || child.name.equals(exe.name, ignoreCase = true)) continue
+                    val childStem = child.nameWithoutExtension.key()
+                    if (isRegistryHelper(child) || isAuxiliaryName(childStem) || childStem in MENU_HELPERS) continue
+                    siblingExes.add(child)
+                }
+            }
+        }
+        if (!hasCompanionDll || siblingExes.isEmpty()) return false
+        return siblingExes.any { sib -> PeInspector.inspect(sib).architecture == PeArchitecture.X86_32 }
+    }
 
     fun findRegistryHelperName(vararg dirs: File): String? {
         val seen = LinkedHashSet<String>()
@@ -109,8 +166,17 @@ object GameDirectoryScanner {
         } else rootEngine
         val isChromium = EngineFingerprinter.isChromiumBasedEngine(engine.engineId, game, pe) ||
             (exeDir != game && EngineFingerprinter.isChromiumBasedEngine(engine.engineId, exeDir, pe))
+        val isCrossProcLauncher = isCrossProcessLauncher(exe, game, pe)
         val recommendedPreset = AdrenoPresetRouter.recommendPreset(engine, pe, gpuRenderer, localeOverride = exeLocaleHint).let { preset ->
-            if (isRegistryHelper(exe) || isChromium) preset.copy(renderer = RendererBackend.WINED3D) else preset
+            var adjusted = if (isRegistryHelper(exe) || isChromium) preset.copy(renderer = RendererBackend.WINED3D) else preset
+            if (isCrossProcLauncher && adjusted.wineRuntime == WineRuntimeMode.WOW64_BOX64) {
+                val note = "检测到 32 位跨进程启动器，优先使用 Proton ARM64EC + FEXCore（未安装时自动回退 Box64）。"
+                adjusted = adjusted.copy(
+                    wineRuntime = WineRuntimeMode.ARM64EC_FEX,
+                    notesZh = if (note in adjusted.notesZh) adjusted.notesZh else adjusted.notesZh + note,
+                )
+            }
+            adjusted
         }
         return GameInspectionReport(
             gameDirPath = gameDir.absolutePath,
@@ -195,4 +261,6 @@ object GameDirectoryScanner {
     )
     private val COVER_EXTS = listOf("png", "jpg", "jpeg", "webp", "bmp")
     private val SAVE_NAMES = setOf("save", "saves", "savedata", "save_data", "save data", "userdata", "user_data", "saved games")
+    private const val CROSS_PROCESS_LAUNCHER_MAX_BYTES = 512L * 1024L
+    private const val MAX_LAUNCHER_SIBLING_SCAN_ENTRIES = 512
 }

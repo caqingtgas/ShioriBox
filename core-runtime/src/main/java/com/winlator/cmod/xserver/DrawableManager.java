@@ -17,8 +17,8 @@ public class DrawableManager extends XResourceManager implements XResourceManage
 
     public Drawable getDrawable(int id) {
         Drawable drawable = drawables.get(id);
-        if (drawable != null && drawable.getData() == null) {
-            throw new IllegalStateException("Drawable with id " + id + " has null data when fetched.");
+        if (drawable != null && !drawable.hasPixelStorage()) {
+            throw new IllegalStateException("Drawable with id " + id + " has no pixel storage when fetched.");
         }
         return drawable;
     }
@@ -50,11 +50,15 @@ public class DrawableManager extends XResourceManager implements XResourceManage
         if (drawable == null) {
             throw new IllegalStateException("Attempting to remove non-existent Drawable with id " + id);
         }
-        if (drawable.getData() == null) {
-            throw new IllegalStateException("Drawable with id " + id + " has null data during removal.");
+        if (!drawable.hasPixelStorage()) {
+            throw new IllegalStateException("Drawable with id " + id + " has no pixel storage during removal.");
         }
 
-        final Texture texture = drawable.getTexture();
+        final Texture texture;
+        synchronized (drawable.renderLock) {
+            texture = drawable.getTexture();
+            drawable.setTexture(null);
+        }
         GLRenderer renderer = xServer.getRenderer();
         if (texture != null) {
             if (renderer != null && renderer.isSurfaceActive() && renderer.xServerView != null) {
@@ -77,8 +81,8 @@ public class DrawableManager extends XResourceManager implements XResourceManage
         if (resource instanceof Pixmap) {
             Pixmap pixmap = (Pixmap) resource;
             Drawable drawable = pixmap.drawable;
-            if (drawable.getData() == null) {
-                throw new IllegalStateException("Drawable for Pixmap with id " + pixmap.drawable.id + " has null data during free.");
+            if (!drawable.hasPixelStorage()) {
+                throw new IllegalStateException("Drawable for Pixmap with id " + pixmap.drawable.id + " has no pixel storage during free.");
             }
             removeDrawable(drawable.id);
         }

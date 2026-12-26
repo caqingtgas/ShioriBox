@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 
 import com.winlator.cmod.core.Callback;
 import com.winlator.cmod.math.Mathf;
+import com.winlator.cmod.renderer.DoubleBufferedGPUImage;
 import com.winlator.cmod.renderer.GPUImage;
 import com.winlator.cmod.renderer.Texture;
 
@@ -19,6 +20,20 @@ public class Drawable extends XResource {
     private Runnable onDrawListener;
     private Callback<Drawable> onDestroyListener;
     public final Object renderLock = new Object();
+    private final Object presentWriteLock = new Object();
+
+    interface PixelCopier {
+        void copy(short srcX, short srcY, short dstX, short dstY,
+                  short width, short height, short srcStride, short dstStride,
+                  ByteBuffer srcData, ByteBuffer dstData);
+    }
+
+    private static final PixelCopier NATIVE_COPIER = Drawable::copyArea;
+    private static volatile PixelCopier pixelCopier = NATIVE_COPIER;
+
+    static void setPixelCopierForTesting(PixelCopier copier) {
+        pixelCopier = copier != null ? copier : NATIVE_COPIER;
+    }
 
     private static final class NativeLibrary {
         static {
@@ -29,8 +44,14 @@ public class Drawable extends XResource {
     }
 
     public Drawable(int id, int width, int height, Visual visual) {
+        this(id, width, height, visual, true);
+    }
+
+    Drawable(int id, int width, int height, Visual visual, boolean loadNative) {
         super(id);
-        NativeLibrary.ensureLoaded();
+        if (loadNative) {
+            NativeLibrary.ensureLoaded();
+        }
         this.width = (short)width;
         this.height = (short)height;
         this.visual = visual;
@@ -51,12 +72,79 @@ public class Drawable extends XResource {
     }
 
     public void setTexture(Texture texture) {
-        if (texture instanceof GPUImage) data = ((GPUImage)texture).getVirtualData();
+        if (texture instanceof GPUImage) {
+            // Release unused heap direct ByteBuffer once pixel storage moves to AHardwareBuffer.
+            this.data = null;
+        }
         this.texture = texture;
+    }
+
+    /**
+     * Migrates existing pixel contents into {@code newTexture}'s front buffer before switching
+     * storage so an immediate partial Present preserves untouched areas. Must be called under
+     * {@link #renderLock}. Returns {@code false} (leaving the existing texture untouched) if the
+     * source or destination buffer cannot be locked.
+     */
+    public boolean upgradeToGpuTexture(GPUImage newTexture) {
+        if (newTexture == null || !newTexture.isValid() || width <= 0 || height <= 0) {
+            return false;
+        }
+        GPUImage dstFront = newTexture.getFrontBuffer();
+        if (dstFront == null || !dstFront.isValid()) {
+            return false;
+        }
+
+        GPUImage oldFront = activeFrontGpuImage();
+        ByteBuffer srcBuf = oldFront != null ? oldFront.lockForRead() : this.data;
+        if (srcBuf == null) {
+            return false;
+        }
+        try {
+            short srcStride = oldFront != null ? oldFront.getStride() : this.width;
+            ByteBuffer dstBuf = dstFront.lockForWrite();
+            if (dstBuf == null) {
+                return false;
+            }
+            try {
+                pixelCopier.copy((short) 0, (short) 0, (short) 0, (short) 0,
+                    this.width, this.height, srcStride, dstFront.getStride(), srcBuf, dstBuf);
+                srcBuf.rewind();
+                dstBuf.rewind();
+            } finally {
+                dstFront.unlock();
+            }
+        } finally {
+            if (oldFront != null) oldFront.unlock();
+        }
+
+        setTexture(newTexture);
+        if (newTexture instanceof DoubleBufferedGPUImage) {
+            ((DoubleBufferedGPUImage) newTexture).markFrontPublished();
+        }
+        return true;
+    }
+
+    private static void zeroBuffer(ByteBuffer buf, int byteCount) {
+        int limit = Math.min(buf.capacity(), Math.max(0, byteCount));
+        if (limit <= 0) return;
+        byte[] zeros = new byte[Math.min(limit, 16384)];
+        buf.clear();
+        int remaining = limit;
+        while (remaining > 0) {
+            int chunk = Math.min(remaining, zeros.length);
+            buf.put(zeros, 0, chunk);
+            remaining -= chunk;
+        }
+        buf.rewind();
     }
 
     public ByteBuffer getData() {
         return data;
+    }
+
+    public boolean hasPixelStorage() {
+        if (data != null) return true;
+        return texture instanceof GPUImage && ((GPUImage) texture).isValid();
     }
 
     public void setData(ByteBuffer data) {
@@ -68,6 +156,10 @@ public class Drawable extends XResource {
 
     private short getStride() {
         return texture instanceof GPUImage ? ((GPUImage)texture).getStride() : width;
+    }
+
+    private GPUImage activeFrontGpuImage() {
+        return texture instanceof GPUImage ? ((GPUImage) texture).getFrontBuffer() : null;
     }
 
     public Runnable getOnDrawListener() {
@@ -87,22 +179,33 @@ public class Drawable extends XResource {
     }
 
     public void drawImage(short srcX, short srcY, short dstX, short dstY, short width, short height, byte depth, ByteBuffer data, short totalWidth, short totalHeight) {
-        if (depth == 1) {
-            drawBitmap(width, height, data, this.data);
+        GPUImage gpuDst = activeFrontGpuImage();
+        ByteBuffer dstBuffer = gpuDst != null ? gpuDst.lockForWrite() : this.data;
+        if (dstBuffer == null) return;
+        short dstStride = gpuDst != null ? gpuDst.getStride() : this.width;
+        try {
+            if (depth == 1) {
+                drawBitmap(width, height, data, dstBuffer);
+            }
+            else if (depth == 24 || depth == 32) {
+                dstX = (short)Mathf.clamp(dstX, 0, this.width-1);
+                dstY = (short)Mathf.clamp(dstY, 0, this.height-1);
+                if ((dstX + width) > this.width) width = (short)((this.width - dstX));
+                if ((dstY + height) > this.height) height = (short)((this.height - dstY));
+
+                copyArea(srcX, srcY, dstX, dstY, width, height, totalWidth, dstStride, data, dstBuffer);
+            }
+
+            dstBuffer.rewind();
+            data.rewind();
+            if (texture instanceof DoubleBufferedGPUImage) {
+                ((DoubleBufferedGPUImage) texture).markFrontPublished();
+            }
+        } finally {
+            if (gpuDst != null) gpuDst.unlock();
         }
-        else if (depth == 24 || depth == 32) {
-            dstX = (short)Mathf.clamp(dstX, 0, this.width-1);
-            dstY = (short)Mathf.clamp(dstY, 0, this.height-1);
-            if ((dstX + width) > this.width) width = (short)((this.width - dstX));
-            if ((dstY + height) > this.height) height = (short)((this.height - dstY));
 
-            copyArea(srcX, srcY, dstX, dstY, width, height, totalWidth, this.getStride(), data, this.data);
-        }
-
-        this.data.rewind();
-        data.rewind();
-
-        texture.setNeedsUpdate(true);
+        if (texture != null) texture.setNeedsUpdate(true);
         if (onDrawListener != null) onDrawListener.run();
     }
 
@@ -114,11 +217,137 @@ public class Drawable extends XResource {
         if ((x + width) > this.width) width = (short)(this.width - x);
         if ((y + height) > this.height) height = (short)(this.height - y);
 
-        copyArea(x, y, (short)0, (short)0, width, height, this.getStride(), width, this.data, dstData);
-
-        this.data.rewind();
+        GPUImage gpuSrc = activeFrontGpuImage();
+        ByteBuffer srcBuffer = gpuSrc != null ? gpuSrc.lockForRead() : this.data;
+        if (srcBuffer != null) {
+            short srcStride = gpuSrc != null ? gpuSrc.getStride() : this.width;
+            try {
+                copyArea(x, y, (short)0, (short)0, width, height, srcStride, width, srcBuffer, dstData);
+                srcBuffer.rewind();
+            } finally {
+                if (gpuSrc != null) gpuSrc.unlock();
+            }
+        }
         dstData.rewind();
         return dstData;
+    }
+
+    /**
+     * Presents pixels from {@code src} into this drawable. When backed by a
+     * {@link DoubleBufferedGPUImage}, waits for the back buffer's cross-thread EGLSync fence and
+     * performs paired CPU-cache-coherent copy strictly outside {@link #renderLock}, then swaps
+     * Front &harr; Back atomically under {@link #renderLock}.
+     */
+    public boolean presentFrom(Drawable src, short dstX, short dstY) {
+        if (src == null) return false;
+        synchronized (presentWriteLock) {
+            final DoubleBufferedGPUImage db;
+            final int writeSlotIdx;
+            final GPUImage targetSlot;
+            final GPUImage front;
+            final boolean needPrimeFromFront;
+            synchronized (renderLock) {
+                if (texture instanceof DoubleBufferedGPUImage) {
+                    db = (DoubleBufferedGPUImage) texture;
+                    if (!db.isValid()) return false;
+                    writeSlotIdx = db.selectWriteSlotIndex();
+                    targetSlot = db.getSlot(writeSlotIdx);
+                    front = db.getFrontBuffer();
+                    needPrimeFromFront = db.hasPublishedFrame() && front != null && front != targetSlot;
+                } else {
+                    db = null;
+                    writeSlotIdx = -1;
+                    targetSlot = null;
+                    front = null;
+                    needPrimeFromFront = false;
+                }
+            }
+
+            if (db == null || targetSlot == null) {
+                boolean copied;
+                boolean wakeGl = false;
+                synchronized (renderLock) {
+                    if (!hasPixelStorage() || !src.hasPixelStorage()) return false;
+                    copied = copyAreaInternal((short)0, (short)0, dstX, dstY, src.width, src.height, src, GraphicsContext.Function.COPY);
+                    if (!copied) {
+                        GPUImage singleGpu = activeFrontGpuImage();
+                        wakeGl = singleGpu != null && singleGpu.consumeFenceRecoveryWakeup();
+                    }
+                }
+                if (wakeGl && onDrawListener != null) {
+                    onDrawListener.run();
+                }
+                return copied;
+            }
+
+            int[] area = clipCopyArea(0, 0, dstX, dstY, src.width, src.height,
+                                      src.width, src.height, this.width, this.height);
+            if (area == null) return false;
+
+            boolean isPartial = area[2] != 0 || area[3] != 0 || area[4] != this.width || area[5] != this.height;
+            ByteBuffer dstBuf = targetSlot.lockForWrite();
+            if (dstBuf == null) {
+                if (targetSlot.consumeFenceRecoveryWakeup() && onDrawListener != null) {
+                    // Coalesced wake-up so RENDERMODE_WHEN_DIRTY GL thread runs recoverFenceFaultOnGlThread().
+                    onDrawListener.run();
+                }
+                return false;
+            }
+            boolean copySucceeded = false;
+            try {
+                short dstStride = targetSlot.getStride();
+                if (isPartial) {
+                    if (needPrimeFromFront) {
+                        if (front == null || front == targetSlot) return false;
+                        ByteBuffer frontBuf = front.lockForRead();
+                        if (frontBuf == null) return false;
+                        try {
+                            pixelCopier.copy((short)0, (short)0, (short)0, (short)0, this.width, this.height,
+                                     front.getStride(), dstStride, frontBuf, dstBuf);
+                            frontBuf.rewind();
+                            dstBuf.rewind();
+                        } finally {
+                            front.unlock();
+                        }
+                    } else if (!db.hasPublishedFrame()) {
+                        zeroBuffer(dstBuf, (dstStride & 0xFFFF) * (this.height & 0xFFFF) * 4);
+                    }
+                }
+
+                GPUImage srcGpu = src.activeFrontGpuImage();
+                ByteBuffer srcBuf = srcGpu != null ? srcGpu.lockForRead() : src.data;
+                if (srcBuf != null) {
+                    short srcStride = srcGpu != null ? srcGpu.getStride() : src.width;
+                    try {
+                        pixelCopier.copy((short)area[0], (short)area[1], (short)area[2], (short)area[3],
+                                 (short)area[4], (short)area[5], srcStride, dstStride, srcBuf, dstBuf);
+                        dstBuf.rewind();
+                        srcBuf.rewind();
+                        copySucceeded = true;
+                    } finally {
+                        if (srcGpu != null) srcGpu.unlock();
+                    }
+                }
+            } finally {
+                targetSlot.unlock();
+            }
+
+            if (!copySucceeded) return false;
+
+            boolean published;
+            synchronized (renderLock) {
+                if (texture == db && db.isValid()) {
+                    db.publishWrittenSlot(writeSlotIdx);
+                    published = true;
+                } else {
+                    published = false;
+                }
+            }
+            if (published && onDrawListener != null) {
+                onDrawListener.run();
+            }
+            return published;
+        }
     }
 
     public void copyArea(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable) {
@@ -139,9 +368,13 @@ public class Drawable extends XResource {
     }
 
     public void copyArea(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable, GraphicsContext.Function gcFunction) {
+        copyAreaInternal(srcX, srcY, dstX, dstY, width, height, drawable, gcFunction);
+    }
+
+    private boolean copyAreaInternal(short srcX, short srcY, short dstX, short dstY, short width, short height, Drawable drawable, GraphicsContext.Function gcFunction) {
         int[] area = clipCopyArea(srcX, srcY, dstX, dstY, width, height,
                                  drawable.width, drawable.height, this.width, this.height);
-        if (area == null) return;
+        if (area == null) return false;
         srcX = (short)area[0];
         srcY = (short)area[1];
         dstX = (short)area[2];
@@ -149,16 +382,37 @@ public class Drawable extends XResource {
         width = (short)area[4];
         height = (short)area[5];
 
-        if (gcFunction == GraphicsContext.Function.COPY) {
-            copyArea(srcX, srcY, dstX, dstY, width, height, drawable.getStride(), this.getStride(), drawable.data, this.data);
+        GPUImage dstGpu = activeFrontGpuImage();
+        GPUImage srcGpu = drawable.activeFrontGpuImage();
+        boolean sameGpu = dstGpu != null && dstGpu == srcGpu;
+        ByteBuffer dstBuf = dstGpu != null ? dstGpu.lockForWrite() : this.data;
+        if (dstBuf == null) return false;
+        try {
+            ByteBuffer srcBuf = sameGpu ? dstBuf : (srcGpu != null ? srcGpu.lockForRead() : drawable.data);
+            if (srcBuf == null) return false;
+            try {
+                short srcStride = srcGpu != null ? srcGpu.getStride() : drawable.width;
+                short dstStride = dstGpu != null ? dstGpu.getStride() : this.width;
+                if (gcFunction == GraphicsContext.Function.COPY) {
+                    pixelCopier.copy(srcX, srcY, dstX, dstY, width, height, srcStride, dstStride, srcBuf, dstBuf);
+                } else {
+                    copyAreaOp(srcX, srcY, dstX, dstY, width, height, srcStride, dstStride, srcBuf, dstBuf, gcFunction.ordinal());
+                }
+                dstBuf.rewind();
+                srcBuf.rewind();
+                if (texture instanceof DoubleBufferedGPUImage) {
+                    ((DoubleBufferedGPUImage) texture).markFrontPublished();
+                }
+            } finally {
+                if (!sameGpu && srcGpu != null) srcGpu.unlock();
+            }
+        } finally {
+            if (dstGpu != null) dstGpu.unlock();
         }
-        else copyAreaOp(srcX, srcY, dstX, dstY, width, height, drawable.getStride(), this.getStride(), drawable.data, this.data, gcFunction.ordinal());
 
-        this.data.rewind();
-        drawable.data.rewind();
-
-        texture.setNeedsUpdate(true);
+        if (texture != null) texture.setNeedsUpdate(true);
         if (onDrawListener != null) onDrawListener.run();
+        return true;
     }
 
     public void fillColor(int color) {
@@ -171,10 +425,21 @@ public class Drawable extends XResource {
         if ((x + width) > this.width) width = (short)((this.width - x));
         if ((y + height) > this.height) height = (short)((this.height - y));
 
-        fillRect((short)x, (short)y, (short)width, (short)height, color, this.getStride(), this.data);
-        this.data.rewind();
+        GPUImage gpuDst = activeFrontGpuImage();
+        ByteBuffer dstBuf = gpuDst != null ? gpuDst.lockForWrite() : this.data;
+        if (dstBuf == null) return;
+        short dstStride = gpuDst != null ? gpuDst.getStride() : this.width;
+        try {
+            fillRect((short)x, (short)y, (short)width, (short)height, color, dstStride, dstBuf);
+            dstBuf.rewind();
+            if (texture instanceof DoubleBufferedGPUImage) {
+                ((DoubleBufferedGPUImage) texture).markFrontPublished();
+            }
+        } finally {
+            if (gpuDst != null) gpuDst.unlock();
+        }
 
-        texture.setNeedsUpdate(true);
+        if (texture != null) texture.setNeedsUpdate(true);
         if (onDrawListener != null) onDrawListener.run();
     }
 
@@ -190,19 +455,55 @@ public class Drawable extends XResource {
         x1 = Mathf.clamp(x1, 0, width-lineWidth);
         y1 = Mathf.clamp(y1, 0, height-lineWidth);
 
-        drawLine((short)x0, (short)y0, (short)x1, (short)y1, color, (short)lineWidth, this.getStride(), this.data);
+        GPUImage gpuDst = activeFrontGpuImage();
+        ByteBuffer dstBuf = gpuDst != null ? gpuDst.lockForWrite() : this.data;
+        if (dstBuf == null) return;
+        short dstStride = gpuDst != null ? gpuDst.getStride() : this.width;
+        try {
+            drawLine((short)x0, (short)y0, (short)x1, (short)y1, color, (short)lineWidth, dstStride, dstBuf);
+            dstBuf.rewind();
+            if (texture instanceof DoubleBufferedGPUImage) {
+                ((DoubleBufferedGPUImage) texture).markFrontPublished();
+            }
+        } finally {
+            if (gpuDst != null) gpuDst.unlock();
+        }
 
-        this.data.rewind();
-
-        texture.setNeedsUpdate(true);
+        if (texture != null) texture.setNeedsUpdate(true);
         if (onDrawListener != null) onDrawListener.run();
     }
 
     public void drawAlphaMaskedBitmap(byte foreRed, byte foreGreen, byte foreBlue, byte backRed, byte backGreen, byte backBlue, Drawable srcDrawable, Drawable maskDrawable) {
-        drawAlphaMaskedBitmap(foreRed, foreGreen, foreBlue, backRed, backGreen, backBlue, srcDrawable.data, maskDrawable.data, this.data);
-        this.data.rewind();
+        GPUImage gpuDst = activeFrontGpuImage();
+        GPUImage gpuSrc = srcDrawable.activeFrontGpuImage();
+        GPUImage gpuMask = maskDrawable.activeFrontGpuImage();
+        ByteBuffer dstBuf = gpuDst != null ? gpuDst.lockForWrite() : this.data;
+        if (dstBuf == null) return;
+        try {
+            ByteBuffer srcBuf = (gpuSrc != null && gpuSrc == gpuDst) ? dstBuf : (gpuSrc != null ? gpuSrc.lockForRead() : srcDrawable.data);
+            if (srcBuf == null) return;
+            try {
+                ByteBuffer maskBuf = (gpuMask != null && (gpuMask == gpuDst || gpuMask == gpuSrc))
+                    ? (gpuMask == gpuDst ? dstBuf : srcBuf)
+                    : (gpuMask != null ? gpuMask.lockForRead() : maskDrawable.data);
+                if (maskBuf == null) return;
+                try {
+                    drawAlphaMaskedBitmap(foreRed, foreGreen, foreBlue, backRed, backGreen, backBlue, srcBuf, maskBuf, dstBuf);
+                    dstBuf.rewind();
+                    if (texture instanceof DoubleBufferedGPUImage) {
+                        ((DoubleBufferedGPUImage) texture).markFrontPublished();
+                    }
+                } finally {
+                    if (gpuMask != null && gpuMask != gpuDst && gpuMask != gpuSrc) gpuMask.unlock();
+                }
+            } finally {
+                if (gpuSrc != null && gpuSrc != gpuDst) gpuSrc.unlock();
+            }
+        } finally {
+            if (gpuDst != null) gpuDst.unlock();
+        }
 
-        texture.setNeedsUpdate(true);
+        if (texture != null) texture.setNeedsUpdate(true);
         if (onDrawListener != null) onDrawListener.run();
     }
 

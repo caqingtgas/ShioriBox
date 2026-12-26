@@ -587,6 +587,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
         glThread = Thread.currentThread();
         surfaceActive = true;
+        Texture.onGlContextActive();
         GPUImage.checkIsSupported();
         String vendor = GLES20.glGetString(GLES20.GL_VENDOR);
         String rendererStr = GLES20.glGetString(GLES20.GL_RENDERER);
@@ -613,6 +614,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         surfaceWidth = width;
         surfaceHeight = height;
         surfaceActive = true;
+        Texture.drainPendingDeletionsOnGlThread();
         if (activeRegion == null) updateScene();
         else updateActiveViewportSnapshot();
         ActiveViewportSnapshot snap = activeViewportSnapshot;
@@ -643,6 +645,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             if (pending != null) pending.fail("surface_inactive");
             return;
         }
+        Texture.drainPendingDeletionsOnGlThread();
         if (toggleFullscreen) {
             fullscreen = !fullscreen;
             toggleFullscreen = false;
@@ -832,19 +835,28 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
                     Drawable content = c.liveDrawable;
                     if (content == null) continue;
                     synchronized (content.renderLock) {
-                        ByteBuffer data = content.getData();
-                        if (data == null || data.capacity() < 4 || content.width <= 0 || content.height <= 0) {
+                        if (content.width <= 0 || content.height <= 0) {
                             continue;
                         }
                         Texture tex = content.getTexture();
-                        int gpuStride = (tex instanceof GPUImage) ? (((GPUImage) tex).getStride() & 0xFFFF) : 0;
-                        int stride = gpuStride > 0 ? gpuStride : content.width;
-                        paintBgraLayerOntoArgb(
-                            dstArgb, comp.dstW, comp.dstH,
-                            comp.minX, comp.minY, comp.bboxW, comp.bboxH,
-                            data, c.absX, c.absY, content.width, content.height, stride,
-                            c.effX1, c.effY1, c.effX2, c.effY2);
-                        paintedLayers++;
+                        GPUImage frontGpu = (tex instanceof GPUImage) ? ((GPUImage) tex).getFrontBuffer() : null;
+                        ByteBuffer data = frontGpu != null ? frontGpu.lockForRead() : content.getData();
+                        if (data == null || data.capacity() < 4) {
+                            if (frontGpu != null && data != null) frontGpu.unlock();
+                            continue;
+                        }
+                        try {
+                            int gpuStride = frontGpu != null ? (frontGpu.getStride() & 0xFFFF) : 0;
+                            int stride = gpuStride > 0 ? gpuStride : content.width;
+                            paintBgraLayerOntoArgb(
+                                dstArgb, comp.dstW, comp.dstH,
+                                comp.minX, comp.minY, comp.bboxW, comp.bboxH,
+                                data, c.absX, c.absY, content.width, content.height, stride,
+                                c.effX1, c.effY1, c.effX2, c.effY2);
+                            paintedLayers++;
+                        } finally {
+                            if (frontGpu != null) frontGpu.unlock();
+                        }
                     }
                 }
                 if (paintedLayers > 0) {
@@ -902,7 +914,7 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
                     boolean hasData;
                     synchronized (content.renderLock) {
                         ByteBuffer data = content.getData();
-                        hasData = data != null && data.capacity() >= 4;
+                        hasData = (data != null && data.capacity() >= 4) || content.hasPixelStorage();
                     }
                     if (hasData) {
                         boolean desktopShell = isDesktopShellWindow(
@@ -1119,36 +1131,41 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
 
     private static int sampleNonBlackPixels(Drawable content) {
         if (content == null || content.width <= 0 || content.height <= 0) return -1;
-        ByteBuffer data = content.getData();
-        if (data == null) return -1;
-        int capacity = data.capacity();
-        if (capacity < 4) return 0;
-
         Texture texture = content.getTexture();
-        int stride = (texture instanceof GPUImage && ((GPUImage) texture).getStride() > 0)
-            ? ((GPUImage) texture).getStride()
-            : content.width;
+        GPUImage frontGpu = (texture instanceof GPUImage) ? ((GPUImage) texture).getFrontBuffer() : null;
+        ByteBuffer data = frontGpu != null ? frontGpu.lockForRead() : content.getData();
+        if (data == null) return -1;
+        try {
+            int capacity = data.capacity();
+            if (capacity < 4) return 0;
 
-        int nonBlack = 0;
-        for (int gy = 0; gy < 3; gy++) {
-            int py = ((gy * 2 + 1) * content.height) / 6;
-            if (py >= content.height) py = content.height - 1;
-            for (int gx = 0; gx < 3; gx++) {
-                int px = ((gx * 2 + 1) * content.width) / 6;
-                if (px >= content.width) px = content.width - 1;
-                long offset = ((long) py * stride + px) * 4L;
-                if (offset >= 0 && offset + 4 <= capacity) {
-                    int idx = (int) offset;
-                    int b0 = data.get(idx) & 0xFF;
-                    int b1 = data.get(idx + 1) & 0xFF;
-                    int b2 = data.get(idx + 2) & 0xFF;
-                    if ((b0 | b1 | b2) != 0) {
-                        nonBlack++;
+            int stride = (frontGpu != null && frontGpu.getStride() > 0)
+                ? frontGpu.getStride()
+                : content.width;
+
+            int nonBlack = 0;
+            for (int gy = 0; gy < 3; gy++) {
+                int py = ((gy * 2 + 1) * content.height) / 6;
+                if (py >= content.height) py = content.height - 1;
+                for (int gx = 0; gx < 3; gx++) {
+                    int px = ((gx * 2 + 1) * content.width) / 6;
+                    if (px >= content.width) px = content.width - 1;
+                    long offset = ((long) py * stride + px) * 4L;
+                    if (offset >= 0 && offset + 4 <= capacity) {
+                        int idx = (int) offset;
+                        int b0 = data.get(idx) & 0xFF;
+                        int b1 = data.get(idx + 1) & 0xFF;
+                        int b2 = data.get(idx + 2) & 0xFF;
+                        if ((b0 | b1 | b2) != 0) {
+                            nonBlack++;
+                        }
                     }
                 }
             }
+            return nonBlack;
+        } finally {
+            if (frontGpu != null) frontGpu.unlock();
         }
-        return nonBlack;
     }
 
     private void renderDrawable(Drawable drawable, int x, int y, ShaderMaterial material) {
@@ -1156,18 +1173,43 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         synchronized (drawable.renderLock) {
             Texture texture = drawable.getTexture();
             if (texture == null) return;
-            texture.updateFromDrawable(drawable);
+            final GPUImage displayGpu;
+            final Texture renderTex;
+            final boolean serializeWithCpuWrite;
+            if (texture instanceof GPUImage) {
+                displayGpu = ((GPUImage) texture).resolveDisplayableBuffer(drawable);
+                if (displayGpu == null || !displayGpu.isAllocated()) return;
+                renderTex = displayGpu;
+                serializeWithCpuWrite = (texture instanceof DoubleBufferedGPUImage)
+                    && ((DoubleBufferedGPUImage) texture).isDegradedSingleSlot();
+            } else {
+                displayGpu = null;
+                texture.updateFromDrawable(drawable);
+                if (!texture.isAllocated()) return;
+                renderTex = texture;
+                serializeWithCpuWrite = false;
+            }
 
             XForm.set(tmpXForm1, x, y, drawable.width, drawable.height);
 
             XForm.multiply(tmpXForm1, tmpXForm1, tmpXForm2);
 
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture.getTextureId());
-            GLES20.glUniform1i(material.getUniformLocation("texture"), 0);
-            GLES20.glUniform1fv(material.getUniformLocation("xform"), tmpXForm1.length, tmpXForm1, 0);
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, quadVertices.count());
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
+            Runnable submitDraw = () -> {
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, renderTex.getTextureId());
+                GLES20.glUniform1i(material.getUniformLocation("texture"), 0);
+                GLES20.glUniform1fv(material.getUniformLocation("xform"), tmpXForm1.length, tmpXForm1, 0);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, quadVertices.count());
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
+                if (displayGpu != null) {
+                    displayGpu.markGpuReadSubmittedOnGlThread();
+                }
+            };
+            if (serializeWithCpuWrite) {
+                displayGpu.runWithCpuAccessLock(submitDraw);
+            } else {
+                submitDraw.run();
+            }
         }
     }
 
@@ -1384,21 +1426,47 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         // Implement the rendering effect logic here
         synchronized (drawable.renderLock) {
             Texture texture = drawable.getTexture();
-            texture.updateFromDrawable(drawable);
+            if (texture == null) return;
+            final GPUImage displayGpu;
+            final Texture renderTex;
+            final boolean serializeWithCpuWrite;
+            if (texture instanceof GPUImage) {
+                displayGpu = ((GPUImage) texture).resolveDisplayableBuffer(drawable);
+                if (displayGpu == null || !displayGpu.isAllocated()) return;
+                renderTex = displayGpu;
+                serializeWithCpuWrite = (texture instanceof DoubleBufferedGPUImage)
+                    && ((DoubleBufferedGPUImage) texture).isDegradedSingleSlot();
+            } else {
+                displayGpu = null;
+                texture.updateFromDrawable(drawable);
+                if (!texture.isAllocated()) return;
+                renderTex = texture;
+                serializeWithCpuWrite = false;
+            }
 
             XForm.set(tmpXForm1, x, y, drawable.width, drawable.height);
             XForm.multiply(tmpXForm1, tmpXForm1, tmpXForm2);
 
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture.getTextureId());
-            if (GLES20.glIsTexture(texture.getTextureId()) == false) {
-                Log.e("GLRenderer", "Invalid texture binding!");
-            }
+            Runnable submitDraw = () -> {
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, renderTex.getTextureId());
+                if (!GLES20.glIsTexture(renderTex.getTextureId())) {
+                    Log.e("GLRenderer", "Invalid texture binding!");
+                }
 
-            GLES20.glUniform1i(material.getUniformLocation("texture"), 0);
-            GLES20.glUniform1fv(material.getUniformLocation("xform"), tmpXForm1.length, tmpXForm1, 0);
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, quadVertices.count());
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
+                GLES20.glUniform1i(material.getUniformLocation("texture"), 0);
+                GLES20.glUniform1fv(material.getUniformLocation("xform"), tmpXForm1.length, tmpXForm1, 0);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, quadVertices.count());
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, 0);
+                if (displayGpu != null) {
+                    displayGpu.markGpuReadSubmittedOnGlThread();
+                }
+            };
+            if (serializeWithCpuWrite) {
+                displayGpu.runWithCpuAccessLock(submitDraw);
+            } else {
+                submitDraw.run();
+            }
         }
     }
 

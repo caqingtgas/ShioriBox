@@ -23,8 +23,6 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder.LITTLE_ENDIAN
 
 class HotfixRuntimePolicyTest {
 
@@ -681,120 +679,8 @@ class HotfixRuntimePolicyTest {
     }
 
     @Test
-    fun resolveBox64NoDynarecPlanDetects32BitInjectorLaunchersComputesTightOepRangeAndKeepsWineserverClean() {
-        // 1. Generic 32-bit psapi.dll injector launcher + 32-bit sibling main exe + companion dll -> exact 4 KiB OEP page.
-        val dir1 = temp.newFolder("launcher-psapi")
-        val launcher1 = File(dir1, "sample_cn.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1500, imports = listOf("KERNEL32.dll", "PSAPI.DLL")))
-        }
-        File(dir1, "sample.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1d86, imports = listOf("KERNEL32.dll", "DDRAW.dll")))
-        }
-        File(dir1, "hook_mod.dll").writeBytes(ByteArray(32))
-
-        val plan1 = ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(launcher1, dir1, useArm64Ec = false)
-        assertNotNull(plan1)
-        assertEquals("0x401000-0x402000", plan1!!.rangeSpec)
-        assertEquals(listOf("sample.exe"), plan1.targetNames)
-        assertTrue(plan1.reason.startsWith("psapi_launcher:"))
-
-        // ARM64EC mode must never inject Box64 NODYNAREC.
-        assertNull(ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(launcher1, dir1, useArm64Ec = true))
-
-        // 2. Small (< 512 KiB) non-graphics 32-bit launcher without psapi.dll + two siblings within 64 KiB -> tight envelope.
-        val dir2 = temp.newFolder("launcher-small-multi")
-        val launcher2 = File(dir2, "loader.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1000, imports = listOf("KERNEL32.dll", "USER32.dll")))
-        }
-        File(dir2, "game_a.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1200, imports = listOf("KERNEL32.dll", "D3D9.dll")))
-        }
-        File(dir2, "game_b.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x4500, imports = listOf("KERNEL32.dll", "D3D9.dll")))
-        }
-        File(dir2, "companion.dll").writeBytes(ByteArray(16))
-
-        val plan2 = ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(launcher2, dir2, useArm64Ec = false)
-        assertNotNull(plan2)
-        assertEquals("0x401000-0x405000", plan2!!.rangeSpec)
-        assertEquals(listOf("game_a.exe", "game_b.exe"), plan2.targetNames)
-
-        // 3. Multi-sibling envelope exceeding 64 KiB falls back to stem match or safe 0x400000-0x410000 window.
-        val dir3 = temp.newFolder("launcher-wide")
-        val launcher3 = File(dir3, "alpha_cn.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1000, imports = listOf("KERNEL32.dll", "PSAPI.DLL")))
-        }
-        File(dir3, "alpha.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x2200, imports = listOf("KERNEL32.dll", "DDRAW.dll")))
-        }
-        File(dir3, "other.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x20000, imports = listOf("KERNEL32.dll", "DDRAW.dll")))
-        }
-        File(dir3, "patch.dll").writeBytes(ByteArray(16))
-
-        val plan3 = ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(launcher3, dir3, useArm64Ec = false)
-        assertNotNull(plan3)
-        assertEquals("0x402000-0x403000", plan3!!.rangeSpec)
-        assertEquals(listOf("alpha.exe"), plan3.targetNames)
-
-        // Wide envelope with no unique stem match -> fallback 0x400000-0x410000.
-        val dir3b = temp.newFolder("launcher-wide-fallback")
-        val launcher3b = File(dir3b, "start.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1000, imports = listOf("KERNEL32.dll", "PSAPI.DLL")))
-        }
-        File(dir3b, "part1.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x2200, imports = listOf("KERNEL32.dll", "DDRAW.dll")))
-        }
-        File(dir3b, "part2.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x30000, imports = listOf("KERNEL32.dll", "DDRAW.dll")))
-        }
-        File(dir3b, "patch.dll").writeBytes(ByteArray(16))
-        val plan3b = ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(launcher3b, dir3b, useArm64Ec = false)
-        assertNotNull(plan3b)
-        assertEquals(ShioriLaunchOrchestrator.BOX64_NODYNAREC_FALLBACK_RANGE, plan3b!!.rangeSpec)
-
-        // 4. Sibling with zero OEP -> fallback 0x400000-0x410000.
-        val dir4 = temp.newFolder("launcher-zero-oep")
-        val launcher4 = File(dir4, "boot.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1000, imports = listOf("KERNEL32.dll", "PSAPI.DLL")))
-        }
-        File(dir4, "target.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0, imports = listOf("KERNEL32.dll", "DDRAW.dll")))
-        }
-        File(dir4, "patch.dll").writeBytes(ByteArray(16))
-        val plan4 = ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(launcher4, dir4, useArm64Ec = false)
-        assertNotNull(plan4)
-        assertEquals(ShioriLaunchOrchestrator.BOX64_NODYNAREC_FALLBACK_RANGE, plan4!!.rangeSpec)
-
-        // 5. Negative cases: graphics-importing exe, missing companion dll, missing 32-bit sibling, registry helper.
-        val dir5 = temp.newFolder("launcher-negatives")
-        val graphicsExe = File(dir5, "game_d3d.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1000, imports = listOf("KERNEL32.dll", "D3D9.dll")))
-        }
-        val glExe = File(dir5, "game_gl.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1000, imports = listOf("KERNEL32.dll", "OPENGL32.dll")))
-        }
-        val regTool = File(dir5, "regfix.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1000, imports = listOf("KERNEL32.dll", "PSAPI.DLL")))
-        }
-        File(dir5, "sibling.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1500, imports = listOf("KERNEL32.dll")))
-        }
-        File(dir5, "companion.dll").writeBytes(ByteArray(16))
-        assertNull(ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(graphicsExe, dir5, useArm64Ec = false))
-        assertNull(ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(glExe, dir5, useArm64Ec = false))
-        assertNull(ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(regTool, dir5, useArm64Ec = false))
-
-        val dirNoDll = temp.newFolder("launcher-no-dll")
-        val launcherNoDll = File(dirNoDll, "boot.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1000, imports = listOf("KERNEL32.dll", "PSAPI.DLL")))
-        }
-        File(dirNoDll, "sibling.exe").apply {
-            writeBytes(buildSyntheticPe32(entryPointRva = 0x1500, imports = listOf("KERNEL32.dll")))
-        }
-        assertNull(ShioriLaunchOrchestrator.resolveBox64NoDynarecPlan(launcherNoDll, dirNoDll, useArm64Ec = false))
-
-        // 6. Client-only invariant: wineserver prestart strips BOX64_NODYNAREC & BOX64_NODYNAREC_DELAY on BOTH
+    fun retiredAutoBox64NoDynarecPreservesHotfixWhitelistAndWineserverStripping() {
+        // 1. Client-only invariant: wineserver prestart strips BOX64_NODYNAREC & BOX64_NODYNAREC_DELAY on BOTH
         // Box64 and ARM64EC paths, and applyProcessEnvironment scrubs inherited values when absent from plan.
         val clientEnv = linkedMapOf(
             "BOX64_NODYNAREC" to "0x401000-0x402000",
@@ -817,7 +703,7 @@ class HotfixRuntimePolicyTest {
         assertFalse("Inherited BOX64_NODYNAREC must be scrubbed when not planned", "BOX64_NODYNAREC" in inherited)
         assertFalse("Inherited BOX64_NODYNAREC_DELAY must always be scrubbed", "BOX64_NODYNAREC_DELAY" in inherited)
 
-        // 7. Hotfix env policy allows valid BOX64_NODYNAREC and blocks BOX64_NODYNAREC_DELAY / invalid ranges.
+        // 2. Hotfix env policy still allows valid BOX64_NODYNAREC and blocks BOX64_NODYNAREC_DELAY / invalid ranges.
         val hotfixEnv = linkedMapOf("BOX64_MMAP32" to "0")
         val applied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
             env = hotfixEnv,
@@ -842,66 +728,5 @@ class HotfixRuntimePolicyTest {
         assertEquals(listOf("nodynarec-check"), applied)
         assertEquals("0x401000-0x402000", hotfixEnv["BOX64_NODYNAREC"])
         assertFalse("BOX64_NODYNAREC_DELAY" in hotfixEnv)
-    }
-
-    private fun buildSyntheticPe32(entryPointRva: Int, imports: List<String>, imageBase: Int = 0x400000): ByteArray {
-        val bytes = ByteArray(0xa00)
-        val b = ByteBuffer.wrap(bytes).order(LITTLE_ENDIAN)
-        val pe = 0x80
-        val optional = pe + 24
-        val optionalSize = 0xe0
-        val dirs = optional + 96
-        val section = optional + optionalSize
-        fun ascii(offset: Int, value: String) = value.toByteArray(Charsets.US_ASCII).copyInto(bytes, offset)
-        b.putShort(0, 0x5a4d.toShort())
-        b.putInt(0x3c, pe)
-        b.putInt(pe, 0x4550)
-        b.putShort(pe + 4, 0x014c.toShort())
-        b.putShort(pe + 6, 2)
-        b.putShort(pe + 20, optionalSize.toShort())
-        b.putShort(pe + 22, 0x0002.toShort())
-        b.putShort(optional, 0x010b.toShort())
-        b.putInt(optional + 16, entryPointRva)
-        b.putInt(optional + 20, 0x2000)
-        b.putInt(optional + 24, 0x1000)
-        b.putInt(optional + 28, imageBase)
-        b.putInt(optional + 32, 0x1000)
-        b.putInt(optional + 36, 0x200)
-        b.putInt(optional + 56, 0x3000)
-        b.putInt(optional + 60, 0x200)
-        b.putShort(optional + 68, 2)
-        b.putInt(dirs - 4, 16)
-        ascii(section, ".idata")
-        b.putInt(section + 8, 0x500)
-        b.putInt(section + 12, 0x1000)
-        b.putInt(section + 16, 0x400)
-        b.putInt(section + 20, 0x200)
-        b.putInt(section + 36, 0x40000040)
-        ascii(section + 40, ".text")
-        b.putInt(section + 48, 0x400)
-        b.putInt(section + 52, 0x2000)
-        b.putInt(section + 56, 0x400)
-        b.putInt(section + 60, 0x600)
-        b.putInt(section + 76, 0x60000020)
-        bytes[0x600] = 0xc3.toByte()
-        if (imports.isNotEmpty()) {
-            b.putInt(dirs + 8, 0x1000)
-            b.putInt(dirs + 12, (imports.size + 1) * 20)
-            var names = 0x200
-            imports.forEachIndexed { i, name ->
-                val p = 0x200 + i * 20
-                val thunk = 0x100 + i * 0x20
-                b.putInt(p, 0x1000 + thunk)
-                b.putInt(p + 12, 0x1000 + names)
-                b.putInt(p + 16, 0x1000 + thunk + 0x10)
-                val hintName = 0x1300 + i * 0x10
-                b.putInt(0x200 + thunk, hintName)
-                b.putInt(0x210 + thunk, hintName)
-                ascii(0x200 + names, name)
-                ascii(0x200 + hintName - 0x1000 + 2, "Sample")
-                names += name.length + 1
-            }
-        }
-        return bytes
     }
 }

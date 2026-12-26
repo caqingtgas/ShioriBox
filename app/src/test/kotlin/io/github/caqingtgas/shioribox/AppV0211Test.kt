@@ -3,6 +3,7 @@ package io.github.caqingtgas.shioribox
 import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.PeInspectionResult
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
+import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import io.github.caqingtgas.shioribox.data.GameLibraryRepository
 import io.github.caqingtgas.shioribox.diag.AppCrashTracker
 import org.junit.Assert.assertEquals
@@ -529,6 +530,70 @@ class AppV0211Test {
         assertEquals(
             "hotfixRulesVersion=builtin builtinBaseline=2026122501 quarantinedVersion=2026122509",
             GameLibraryRepository.formatHotfixRulesStatusLine(null, 2026122501L, 2026122509L),
+        )
+
+        // Legacy 32-bit cross-process launcher migrates once from WOW64_BOX64 -> ARM64EC_FEX only when
+        // ARM64EC+FEX is installed, respecting prior manual overrides and skipping registry helpers.
+        assertEquals(
+            WineRuntimeMode.ARM64EC_FEX,
+            GameLibraryRepository.resolveCrossProcessLauncherArm64EcBackfillTarget(
+                currentWineRuntime = WineRuntimeMode.WOW64_BOX64.name,
+                isCrossProcessLauncher = true,
+                isRegistryHelper = false,
+                arm64EcReady = true,
+                alreadyMigratedIds = emptySet(),
+                entryId = "launcher-1",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveCrossProcessLauncherArm64EcBackfillTarget(
+                currentWineRuntime = WineRuntimeMode.WOW64_BOX64.name,
+                isCrossProcessLauncher = true,
+                isRegistryHelper = false,
+                arm64EcReady = false,
+                alreadyMigratedIds = emptySet(),
+                entryId = "launcher-no-arm64",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveCrossProcessLauncherArm64EcBackfillTarget(
+                currentWineRuntime = WineRuntimeMode.WOW64_BOX64.name,
+                isCrossProcessLauncher = true,
+                isRegistryHelper = false,
+                arm64EcReady = true,
+                alreadyMigratedIds = setOf("launcher-manual"),
+                entryId = "launcher-manual",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveCrossProcessLauncherArm64EcBackfillTarget(
+                currentWineRuntime = WineRuntimeMode.ARM64EC_FEX.name,
+                isCrossProcessLauncher = true,
+                isRegistryHelper = false,
+                arm64EcReady = true,
+                alreadyMigratedIds = emptySet(),
+                entryId = "launcher-already-arm64",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveCrossProcessLauncherArm64EcBackfillTarget(
+                currentWineRuntime = WineRuntimeMode.WOW64_BOX64.name,
+                isCrossProcessLauncher = false,
+                isRegistryHelper = false,
+                arm64EcReady = true,
+                alreadyMigratedIds = emptySet(),
+                entryId = "regular-game",
+            ),
+        )
+        assertNull(
+            GameLibraryRepository.resolveCrossProcessLauncherArm64EcBackfillTarget(
+                currentWineRuntime = WineRuntimeMode.WOW64_BOX64.name,
+                isCrossProcessLauncher = true,
+                isRegistryHelper = true,
+                arm64EcReady = true,
+                alreadyMigratedIds = emptySet(),
+                entryId = "reg-helper",
+            ),
         )
     }
 }

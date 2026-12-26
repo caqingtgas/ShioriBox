@@ -208,6 +208,139 @@ class EngineAndDllTest {
         assertTrue(arm64Generic.virtualDesktop)
     }
 
+    @Test
+    fun crossProcessLauncherRoutesToArm64EcWithoutForcingVirtualDesktop() {
+        // 1. Generic 32-bit psapi.dll non-graphics launcher + sibling 32-bit game exe + companion dll.
+        val dir1 = temp.resolve("cross-proc-psapi").toFile().apply { mkdir() }
+        val launcher1 = File(dir1, "loader_cn.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "PSAPI.DLL")))
+        }
+        val mainExe1 = File(dir1, "sample.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "DDRAW.dll")))
+        }
+        File(dir1, "hook_mod.dll").writeBytes(ByteArray(32))
+        File(dir1, "spt").apply { mkdir() }
+        File(dir1, "spt/sys.spt").writeBytes(ByteArray(16))
+
+        assertTrue(GameDirectoryScanner.isCrossProcessLauncher(launcher1, dir1))
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(mainExe1, dir1))
+
+        val launcherReport = GameDirectoryScanner.inspectGame(dir1, launcher1, "Adreno (TM) 735")
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, launcherReport.recommendedPreset.wineRuntime)
+        assertEquals(RendererBackend.CNC_DDRAW, launcherReport.recommendedPreset.renderer)
+        assertFalse(launcherReport.recommendedPreset.virtualDesktop)
+
+        val mainReport = GameDirectoryScanner.inspectGame(dir1, mainExe1, "Adreno (TM) 735")
+        assertEquals(WineRuntimeMode.WOW64_BOX64, mainReport.recommendedPreset.wineRuntime)
+        assertEquals(RendererBackend.CNC_DDRAW, mainReport.recommendedPreset.renderer)
+
+        // 2. Small (< 512 KiB) non-graphics launcher without psapi.dll also matches.
+        val dir2 = temp.resolve("cross-proc-small").toFile().apply { mkdir() }
+        val smallLauncher = File(dir2, "start_patch.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "USER32.dll")))
+        }
+        File(dir2, "game.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "D3D9.dll")))
+        }
+        File(dir2, "patch.dll").writeBytes(ByteArray(16))
+        assertTrue(GameDirectoryScanner.isCrossProcessLauncher(smallLauncher, dir2))
+        val smallReport = GameDirectoryScanner.inspectGame(dir2, smallLauncher, "Adreno (TM) 735")
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, smallReport.recommendedPreset.wineRuntime)
+        assertFalse(smallReport.recommendedPreset.virtualDesktop)
+
+        // 3. Negative cases: registry helper, graphics-importing exe, missing companion dll, missing 32-bit sibling.
+        val regTool = File(dir1, "regfix.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "PSAPI.DLL")))
+        }
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(regTool, dir1))
+        val glExe = File(dir1, "game_gl.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "OPENGL32.dll")))
+        }
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(glExe, dir1))
+
+        val dirNoDll = temp.resolve("cross-proc-nodll").toFile().apply { mkdir() }
+        val noDllLauncher = File(dirNoDll, "boot.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "PSAPI.DLL")))
+        }
+        File(dirNoDll, "sibling.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll")))
+        }
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(noDllLauncher, dirNoDll))
+
+        // 4. Auxiliary tools (config/uninstall/menu) are excluded both as candidate and as sibling.
+        val dirAuxOnly = temp.resolve("cross-proc-aux-only").toFile().apply { mkdir() }
+        val smallGdiGame = File(dirAuxOnly, "novel.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "USER32.dll", "GDI32.dll")))
+        }
+        val configTool = File(dirAuxOnly, "config.exe").apply {
+            writeBytes(buildSyntheticPe32WithImports(listOf("KERNEL32.dll", "USER32.dll")))
+        }
+        File(dirAuxOnly, "helper.dll").writeBytes(ByteArray(16))
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(smallGdiGame, dirAuxOnly))
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(configTool, dirAuxOnly))
+    }
+
+    private fun buildSyntheticPe32WithImports(imports: List<String>): ByteArray {
+        val bytes = ByteArray(0xa00)
+        val b = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val pe = 0x80
+        val optional = pe + 24
+        val optionalSize = 0xe0
+        val dirs = optional + 96
+        val section = optional + optionalSize
+        fun ascii(offset: Int, value: String) = value.toByteArray(Charsets.US_ASCII).copyInto(bytes, offset)
+        b.putShort(0, 0x5a4d.toShort())
+        b.putInt(0x3c, pe)
+        b.putInt(pe, 0x4550)
+        b.putShort(pe + 4, 0x014c.toShort())
+        b.putShort(pe + 6, 2)
+        b.putShort(pe + 20, optionalSize.toShort())
+        b.putShort(pe + 22, 0x0002.toShort())
+        b.putShort(optional, 0x010b.toShort())
+        b.putInt(optional + 16, 0x2000)
+        b.putInt(optional + 20, 0x2000)
+        b.putInt(optional + 24, 0x1000)
+        b.putInt(optional + 28, 0x400000)
+        b.putInt(optional + 32, 0x1000)
+        b.putInt(optional + 36, 0x200)
+        b.putInt(optional + 56, 0x3000)
+        b.putInt(optional + 60, 0x200)
+        b.putShort(optional + 68, 2)
+        b.putInt(dirs - 4, 16)
+        ascii(section, ".idata")
+        b.putInt(section + 8, 0x500)
+        b.putInt(section + 12, 0x1000)
+        b.putInt(section + 16, 0x400)
+        b.putInt(section + 20, 0x200)
+        b.putInt(section + 36, 0x40000040)
+        ascii(section + 40, ".text")
+        b.putInt(section + 48, 0x400)
+        b.putInt(section + 52, 0x2000)
+        b.putInt(section + 56, 0x400)
+        b.putInt(section + 60, 0x600)
+        b.putInt(section + 76, 0x60000020)
+        bytes[0x600] = 0xc3.toByte()
+        if (imports.isNotEmpty()) {
+            b.putInt(dirs + 8, 0x1000)
+            b.putInt(dirs + 12, (imports.size + 1) * 20)
+            var names = 0x200
+            imports.forEachIndexed { i, name ->
+                val p = 0x200 + i * 20
+                val thunk = 0x100 + i * 0x20
+                b.putInt(p, 0x1000 + thunk)
+                b.putInt(p + 12, 0x1000 + names)
+                b.putInt(p + 16, 0x1000 + thunk + 0x10)
+                val hintName = 0x1300 + i * 0x10
+                b.putInt(0x200 + thunk, hintName)
+                b.putInt(0x210 + thunk, hintName)
+                ascii(0x200 + names, name)
+                ascii(0x200 + hintName - 0x1000 + 2, "Sample")
+                names += name.length + 1
+            }
+        }
+        return bytes
+    }
+
     private fun buildMinimalPe32WithSection(sectionName: String): ByteArray {
         val buf = java.nio.ByteBuffer.allocate(0x400).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         buf.putShort(0, 0x5a4d) // MZ

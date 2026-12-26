@@ -5,6 +5,8 @@ import static com.winlator.cmod.xserver.XClientRequestHandler.RESPONSE_CODE_SUCC
 import android.util.SparseArray;
 
 import com.winlator.cmod.core.XServerTelemetry;
+import com.winlator.cmod.renderer.DoubleBufferedGPUImage;
+import com.winlator.cmod.renderer.GLRenderer;
 import com.winlator.cmod.renderer.GPUImage;
 import com.winlator.cmod.renderer.Texture;
 import com.winlator.cmod.xconnector.XInputStream;
@@ -167,24 +169,23 @@ public class PresentExtension implements Extension {
         long ust = System.nanoTime() / 1000;
         long msc = ust / FAKE_INTERVAL;
 
-        synchronized (content.renderLock) {
-            final Mode mode;
-            if (content.getData() == null || pixmap.drawable.getData() == null) {
-                mode = Mode.SKIP;
-                XServerTelemetry.log("Present", "SKIP presentPixmap null data winId=" + windowId +
-                    " pixmapId=" + pixmapId + " contentData=" + (content.getData() != null) +
-                    " pixmapData=" + (pixmap.drawable.getData() != null));
-            } else {
-                mode = Mode.COPY;
-                content.copyArea((short)0, (short)0, xOff, yOff, pixmap.drawable.width, pixmap.drawable.height, pixmap.drawable);
-            }
-            sendIdleNotify(window, pixmap, serial, idleFence);
-            sendCompleteNotify(window, serial, Kind.PIXMAP, mode, ust, msc);
+        final Mode mode;
+        if (!content.hasPixelStorage() || !pixmap.drawable.hasPixelStorage()) {
+            mode = Mode.SKIP;
+            XServerTelemetry.log("Present", "SKIP presentPixmap missing storage winId=" + windowId +
+                " pixmapId=" + pixmapId + " contentStorage=" + content.hasPixelStorage() +
+                " pixmapStorage=" + pixmap.drawable.hasPixelStorage());
+        } else {
+            boolean presented = content.presentFrom(pixmap.drawable, xOff, yOff);
+            mode = presented ? Mode.COPY : Mode.SKIP;
         }
+        sendIdleNotify(window, pixmap, serial, idleFence);
+        sendCompleteNotify(window, serial, Kind.PIXMAP, mode, ust, msc);
 
         presentCount++;
         if (presentCount <= 10 || presentCount % 120 == 0) {
-            String texType = content.getTexture() != null ? content.getTexture().getClass().getSimpleName() : "null";
+            Texture currentTex = content.getTexture();
+            String texType = currentTex != null ? currentTex.getClass().getSimpleName() : "null";
             XServerTelemetry.log("Present", "presentPixmap #" + presentCount +
                 " winId=" + windowId + " pixmapId=" + pixmapId +
                 " size=" + pixmap.drawable.width + "x" + pixmap.drawable.height +
@@ -204,26 +205,36 @@ public class PresentExtension implements Extension {
         Drawable content = window.getContent();
         boolean upgraded = false;
         if (GPUImage.isSupported() && !mask.isEmpty() && content != null && content.width > 0 && content.height > 0) {
+            Texture oldToDestroy = null;
             synchronized (content.renderLock) {
                 final Texture oldTexture = content.getTexture();
-                boolean alreadyMatchingGpuImage = (oldTexture instanceof GPUImage)
-                    && ((GPUImage) oldTexture).getWidth() == content.width
-                    && ((GPUImage) oldTexture).getHeight() == content.height
-                    && ((GPUImage) oldTexture).getVirtualData() != null;
+                boolean alreadyMatchingGpuImage = (oldTexture instanceof DoubleBufferedGPUImage)
+                    && ((DoubleBufferedGPUImage) oldTexture).getWidth() == content.width
+                    && ((DoubleBufferedGPUImage) oldTexture).getHeight() == content.height
+                    && ((DoubleBufferedGPUImage) oldTexture).isValid();
                 if (!alreadyMatchingGpuImage) {
-                    GPUImage gpuImage = new GPUImage(content.width, content.height);
-                    if (gpuImage.getVirtualData() != null) {
-                        content.setTexture(gpuImage);
+                    GPUImage upgradedTexture = new DoubleBufferedGPUImage(content.width, content.height);
+                    if (!upgradedTexture.isValid()) {
+                        upgradedTexture.destroy();
+                        upgradedTexture = new GPUImage(content.width, content.height);
+                    }
+                    if (upgradedTexture.isValid() && content.upgradeToGpuTexture(upgradedTexture)) {
                         upgraded = true;
-                        if (oldTexture != null && client.xServer.getRenderer() != null && client.xServer.getRenderer().xServerView != null) {
-                            client.xServer.getRenderer().xServerView.queueEvent(oldTexture::destroy);
-                        }
+                        oldToDestroy = oldTexture;
                     } else {
-                        XServerTelemetry.log("Present", "selectInput GPUImage alloc failed winId=" + windowId +
+                        XServerTelemetry.log("Present", "selectInput GPUImage upgrade/migration failed winId=" + windowId +
                             " size=" + content.width + "x" + content.height + ", keeping existing " +
                             (oldTexture != null ? oldTexture.getClass().getSimpleName() : "null"));
-                        gpuImage.destroy();
+                        upgradedTexture.destroy();
                     }
+                }
+            }
+            if (oldToDestroy != null) {
+                GLRenderer renderer = client.xServer.getRenderer();
+                if (renderer != null && renderer.isSurfaceActive() && renderer.xServerView != null) {
+                    renderer.xServerView.queueEvent(oldToDestroy::destroy);
+                } else {
+                    oldToDestroy.destroy();
                 }
             }
         }
