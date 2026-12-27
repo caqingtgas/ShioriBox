@@ -13,6 +13,13 @@ import org.junit.rules.TemporaryFolder
 class SessionMonitorTest {
     @get:Rule val temp = TemporaryFolder()
 
+    @Test fun visibleSystemHelpersCannotSatisfyTheFirstGameWindowCheck() {
+        for (helper in listOf("TabTip.exe", "rundll32.exe", "control.exe", "wineboot.exe", "msiexec.exe")) {
+            assertFalse(helper, SessionMonitor.isVisibleGameWindow("Wine\u0000$helper", "Dialog", 800, 600))
+        }
+        assertTrue(SessionMonitor.isVisibleGameWindow("game.exe\u0000Dialog", "Game", 800, 600))
+    }
+
     @Test fun launchDiagnosisUsesRealWebDependenciesAndMountedDrive() {
         val request = testRequest(temp.newFolder())
         File(request.gameDir, "index.html").writeText("<html>play</html>")

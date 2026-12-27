@@ -2,6 +2,7 @@ package io.github.caqingtgas.shioribox.runtime
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import io.github.caqingtgas.shioribox.core.locale.CjkProfileGenerator
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
@@ -91,6 +92,15 @@ internal class RuntimeInstallState(
     val box64 = File(runtimes, "box64/box64")
     val compat = File(filesRootDir, "prefix/compat")
     val games = File(filesRootDir, "prefix/games")
+
+    @Suppress("DEPRECATION")
+    fun appVersionCode(): Int {
+        val context = appContext ?: return 0
+        return runCatching {
+            val info = context.packageManager.getPackageInfo(context.packageName, 0)
+            if (Build.VERSION.SDK_INT >= 28) info.longVersionCode.toInt() else info.versionCode
+        }.getOrDefault(0)
+    }
 
     // Android can reclaim the app process while Wine is still running. Persist only the managed
     // relative HOME, so a new process can run -k15 against the correct prefix before maintenance.

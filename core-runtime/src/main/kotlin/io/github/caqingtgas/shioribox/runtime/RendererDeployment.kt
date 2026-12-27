@@ -377,6 +377,7 @@ internal class RendererDeployment(
             if (videoSafeMode && importedDlls.none { normalizedDllBase(it) == "qasf" }) modes["qasf"] = ""
             modes["winedbg.exe"] = "d"
             modes["winemenubuilder.exe"] = "d"
+            modes["tabtip.exe"] = "d"
             // Disable the game-local hook, not the builtin mode selected in its place.
             val activeCandidates = candidates.filterNot { normalizedDllBase(it.dllBaseName) in disabled }
             val overrides = HookDllScanner.buildWineDllOverrides(candidates = activeCandidates, extraOverrides = modes)

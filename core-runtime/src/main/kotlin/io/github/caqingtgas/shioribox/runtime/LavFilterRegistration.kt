@@ -1,9 +1,12 @@
 package io.github.caqingtgas.shioribox.runtime
 
+import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.locale.RegValueType
 import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
 import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 
 /** Registration runs only with exclusive access to a cold prefix. */
@@ -41,7 +44,8 @@ internal class LavFilterRegistration(
             return false
         }
         val env = container.baseEnvironment()
-        env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d;winedbg.exe=d"
+        env.remove("DISPLAY")
+        env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d;winedbg.exe=d;mscoree=d;mshtml=d;tabtip.exe=d"
         env["WINEDEBUG"] = "err+all,warn+quartz,warn+dshow,fixme-all"
         env["WINEESYNC"] = "0"
         if (container.useArm64Ec) {
@@ -50,13 +54,41 @@ internal class LavFilterRegistration(
         } else {
             env["BOX64_NOBANNER"] = "1"
             env["BOX64_NORCFILES"] = "1"
+            env["BOX64_MMAP32"] = "0"
+            env["BOX64_AVX"] = "0"
+            env["BOX64_DYNAREC"] = "1"
+            env.putAll(LaunchEnvironmentBuilder.BOX64_COMPATIBILITY_DYNAREC_ENV)
+            LaunchEnvironmentBuilder.preloads(files.appContext?.applicationInfo?.nativeLibraryDir, container.imageFsRoot)
+                ?.let { env["LD_PRELOAD"] = it }
         }
-        val log = File(logs, "lav-register-${archName(container.useArm64Ec)}.log")
-        val serverEnv = LaunchEnvironmentBuilder.wineServerPrestartEnvironment(env, container.useArm64Ec)
+        val arch = archName(container.useArm64Ec)
+        val log = File(logs, "lav-register-$arch.log")
         val scope = scopeFactory(container)
         var started = false
+        fun start(command: List<String>, planned: Map<String, String>): Process =
+            ProcessBuilder(command).directory(cwd)
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(log))
+                .apply {
+                    // ProcessBuilder also inherits the host display, independently of baseEnvironment.
+                    environment().remove("DISPLAY")
+                    LaunchEnvironmentBuilder.applyProcessEnvironment(environment(), planned)
+                }.start().also { started = true }
+
         files.noteWineStarted(container)
         try {
+            if (!container.useArm64Ec) {
+                try {
+                    val serverEnv = LaunchEnvironmentBuilder.wineServerPrestartEnvironment(env, false)
+                    val server = start(container.serverCommand("-p"), serverEnv)
+                    val exit = if (server.waitFor(1_200L, TimeUnit.MILLISECONDS)) server.exitValue() else null
+                    if (exit != 0) {
+                        LauncherLogger.info(logs, "LAV", "wineserver -p exit=${exit ?: "timeout"}; continuing with regsvr32")
+                    }
+                } catch (e: IOException) {
+                    LauncherLogger.info(logs, "LAV", "wineserver -p failed (${e.javaClass.simpleName}); continuing with regsvr32")
+                }
+            }
             for (filter in RuntimeInstallState.LAV_FILTERS) {
                 val command = buildList {
                     if (!container.useArm64Ec) add(container.box64Bin.absolutePath)
@@ -65,18 +97,17 @@ internal class LavFilterRegistration(
                     add("/s")
                     add("C:\\windows\\syswow64\\LAVFilters\\$filter")
                 }
-                val process = ProcessBuilder(command).directory(cwd)
-                    .redirectErrorStream(true)
-                    .redirectOutput(ProcessBuilder.Redirect.appendTo(log))
-                    .apply { LaunchEnvironmentBuilder.applyProcessEnvironment(environment(), serverEnv) }
-                    .start()
-                started = true
+                val process = start(command, env)
                 val exit = if (process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) process.exitValue() else null
-                LauncherLogger.info(logs, "LAV", "${container.winePrefix} $filter regsvr32 exit=${exit ?: "timeout"}")
-                if (exit != 0) return false
+                val result = "$arch $filter regsvr32 exit=${exit ?: "timeout"}"
+                if (exit != 0) {
+                    LauncherLogger.error(logs, "LAV", "$result tail=${failureTail(log)}")
+                    return false
+                }
+                LauncherLogger.info(logs, "LAV", result)
             }
             return true
-        } catch (error: java.io.IOException) {
+        } catch (error: IOException) {
             LauncherLogger.error(logs, "LAV", "Unable to start regsvr32: ${error.message}", error)
             return false
         } finally {
@@ -88,6 +119,18 @@ internal class LavFilterRegistration(
             files.noteWineStopped()
         }
     }
+
+    private fun failureTail(log: File): String = runCatching {
+        if (!log.isRegular()) return "(missing)"
+        val tail = RandomAccessFile(log, "r").use { input ->
+            val length = input.length()
+            val size = minOf(4096L, length).toInt()
+            input.seek(length - size)
+            ByteArray(size).also(input::readFully).toString(Charsets.UTF_8)
+        }
+        CrashDoctorEngine.scrubSensitivePaths(tail).lineSequence()
+            .map(String::trim).filter(String::isNotEmpty).joinToString(" | ").ifEmpty { "(empty)" }
+    }.getOrDefault("(unreadable)")
 
     companion object {
         fun softwareDecoderPatches(): List<WineRegistryEntry> {

@@ -136,9 +136,36 @@ class IncrementalTelemetryPackerTest {
     }
 
     @Test
+    fun appStatusIncludesIndependentBoundedLavTailsAndNoSyntheticSessionLog() {
+        val id = IncrementalTelemetryPacker.generateBundleId("app_status", "status", 123L)
+        assertTrue(id.startsWith("status_123_"))
+        fun log(arch: String) = tempFolder.newFile("$arch.log").apply {
+            writeText("outside-tail\n" + "注册中".repeat(9000) + "\n$arch end\n")
+        }
+        val archive = tempFolder.newFile("status.zip")
+        IncrementalTelemetryPacker.pack(
+            TelemetryBundleInput(
+                bundleId = id, sessionId = "status", trigger = "app_status", metadataJson = """{"trigger":"app_status"}""",
+                lavRegisterWow64LogFile = log("wow64"), lavRegisterArm64EcLogFile = log("arm64ec"),
+            ),
+            archive,
+        )
+        ZipFile(archive).use { zip ->
+            assertEquals(3, zip.size())
+            for (arch in listOf("wow64", "arm64ec")) {
+                val entry = checkNotNull(zip.getEntry("lav-register-$arch.log"))
+                assertTrue(entry.size in 65_530L..65_536L)
+                val text = zip.getInputStream(entry).reader().use { it.readText() }
+                assertFalse("outside-tail" in text || '\uFFFD' in text)
+                assertTrue(text.endsWith("$arch end\n"))
+            }
+        }
+    }
+
+    @Test
     fun generatedBundleIdMatchesServerProtocolRegex() {
         val regex = Regex("^[A-Za-z0-9._-]{4,80}$")
-        for (trigger in listOf("session_exit", "manual_capsule", "app_crash", "smoke_test")) {
+        for (trigger in listOf("session_exit", "manual_capsule", "app_crash", "app_status", "smoke_test")) {
             val id = IncrementalTelemetryPacker.generateBundleId(trigger, "1234abcd-ef56-7890")
             assertTrue("Invalid bundleId=$id for trigger=$trigger", regex.matches(id))
         }

@@ -209,8 +209,13 @@ class ShioriRuntimeManager private constructor(
 
     suspend fun initializePrefixIfNeeded(
         onProgress: (RuntimeProgress) -> Unit,
+    ): Result<Unit> = initializePrefixIfNeeded(forceRetryLav = false, onProgress = onProgress)
+
+    suspend fun initializePrefixIfNeeded(
+        forceRetryLav: Boolean,
+        onProgress: (RuntimeProgress) -> Unit = {},
     ): Result<Unit> = install {
-        prefixes.initializeTemplates(onProgress)
+        prefixes.initializeTemplates(onProgress, forceRetryLav = forceRetryLav)
     }.onFailure { LauncherLogger.error(getLogsDir(), "PrefixInit", "initializePrefixIfNeeded failed: ${it.message}", it) }
 
     fun ensurePrefixBootstrappedBlocking(

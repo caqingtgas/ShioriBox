@@ -28,6 +28,17 @@ class LaunchEnvironmentTest {
     private val files get() = manager.files
 
     @Test
+    fun nativePreloadListIncludesOnlyInstalledLibrariesInLocaleFirstOrder() {
+        val image = manager.getImageFsRoot()
+        val native = temp.newFolder("native")
+        assertEquals(null, LaunchEnvironmentBuilder.preloads(native.path, image))
+        val shm = File(image, "usr/lib/libandroid-sysvshm.so").writeFixture()
+        assertEquals(shm.absolutePath, LaunchEnvironmentBuilder.preloads(null, image))
+        val locale = File(native, "libvnlocale.so").writeFixture()
+        assertEquals("${locale.absolutePath}:${shm.absolutePath}", LaunchEnvironmentBuilder.preloads(native.path, image))
+    }
+
+    @Test
     fun turnipTarAndZipUseMetadataAndFailClosedWhenUnsupportedOrIncomplete() {
         val entries = mapOf(
             "meta.json" to """{"schemaVersion":1,"libraryName":"vulkan.ad07xx.so","minApi":27}""",
@@ -127,7 +138,7 @@ class LaunchEnvironmentTest {
         }
         for (safe in listOf(true, false)) {
             val modes = overrides(safe, listOf("xaudio2_9.dll", "mfplat.dll"))
-            assertTrue("winedbg.exe=d" in modes && "winemenubuilder.exe=d" in modes)
+            assertTrue("winedbg.exe=d" in modes && "winemenubuilder.exe=d" in modes && "tabtip.exe=d" in modes)
             assertEquals(safe, "qasf=" in modes)
             assertTrue(modes.none { it.substringBefore('=') in setOf("mfplat", "mfreadwrite", "winegstreamer", "wmvcore") ||
                 it.startsWith("xaudio2") || it.startsWith("xactengine") })

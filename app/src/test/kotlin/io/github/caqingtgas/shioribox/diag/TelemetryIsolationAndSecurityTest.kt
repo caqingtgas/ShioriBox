@@ -1,8 +1,15 @@
 package io.github.caqingtgas.shioribox.diag
 
+import io.github.caqingtgas.shioribox.data.AppPreferences
+import io.github.caqingtgas.shioribox.data.AppPreferencesV4Test
 import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.EventListener
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -47,6 +54,65 @@ class TelemetryIsolationAndSecurityTest {
         assertTrue(checkNotNull(legacy).matches(cfg))
         assertFalse(legacy.matches(cfg.copy(pairingGeneration = 5L)))
         assertEquals(null, SessionTelemetryAnchor.fromBaseline(baseline))
+    }
+
+    @Test
+    fun explicitAppStatusAllowsPausedPairingButNeverGrantsSessionConsent() {
+        val config = TelemetryConfig(false, "https://example.test:443/inbox", "test-value", pairingGeneration = 7L)
+        val status = SessionTelemetryAnchor.captureAppStatus(config)
+        assertTrue(status.matches(config, TRIGGER_APP_STATUS))
+        assertFalse(status.matches(config))
+        assertFalse(status.matches(config, "manual_capsule"))
+        assertFalse(status.matches(config, "session_exit"))
+        assertFalse(status.matches(config, "app_crash"))
+        assertFalse(status.matches(config.copy(bearerToken = ""), TRIGGER_APP_STATUS))
+        assertFalse(status.matches(config.copy(pairingGeneration = 8L), TRIGGER_APP_STATUS))
+        assertFalse(status.matches(config.copy(endpointUrl = "https://other.example.test"), TRIGGER_APP_STATUS))
+        assertFalse(SessionTelemetryAnchor.capture(config, null).matches(config, TRIGGER_APP_STATUS))
+        assertFalse(SessionTelemetryAnchor.captureAppStatus(TelemetryConfig()).matches(config, TRIGGER_APP_STATUS))
+    }
+
+    @Test
+    fun pausedManualSendIsLimitedToTheRequestedStatusBundleAndPinnedPairing() = runBlocking {
+        val prefs = AppPreferences(AppPreferencesV4Test.Preferences().store, AppPreferencesV4Test.Preferences().store) {}
+        val config = prefs.pairTelemetry("https://example.test", "test-value", enabled = false)
+        val anchor = SessionTelemetryAnchor.captureAppStatus(config)
+        val store = TelemetryQueueStore(tempFolder.newFolder("queue"))
+        val requests = mutableListOf<String>()
+        var switchAtRequestCreation = false
+        val client = OkHttpClient.Builder().eventListenerFactory {
+            if (switchAtRequestCreation) prefs.pairTelemetry(config.endpointUrl, "replacement-value", enabled = false)
+            EventListener.NONE
+        }.addInterceptor { chain ->
+            val req = chain.request()
+            val id = req.header("X-Shiori-Bundle-Id")
+            val sha = req.header("X-Shiori-Sha256")
+            val size = checkNotNull(req.body).contentLength()
+            requests += "${req.header("X-Shiori-Trigger")}:$id"
+            val receipt = """{"ok":true,"status":"accepted","bundleId":"$id","sha256":"$sha","bytes":$size}"""
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).message("Created").code(201)
+                .body(receipt.toResponseBody()).build()
+        }.build()
+        val drain = TelemetryDrain(this, prefs, store, TelemetryUploader(client))
+        fun stage(id: String, trigger: String) {
+            val (item, file) = packAndStage(store, id, anchor.pairingGeneration, anchor.targetOrigin, trigger)
+            assertTrue(store.enqueueStaged(item, file))
+        }
+        stage("current_status", TRIGGER_APP_STATUS)
+        stage("old_capsule", "manual_capsule")
+        drain.drainAutomatically()
+        drain.sendManualBundle("old_capsule", anchor)
+        assertTrue(requests.isEmpty())
+        assertTrue(drain.sendManualBundle("current_status", anchor).contains("已上报"))
+        assertTrue(store.isAlreadyUploaded("current_status"))
+        assertEquals(1, store.snapshotStatus().pendingCount)
+        stage("stale_status", TRIGGER_APP_STATUS)
+        switchAtRequestCreation = true
+        assertTrue(runCatching { drain.sendManualBundle("stale_status", anchor) }.isFailure)
+        assertEquals(config.pairingGeneration + 1, prefs.telemetryConfig.value.pairingGeneration)
+        prefs.unpairTelemetry()
+        assertTrue(runCatching { drain.sendManualBundle("stale_status", anchor) }.isFailure)
+        assertEquals(listOf("app_status:current_status"), requests)
     }
 
     @Test
@@ -510,14 +576,15 @@ class TelemetryIsolationAndSecurityTest {
         bundleId: String,
         pairingGeneration: Long,
         targetOrigin: String,
+        trigger: String = "session_exit",
     ): Pair<QueuedTelemetryItem, File> {
         val stagedFile = store.allocateStagingZipFile(bundleId, pairingGeneration)
         val packed = IncrementalTelemetryPacker.pack(
             input = TelemetryBundleInput(
                 bundleId = bundleId,
                 sessionId = "sess_$bundleId",
-                trigger = "session_exit",
-                metadataJson = """{"bundleId":"$bundleId","sessionId":"sess_$bundleId","trigger":"session_exit","pairingGeneration":$pairingGeneration,"targetOrigin":"$targetOrigin"}""",
+                trigger = trigger,
+                metadataJson = """{"bundleId":"$bundleId","sessionId":"sess_$bundleId","trigger":"$trigger","pairingGeneration":$pairingGeneration,"targetOrigin":"$targetOrigin"}""",
             ),
             outputZip = stagedFile,
         )

@@ -596,7 +596,10 @@ internal class SessionMonitor(
         internal fun isVisibleGameWindow(className: String, title: String, width: Int, height: Int): Boolean {
             if (width < 48 || height < 32) return false
             val windowClasses = className.lowercase(Locale.ROOT).split('\u0000', ' ', '\t', '\r', '\n')
-            val shellClasses = setOf("explorer.exe", "desktop", "progman", "workerw", "shell_traywnd", "shell_secondarytraywnd")
+            val shellClasses = setOf(
+                "explorer.exe", "desktop", "progman", "workerw", "shell_traywnd", "shell_secondarytraywnd",
+                "tabtip.exe", "rundll32.exe", "control.exe", "wineboot.exe", "msiexec.exe",
+            )
             return windowClasses.none { it in shellClasses } &&
                 !title.trim().endsWith("Wine desktop", ignoreCase = true)
         }

@@ -105,38 +105,54 @@ internal class TelemetryDrain(
         }
     }
 
-    suspend fun sendManualBundle(bundleId: String, anchor: SessionTelemetryAnchor): String {
-        if (!anchor.matches(preferences.telemetryConfig.value)) {
-            return "远程诊断通道已变更或暂停，本次诊断未发送"
+    suspend fun sendManualBundle(
+        bundleId: String,
+        anchor: SessionTelemetryAnchor,
+        trigger: String? = queueStore.findPendingById(bundleId)?.trigger,
+    ): String {
+        val statusReport = trigger == TRIGGER_APP_STATUS
+        fun failed(message: String): String {
+            if (statusReport) error(message)
+            return message
+        }
+        if (!anchor.matches(preferences.telemetryConfig.value, trigger)) {
+            return failed("远程诊断通道已变更或暂停，本次诊断未发送")
         }
         val authCode = queueStore.snapshotStatus().authenticationErrorCode
-        if (authCode != null) return "认证被拒绝（HTTP $authCode），诊断包已保留，请检查配对信息"
-        return when (val outcome = uploadSingleBundle(bundleId, anchor.pairingGeneration, anchor.targetOrigin)) {
-            is UploadOutcome.Accepted ->
-                if (outcome.duplicate) "现场诊断已确认送达（幂等去重）" else "现场诊断已上报完成"
-            is UploadOutcome.PermanentFailure -> "服务端拒绝本次诊断包（${outcome.messageZh}）"
+        if (authCode != null) return failed("认证被拒绝（HTTP $authCode），诊断包已保留，请检查配对信息")
+        return when (val outcome = uploadSingleBundle(bundleId, anchor, trigger)) {
+            is UploadOutcome.Accepted -> when {
+                statusReport -> "当前应用状态已上报"
+                outcome.duplicate -> "现场诊断已确认送达（幂等去重）"
+                else -> "现场诊断已上报完成"
+            }
+            is UploadOutcome.PermanentFailure -> failed("服务端拒绝本次诊断包（${outcome.messageZh}）")
             is UploadOutcome.RetryableFailure -> when {
-                outcome.authenticationRejected -> outcome.messageZh
-                anchor.matches(preferences.telemetryConfig.value) -> {
+                outcome.authenticationRejected -> failed(outcome.messageZh)
+                !anchor.matches(preferences.telemetryConfig.value, trigger) -> failed("诊断通道已变更或暂停，本次诊断未发送")
+                !preferences.telemetryConfig.value.enabled -> failed("应用状态已暂存队列，可手动补传（${outcome.messageZh}）")
+                else -> {
                     scheduleNextRetryIfNeeded()
-                    "现场诊断已暂存队列，将在稍后或恢复网络时补传（${outcome.messageZh}）"
+                    failed("现场诊断已暂存队列，将在稍后或恢复网络时补传（${outcome.messageZh}）")
                 }
-                else -> "诊断通道已变更或暂停，本次诊断未发送"
             }
         }
     }
 
     private suspend fun uploadSingleBundle(
         bundleId: String,
-        expectedGeneration: Long,
-        expectedOrigin: String,
+        anchor: SessionTelemetryAnchor,
+        trigger: String?,
     ): UploadOutcome = drainMutex.withLock {
         val cfg = preferences.telemetryConfig.value
-        val liveOrigin = normalizedUrlOrigin(cfg.endpointUrl).orEmpty()
-        if (!cfg.isActive || cfg.pairingGeneration != expectedGeneration || liveOrigin != expectedOrigin) {
+        if (!anchor.matches(cfg, trigger)) {
             return@withLock UploadOutcome.RetryableFailure(null, "远程诊断通道已变更或解除，已停止本次上传")
         }
-        val item = queueStore.findAutoSendEligibleById(bundleId, expectedGeneration, expectedOrigin)
+        fun eligibleItem() = queueStore.findAutoSendEligibleById(bundleId, anchor.pairingGeneration, anchor.targetOrigin)
+            ?.takeIf {
+                it.trigger == trigger && it.pairingGeneration == anchor.pairingGeneration && it.targetOrigin == anchor.targetOrigin
+            }
+        val item = eligibleItem()
             ?: return@withLock if (queueStore.isAlreadyUploaded(bundleId)) {
                 UploadOutcome.Accepted(200, duplicate = true, messageZh = "已上传诊断包（$bundleId）")
             } else {
@@ -157,11 +173,7 @@ internal class TelemetryDrain(
                 item = item,
                 zipFile = zipFile,
                 preExecuteAuthorize = {
-                    val live = preferences.telemetryConfig.value
-                    live.isActive &&
-                        live.pairingGeneration == expectedGeneration &&
-                        normalizedUrlOrigin(live.endpointUrl).orEmpty() == expectedOrigin &&
-                        queueStore.findAutoSendEligibleById(bundleId, expectedGeneration, expectedOrigin) != null
+                    anchor.matches(preferences.telemetryConfig.value, trigger) && eligibleItem() != null
                 },
             )
             val doneAt = System.currentTimeMillis()
@@ -171,7 +183,7 @@ internal class TelemetryDrain(
                 is UploadOutcome.PermanentFailure ->
                     queueStore.dropUnretryable(item.bundleId, outcome.messageZh, doneAt)
                 is UploadOutcome.RetryableFailure -> {
-                    recordFailure(queueStore, item, outcome, expectedGeneration, doneAt)
+                    recordFailure(queueStore, item, outcome, anchor.pairingGeneration, doneAt)
                     if (outcome.authenticationRejected) retryJobRef.getAndSet(null)?.cancel()
                 }
             }

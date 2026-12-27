@@ -85,6 +85,7 @@ internal data class TemplateMeta(
     val lavRevision: String,
     val lavDigest: String,
     val lavRegistered: Boolean,
+    val lavFailedAttemptKey: String = "",
 )
 
 /** All mutations are offline. Only the architecture-matched template can seed a game. */
@@ -165,11 +166,12 @@ internal class WinePrefixManager(
         onProgress: (RuntimeProgress) -> Unit,
         preferArm: Boolean = true,
         patchDefaultLocale: Boolean = true,
+        forceRetryLav: Boolean = false,
     ) {
         cleanImage()
         for (arm in listOf(preferArm, !preferArm)) {
             if (!files.hasWine(arm) || (if (arm) files.findFexCoreDlls() == null else !files.box64.isRegular())) continue
-            ensureTemplate(arm, patchDefaultLocale, onProgress)
+            ensureTemplate(arm, patchDefaultLocale, onProgress, forceRetryLav)
         }
         onProgress(RuntimeProgress("prefix", "运行环境初始化完成", 100))
     }
@@ -178,6 +180,7 @@ internal class WinePrefixManager(
         arm: Boolean,
         patchDefaultLocale: Boolean,
         onProgress: (RuntimeProgress) -> Unit,
+        forceRetryLav: Boolean = false,
     ): TemplateMeta {
         val arch = archName(arm)
         val root = files.template(arm)
@@ -198,6 +201,7 @@ internal class WinePrefixManager(
             extractPack(root, pack, changed)
         }
         configureLayout(root)
+        ensureUpdateTimestampDisabled(root, prefix)
         val native = File(wine, if (arm) "lib/wine/aarch64-windows" else "lib/wine/x86_64-windows")
         val system32 = File(prefix, "drive_c/windows/system32")
         val syswow64 = File(prefix, "drive_c/windows/syswow64")
@@ -221,18 +225,29 @@ internal class WinePrefixManager(
             ensureSymlink(File(system32, "libwow64fex.dll"), wowFex.absolutePath)
         }
         val digest = lav.stage(prefix)
+        val attemptKey = "$version|$revision|$digest|app${files.appVersionCode()}"
+        val skipRetry = !forceRetryLav && digest.isNotEmpty() && !changed && !missingHive &&
+            prior?.lavRegistered == false && prior.lavFailedAttemptKey == attemptKey
         val meta = TemplateMeta(arch, version, revision, files.fontRevision(), files.lavRevision(), digest,
-            lavRegistered = digest.isNotEmpty() && prior?.lavRegistered == true && prior.lavDigest == digest && !changed && !missingHive)
+            lavRegistered = digest.isNotEmpty() && prior?.lavRegistered == true && prior.lavDigest == digest && !changed && !missingHive,
+            lavFailedAttemptKey = if (skipRetry) attemptKey else "",
+        )
         if (changed || missingHive || meta != prior) {
             patchPrefix(root, arm, patchDefaultLocale || changed || missingHive)
         }
-        val registered = if (digest.isNotEmpty() && !meta.lavRegistered) {
+        val registered = if (skipRetry) {
+            LauncherLogger.info(logs, "LAV", "Skipping failed $arch registration until update or manual retry")
+            false
+        } else if (digest.isNotEmpty() && !meta.lavRegistered) {
             // A failed re-registration must never leave an earlier success marker behind.
             if (prior?.lavRegistered == true) writeMeta(root, TEMPLATE_META, meta)
             onProgress(RuntimeProgress("prefix", "注册 $arch LAV 软解码器…", 96))
             register(root, arm)
         } else meta.lavRegistered
-        val result = meta.copy(lavRegistered = registered)
+        val result = meta.copy(
+            lavRegistered = registered,
+            lavFailedAttemptKey = if (!registered && digest.isNotEmpty()) attemptKey else "",
+        )
         writeMeta(root, TEMPLATE_META, result)
         LauncherLogger.info(logs, "PrefixInit",
             "$arch template ready in ${TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)}ms; LAV registered=$registered")
@@ -242,7 +257,7 @@ internal class WinePrefixManager(
     private fun register(root: File, arm: Boolean): Boolean {
         val container = WineContainer(arm, files.getWineRoot(arm), files.getImageFsRoot(), root)
         val ok = lav.register(container)
-        if (!ok) LauncherLogger.error(logs, "LAV", "Registration incomplete for ${container.winePrefix}; retry on next cold start")
+        if (!ok) LauncherLogger.error(logs, "LAV", "Registration incomplete for ${archName(arm)}")
         return ok
     }
 
@@ -306,7 +321,7 @@ internal class WinePrefixManager(
     ): File {
         val root = files.game(key, arm)
         cleanImage()
-        val templateMeta = ensureTemplate(arm, true, onProgress)
+        val templateMeta = ensureTemplate(arm, true, onProgress, forceRetryLav = false)
         val template = File(files.template(arm), ".wine")
         val prefix = File(root, ".wine")
         ArchiveExtractor.createDirectoriesNoFollow(files.filesRootDir, prefix)
@@ -320,6 +335,7 @@ internal class WinePrefixManager(
         }
         mirrorSystemAndUsers(template, prefix)
         configureLayout(root)
+        ensureUpdateTimestampDisabled(root, prefix)
         check(validSkeleton(prefix)) { "作品 Wine 目录修复失败：$key/${templateMeta.arch}" }
         val inherited = fresh || (old?.lavRegistered == true && old.lavDigest == templateMeta.lavDigest &&
             old.protonRevision == templateMeta.protonRevision && !needsRepair)
@@ -375,6 +391,10 @@ internal class WinePrefixManager(
                 }
             }
         }
+    }
+
+    private fun ensureUpdateTimestampDisabled(root: File, prefix: File) {
+        ArchiveExtractor.writeTextIfChangedNoFollow(root, File(prefix, ".update-timestamp"), "disable\n")
     }
 
     private fun configureLayout(root: File) {

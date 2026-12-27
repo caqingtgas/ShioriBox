@@ -331,10 +331,10 @@ class EngineAndDllTest {
         File(game, "winmm.dll").writeText("unknown")
         assertFalse(HookDllScanner.scanDirectory(game, PeArchitecture.X86_32)
             .single { it.dllBaseName == "winmm" }.safeToAutoOverride)
-        assertEquals("winedbg.exe=d", HookDllScanner.buildWineDllOverrides(
+        assertEquals("tabtip.exe=d;winedbg.exe=d", HookDllScanner.buildWineDllOverrides(
             listOf(candidate), extraOverrides = mapOf(
                 "winedbg.exe" to "D", "d3d9" to "d", "kernel32" to "d", "*winedbg.exe" to "d",
-                "fake.exe" to "d", "conhost.exe.dll" to "d",
+                "fake.exe" to "d", "conhost.exe.dll" to "d", "TabTip.exe" to "d",
             ),
         ))
     }

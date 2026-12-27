@@ -47,6 +47,15 @@ class FastGameStorageV4Test {
 
     private suspend fun sync() = manager.syncModifiedFilesBackToExternal(path).getOrThrow()
 
+    private fun restoreLegacyManifest(sourcePath: String = path): File {
+        val legacy = meta().copy(schemaVersion = 1, sourceDirPath = sourcePath, generation = "")
+        assertTrue(control.delete())
+        assertTrue(File(internal, FastGameStorageManager.META_FILENAME).delete())
+        return File(internal, FastGameStorageManager.LEGACY_META_FILENAME).apply {
+            writeText(Json.encodeToString(legacy))
+        }
+    }
+
     @Test fun compactPrivateMetadataAndEmptyDirectories() = runBlocking {
         File(external, "empty/savedata").mkdirs()
         File(external, ".shiori_fast_meta.json").writeText("spoof")
@@ -300,6 +309,144 @@ class FastGameStorageV4Test {
         assertEquals(slot, meta().conflicts.single().relPath)
         assertEquals("here", inside.readText())
         assertEquals("away", outside.readText())
+    }
+
+    @Test fun startupNormalizesLegacySourceAndChecksNamesSeparatelyAcrossVolumes() = runBlocking {
+        import()
+        val legacy = restoreLegacyManifest("$path/./")
+        val externalSlot = File(external, "SAVE/SLOT.dat")
+        assertTrue(externalSlot.parentFile!!.mkdir())
+        assertTrue(outside.renameTo(externalSlot))
+        assertTrue(outside.parentFile!!.delete())
+        File(internal, "old?.dxvk-cache").writeText("transient")
+        val next = manager()
+        next.cleanupOrphanStagingAndRefresh()
+        assertFalse(legacy.exists())
+        assertEquals(path, meta().sourceDirPath)
+        assertEquals(2, meta().schemaVersion)
+        assertEquals(FastGameCopyPhase.READY, next.getStateForDir(path)?.phase)
+        assertNotNull(next.resolveReadyExecutable(path, "game.exe"))
+        assertTrue(next.discardCorruptCopy(path).isFailure)
+        assertTrue(next.acquireSessionOccupancy(path, "legacy"))
+        inside.change("play")
+        assertTrue(next.markSessionPendingSync(path, "legacy"))
+        assertEquals(1, next.syncModifiedFilesBackToExternal(path, sessionId = "legacy").getOrThrow().syncedFileCount)
+        assertTrue(next.releaseSessionOccupancy(path, "legacy"))
+        assertEquals("play", externalSlot.readText())
+        assertFalse(outside.exists())
+        manager().releaseFastCopy(path, { false }).getOrThrow()
+        assertFalse(internal.exists())
+        assertEquals("play", externalSlot.readText())
+    }
+
+    @Test fun inaccessibleLegacySourceKeepsRescueAndUnblocksDiscardAfterFailedRefresh() = runBlocking {
+        import()
+        val legacy = restoreLegacyManifest()
+        val moved = File(temp.root, "offline")
+        assertTrue(external.renameTo(moved))
+        val logs = temp.newFolder("events")
+        val next = FastGameStorageManager(root, { Long.MAX_VALUE }, logsDir = logs)
+        next.refreshKnownExternalDirs(listOf(path))
+        val state = checkNotNull(next.getStateForDir(path))
+        assertEquals(FastGameCopyPhase.CORRUPT, state.phase)
+        assertEquals("原游戏目录不存在或无法访问，高速副本已保留；可导出救援存档或直接丢弃高速副本", state.lastSyncErrorZh)
+        assertTrue(legacy.isFile)
+        assertTrue(File(logs, LauncherLogger.LOG_FILENAME).readLines().any {
+            "[E/FastStorage]" in it && "Refresh/migrate failed for dirKey=$key" in it && "原游戏目录" in it
+        })
+        val rescue = File(temp.root, "rescue.zip")
+        assertEquals(1, next.recoverFastSaves(path, rescue).getOrThrow())
+        next.discardCorruptCopy(path).getOrThrow()
+        assertNull(next.getStateForDir(path))
+        assertFalse(internal.exists())
+        assertFalse(control.exists())
+        assertEquals("zero", File(moved, slot).readText())
+        assertTrue(rescue.isFile)
+    }
+
+    @Test fun failedLegacyMigrationWithReadableSourceCanStillBeDiscarded() = runBlocking {
+        import()
+        restoreLegacyManifest()
+        File(internal, "save/SLOT.dat").writeText("ambiguous")
+        val next = manager()
+        next.refreshKnownExternalDirs(listOf(path))
+        assertEquals(FastGameCopyPhase.CORRUPT, next.getStateForDir(path)?.phase)
+        assertTrue(next.getStateForDir(path)?.lastSyncErrorZh.orEmpty().contains("重名"))
+        next.discardCorruptCopy(path).getOrThrow()
+        assertFalse(internal.exists())
+        assertEquals("zero", outside.readText())
+    }
+
+    @Test fun forceDiscardClearsOnlyThisCopyAndAllBackupSuffixesWithoutSyncOrLinkTraversal() = runBlocking {
+        import()
+        inside.change("here")
+        outside.change("away")
+        assertEquals(FastSyncOutcome.CONFLICTS_PENDING, sync().outcome)
+        val backups = listOf(".$key.bak_old", "$key.bak", "$key.bak.2").map { name ->
+            File(root, name).apply { mkdirs() }
+        }
+        val other = File(root, ".0000000000000000.bak_other").apply { mkdirs() }
+        Files.createSymbolicLink(File(backups.first(), "linked").toPath(), external.toPath())
+        Files.createSymbolicLink(File(internal, "linked").toPath(), outside.toPath())
+        var called = false
+        manager.forceDiscardFastCopy(path, { false }) { action ->
+            called = true
+            assertTrue(manager.isBusyForDir(path))
+            assertTrue(manager.forceDiscardFastCopy(path, { false }).isFailure)
+            assertTrue(internal.isDirectory)
+            action()
+            assertFalse(internal.exists())
+        }.getOrThrow()
+        assertTrue(called)
+        assertNull(manager.getStateForDir(path))
+        assertFalse(control.exists())
+        assertTrue(backups.none(File::exists))
+        assertTrue(other.isDirectory)
+        assertEquals("away", outside.readText())
+        assertEquals("MZ-test", File(external, "game.exe").readText())
+        assertTrue(File(temp.root, "logs/launcher.log").readText().contains("Force-discarded fast copy dirKey=$key"))
+    }
+
+    @Test fun forceDiscardRequiresBothLocksAndAStillInactiveSession() = runBlocking {
+        import()
+        assertTrue(manager.acquireSessionOccupancy(path, "session"))
+        assertTrue(manager.forceDiscardFastCopy(path, { false }).isFailure)
+        assertTrue(manager.abortSessionOccupancy(path, "session"))
+        assertTrue(manager.forceDiscardFastCopy(path, { true }).isFailure)
+        assertTrue(manager.forceDiscardFastCopy(path, { false }) {}.isFailure)
+        var active = false
+        assertTrue(manager.forceDiscardFastCopy(path, { active }) { action ->
+            active = true
+            action()
+        }.isFailure)
+        assertTrue(inside.isFile && control.isFile)
+        assertEquals("zero", outside.readText())
+        manager.forceDiscardFastCopy(path, { false }).getOrThrow()
+        assertFalse(internal.exists())
+    }
+
+    @Test fun forceDiscardRejectsSymlinkedRootsAndUnlinksOnlyTheControlLink() = runBlocking {
+        import()
+        val metaRoot = control.parentFile!!
+        val savedMeta = File(temp.root, "saved-meta")
+        assertTrue(metaRoot.renameTo(savedMeta))
+        Files.createSymbolicLink(metaRoot.toPath(), external.toPath())
+        assertTrue(manager.forceDiscardFastCopy(path, { false }).isFailure)
+        assertTrue(inside.isFile)
+        Files.delete(metaRoot.toPath())
+        assertTrue(savedMeta.renameTo(metaRoot))
+        val savedRoot = File(temp.root, "saved-root")
+        assertTrue(root.renameTo(savedRoot))
+        Files.createSymbolicLink(root.toPath(), external.toPath())
+        assertTrue(manager.forceDiscardFastCopy(path, { false }).isFailure)
+        assertTrue(control.isFile)
+        Files.delete(root.toPath())
+        assertTrue(savedRoot.renameTo(root))
+        assertTrue(control.delete())
+        Files.createSymbolicLink(control.toPath(), outside.toPath())
+        manager.forceDiscardFastCopy(path, { false }).getOrThrow()
+        assertFalse(Files.isSymbolicLink(control.toPath()))
+        assertEquals("zero", outside.readText())
     }
 
     @Test fun corruptMetaAndTruncatedExecutableHaveReadOnlySalvageExit() = runBlocking {
