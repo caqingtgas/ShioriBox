@@ -5,6 +5,8 @@ import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
 import java.io.File
 import java.nio.file.Files
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -153,7 +155,36 @@ class WinePrefixManagerTest {
         val template = manager.getTemplateDir(true)
         val meta = File(template, ".wine/.shiori_template_meta.json")
         assertTrue(meta.isRegular() && "11.0-7" in meta.readText())
-        assertFalse(File(template, ".wine/.update-timestamp").exists())
+        assertEquals("disable\n", File(template, ".wine/.update-timestamp").readText())
+    }
+
+    @Test
+    fun bothTemplatesAndExistingGameHomesDisableWinebootUpdatesWithoutRewritingSavesOrHives() {
+        for (arm in listOf(true, false)) files.seedStack(arm)
+        manager.ensurePrefixBootstrappedBlocking()
+        for (arm in listOf(true, false)) {
+            val templateMarker = File(files.template(arm), ".wine/.update-timestamp")
+            assertEquals("disable\n", templateMarker.readText())
+            val home = manager.ensurePrefixBootstrappedBlocking("sample", arm)
+            val marker = File(home, ".wine/.update-timestamp")
+            assertEquals("disable\n", marker.readText())
+            assertFalse(Files.isSameFile(marker.toPath(), templateMarker.toPath()))
+            val hive = File(home, ".wine/user.reg").apply { appendText("\n[Custom]\n\"slot\"=\"kept\"\n") }
+            val before = hive.readText()
+            val save = File(home, ".wine/drive_c/users/xuser/Documents/slot.dat").writeFixture("saved")
+            assertTrue(marker.delete())
+            templateMarker.writeText("123456")
+            manager.ensurePrefixBootstrappedBlocking("sample", arm, false)
+            for (file in listOf(templateMarker, marker)) {
+                assertEquals("disable\n", file.readText())
+                assertTrue(file.setLastModified(1_600_000_000_000L))
+            }
+            manager.ensurePrefixBootstrappedBlocking("sample", arm, false)
+            assertEquals(1_600_000_000_000L, marker.lastModified())
+            assertEquals(1_600_000_000_000L, templateMarker.lastModified())
+            assertEquals(before, hive.readText())
+            assertEquals("saved", save.readText())
+        }
     }
 
     @Test
@@ -182,14 +213,18 @@ class WinePrefixManagerTest {
             files.seedStack(arm)
             if (!arm) assertTrue(files.box64.writeFixture("#!/bin/sh\nexec \"\$@\"\n").setExecutable(true))
             for (bin in listOf("wine", "wineserver")) {
-                val script = "#!/bin/sh\nprintf '%s %s\\n' \"\$WINEPREFIX\" \"\$*\" >> '${invocations.path}'\nexit 0\n"
+                val script = "#!/bin/sh\nread marker < \"\$WINEPREFIX/.update-timestamp\"\n" +
+                    "[ \"\$marker\" = disable ] || exit 1\n" +
+                    "printf '%s %s\\n' \"\$WINEPREFIX\" \"\$*\" >> '${invocations.path}'\nexit 0\n"
                 assertTrue(File(files.getWineRoot(arm), "bin/$bin").writeFixture(script).setExecutable(true))
             }
         }
         prefixes.initializeTemplates({})
         assertEquals(setOf("arm64ec", "wow64"), manager.getStatus().lavRegisteredArchs)
-        assertEquals(8, invocations.readLines().size)
-        for (group in invocations.readLines().chunked(4)) {
+        val calls = invocations.readLines()
+        assertEquals(9, calls.size)
+        assertEquals("${files.template(false)}/.wine -p", calls[4])
+        for (group in listOf(calls.take(4), calls.takeLast(4))) {
             RuntimeInstallState.LAV_FILTERS.forEachIndexed { index, filter ->
                 assertTrue(group[index].contains("syswow64\\regsvr32.exe /s C:\\windows\\syswow64\\LAVFilters\\$filter"))
             }
@@ -205,21 +240,54 @@ class WinePrefixManagerTest {
         dest.writeText("other")
         prefixes.initializeTemplates({})
         assertEquals("hello", dest.readText())
-        assertEquals(8, invocations.readLines().size)
+        assertEquals(9, invocations.readLines().size)
         File(files.lav, "LAVVideo.ax").writeText("fixed")
         prefixes.initializeTemplates({})
-        assertEquals(16, invocations.readLines().size)
+        assertEquals(18, invocations.readLines().size)
         assertEquals("fixed", dest.readText())
     }
 
     @Test
-    fun failedRegistrationDoesNotStampAndRetriesAfterConfirmedFlush() {
+    fun wow64HeadlessRegistrationUsesDistinctServerAndClientProfilesEvenWhenPrestartFails() {
+        files.seedBase()
+        files.seedStack(false)
+        val proc = temp.newFolder("proc")
+        val invocations = temp.newFile("env")
+        val registration = LavFilterRegistration(files, 2000L) {
+            WineProcessScope(it, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 })
+        }
+        val shm = File(files.getImageFsRoot(), "usr/lib/libandroid-sysvshm.so").writeFixture()
+        val trace = "printf '%s\\n' \"\$1|\$DISPLAY|\$BOX64_MMAP32|\$BOX64_AVX|\$BOX64_DYNAREC|" +
+            "\$BOX64_DYNAREC_STRONGMEM|\$BOX64_DYNAREC_BIGBLOCK|\$BOX64_DYNAREC_CALLRET|" +
+            "\$BOX64_DYNAREC_FASTNAN|\$LD_PRELOAD|\$WINEDLLOVERRIDES\" >> '${invocations.path}'\n"
+        assertTrue(files.box64.writeFixture("#!/bin/sh\nexec \"\$@\"\n").setExecutable(true))
+        val wineRoot = files.getWineRoot(false)
+        assertTrue(File(wineRoot, "bin/wineserver")
+            .writeFixture("#!/bin/sh\n$trace\nif [ \"\$1\" = -p ]; then exit 2; fi\nexit 0\n").setExecutable(true))
+        assertTrue(File(wineRoot, "bin/wine").writeFixture("#!/bin/sh\n$trace\nexit 0\n").setExecutable(true))
+
+        WinePrefixManager(files, registration).initializeTemplates({})
+        val calls = invocations.readLines()
+        val suffix = "|${shm.absolutePath}|winemenubuilder.exe=d;winedbg.exe=d;mscoree=d;mshtml=d;tabtip.exe=d"
+        assertEquals("-p||0|0|1|2|0|0|0$suffix", calls.first())
+        assertEquals(List(3) { "C:\\windows\\syswow64\\regsvr32.exe||0|0|1|1|1|1|1$suffix" }, calls.subList(1, 4))
+        assertTrue(calls.last().startsWith("-k15|"))
+        assertTrue(File(files.getLogsDir(), LauncherLogger.LOG_FILENAME).readText().contains("wineserver -p exit=2"))
+        assertEquals(setOf("wow64"), manager.getStatus().lavRegisteredArchs)
+    }
+
+    @Test
+    fun failedRegistrationBacksOffUntilTheAppOrRuntimeChangesOrTheUserRetries() {
         files.seedStack(true)
         for (name in RuntimeInstallState.LAV_FILTERS) File(files.lav, name).writeFixture("codec")
         val wine = File(files.getWineRoot(true), "bin/wine")
         val server = File(files.getWineRoot(true), "bin/wineserver")
         val log = temp.newFile("commands")
-        wine.writeFixture("#!/bin/sh\nexit 4\n").setExecutable(true)
+        val allow = File(temp.root, "retry")
+        val lavLog = File(files.getLogsDir(), "lav-register-arm64ec.log")
+        lavLog.writeText("outside-tail\n" + " ".repeat(5000))
+        wine.writeFixture("#!/bin/sh\n[ -f '${allow.path}' ] && exit 0\n" +
+            "printf 'failed to register\\n\\nBearer hiddenValue\\n/storage/example/private.sav\\n'\nexit 137\n").setExecutable(true)
         server.writeFixture("#!/bin/sh\nprintf '%s\\n' \"\$*\" >> '${log.path}'\nexit 0\n").setExecutable(true)
         val proc = temp.newFolder("proc")
         val loader = LavFilterRegistration(files, 2000) {
@@ -230,10 +298,61 @@ class WinePrefixManagerTest {
         assertEquals(listOf("-k15"), log.readLines())
         assertTrue(manager.getStatus().lavRegisteredArchs.isEmpty())
         assertEquals(null, files.pendingContainer())
-        wine.writeFixture("#!/bin/sh\nexit 0\n")
+        val launcher = File(files.getLogsDir(), LauncherLogger.LOG_FILENAME)
+        val report = launcher.readLines().single { "[E/LAV]" in it && "exit=137" in it }
+        assertTrue("failed to register" in report)
+        assertFalse("outside-tail" in report || "hiddenValue" in report || "private.sav" in report || "|  |" in report)
+        val meta = File(files.template(true), ".wine/.shiori_template_meta.json")
+        fun saved() = files.json.decodeFromString<TemplateMeta>(meta.readText())
+        assertEquals(0, files.appVersionCode())
+        val failed = saved()
+        assertEquals("${failed.protonVersion}|${failed.protonRevision}|${failed.lavDigest}|app0", failed.lavFailedAttemptKey)
+        prefixes.prepareGame("a", true, false) {}
+        prefixes.prepareGame("b", true, false) {}
+        assertEquals(1, log.readLines().size)
+        assertEquals(2, launcher.readLines().count { "Skipping failed arm64ec registration" in it })
+        meta.writeText(Json.encodeToString(failed.copy(lavFailedAttemptKey = "")))
+        assertFalse("lavFailedAttemptKey" in meta.readText())
         prefixes.initializeTemplates({})
+        assertEquals(2, log.readLines().size)
+        meta.writeText(meta.readText().replace("|app0", "|app25"))
+        prefixes.initializeTemplates({})
+        assertEquals(3, log.readLines().size)
+        File(files.lav, "LAVVideo.ax").writeText("new codec")
+        prefixes.initializeTemplates({})
+        assertEquals(4, log.readLines().size)
+        wine.appendText("\n# new runtime\n")
+        prefixes.initializeTemplates({})
+        assertEquals(5, log.readLines().size)
+        File(files.template(true), ".wine/userdef.reg").delete()
+        prefixes.initializeTemplates({})
+        assertEquals(6, log.readLines().size)
+        allow.writeText("ok")
+        prefixes.initializeTemplates({}, forceRetryLav = true)
         assertEquals(setOf("arm64ec"), manager.getStatus().lavRegisteredArchs)
-        assertEquals(listOf("-k15", "-k15"), log.readLines())
+        assertEquals("", saved().lavFailedAttemptKey)
+        assertEquals(List(7) { "-k15" }, log.readLines())
+    }
+
+    @Test
+    fun timeoutAlsoReportsTheFilterLogBeforeFlushing() {
+        files.seedBase()
+        files.seedStack(true)
+        val proc = temp.newFolder("proc")
+        val wine = File(files.getWineRoot(true), "bin/wine")
+        val server = File(files.getWineRoot(true), "bin/wineserver")
+        val calls = temp.newFile("calls")
+        wine.writeFixture("#!/bin/sh\necho pending-filter\n/bin/sleep 0.4\n").setExecutable(true)
+        server.writeFixture("#!/bin/sh\necho \"\$1\" >> '${calls.path}'\n").setExecutable(true)
+        val registration = LavFilterRegistration(files, 100) {
+            WineProcessScope(it, proc = proc, myPid = 10, myUid = 111, uidOf = { 111 })
+        }
+        WinePrefixManager(files, registration).initializeTemplates({})
+        assertTrue(File(files.getLogsDir(), LauncherLogger.LOG_FILENAME).readLines().any {
+            "[E/LAV]" in it && "exit=timeout" in it && "pending-filter" in it
+        })
+        assertEquals(listOf("-k15"), calls.readLines())
+        assertEquals(null, files.pendingContainer())
     }
 
     @Test

@@ -12,6 +12,7 @@ import io.github.caqingtgas.shioribox.core.rules.HotfixRulesStore
 import io.github.caqingtgas.shioribox.data.GameLibraryRepository.LogcatCaptureResult
 import io.github.caqingtgas.shioribox.diag.MultiEngineLogCollector
 import io.github.caqingtgas.shioribox.runtime.ArchiveExtractor
+import io.github.caqingtgas.shioribox.runtime.FastGameCopyPhase
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
@@ -131,6 +132,8 @@ internal class DiagnosticExporter(
                 LauncherLogger.LOG_FILENAME,
                 XServerTelemetry.LOG_FILENAME,
                 "vulkan_wrapper.log",
+                "lav-register-wow64.log",
+                "lav-register-arm64ec.log",
             )
             for (name in pinnedLogNames) {
                 val f = File(logsDir, name)
@@ -342,7 +345,13 @@ internal class DiagnosticExporter(
 
         appendLine("\n=== Games DB ===")
         runCatching { gameDao.listAll() }.getOrDefault(emptyList()).forEach { g ->
-            val storageLocation = if (fastGameStorageManager?.resolveReadyExecutable(g.gameDirPath, g.executableName) != null) "FAST_INTERNAL" else "EXTERNAL"
+            val storageLocation = if (fastGameStorageManager?.resolveReadyExecutable(g.gameDirPath, g.executableName) != null) {
+                "FAST_INTERNAL"
+            } else when (fastGameStorageManager?.getStateForDir(g.gameDirPath)?.phase) {
+                FastGameCopyPhase.CORRUPT -> "CORRUPT_FAST(FALLBACK_EXT)"
+                null, FastGameCopyPhase.NOT_IMPORTED -> "EXTERNAL"
+                else -> "FAST_PENDING(FALLBACK_EXT)"
+            }
             appendLine(
                 "- title=${g.title} [${g.variantLabel}] primary=${g.isPrimaryLaunch} autoFit=${g.autoFitWindow} " +
                     "| engine=${g.engineId}(${g.peArchitecture}) | locale=${g.selectedLocale}/${g.recommendedLocale} " +
@@ -418,6 +427,16 @@ internal class DiagnosticExporter(
         }
 
         appendLine("\n=== Key Prefix & Renderer DLLs ===")
+        val timestamp = File(winePrefix, ".update-timestamp")
+        val content = if (Files.isRegularFile(timestamp.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            runCatching {
+                Files.newInputStream(timestamp.toPath(), LinkOption.NOFOLLOW_LINKS).bufferedReader().use { reader ->
+                    val chars = CharArray(16)
+                    String(chars, 0, reader.read(chars).coerceAtLeast(0)).replace("\r", "").replace("\n", "")
+                }
+            }.getOrDefault("(read err)")
+        } else ""
+        appendLine("  .update-timestamp: exists=${timestamp.exists()} len=${timestamp.length()} content=$content")
         listOf(
             File(winePrefix, "drive_c/windows/system32/kernel32.dll"),
             File(winePrefix, "drive_c/windows/system32/wow64.dll"),

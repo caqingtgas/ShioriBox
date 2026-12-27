@@ -165,6 +165,7 @@ internal data class FastGameMeta(
     val conflicts: List<FastSaveConflict> = emptyList(),
     val skippedLargeFiles: List<String> = emptyList(),
     val pendingRefreshFiles: List<String> = emptyList(),
+    val legacyCaseDifferences: Boolean = false,
 ) {
     val pending get() = sessionDirty || !lastSyncErrorZh.isNullOrBlank() ||
         conflicts.isNotEmpty() || skippedLargeFiles.isNotEmpty()
@@ -213,10 +214,21 @@ internal object RuntimeSavePaths {
 class FastGameStorageManager internal constructor(
     private val fastGamesRoot: File,
     private val availableBytesProvider: () -> Long,
+    private val logsDir: File?,
 ) {
-    constructor(context: Context, fastGamesRoot: File = File(context.applicationContext.filesDir, "fast_games")) : this(
+    // Keep the two-argument JVM constructor and trailing-lambda callers.
+    internal constructor(fastGamesRoot: File, availableBytesProvider: () -> Long) :
+        this(fastGamesRoot, availableBytesProvider, File(fastGamesRoot.absoluteFile.parentFile, "logs"))
+
+    @JvmOverloads
+    constructor(
+        context: Context,
+        fastGamesRoot: File = File(context.applicationContext.filesDir, "fast_games"),
+        logsDir: File? = File(fastGamesRoot.absoluteFile.parentFile, "logs"),
+    ) : this(
         fastGamesRoot = fastGamesRoot,
         availableBytesProvider = { queryAvailableBytes(fastGamesRoot) },
+        logsDir = logsDir,
     )
 
     private val metaRoot = File(fastGamesRoot.absoluteFile.parentFile, "fast_game_meta")
@@ -252,33 +264,54 @@ class FastGameStorageManager internal constructor(
             _states.update { if (state == null) it - norm else it + (norm to state) }
         }
 
-        fun corrupt() = state(phase = FastGameCopyPhase.CORRUPT, error = CORRUPT_WARNING)
+        fun corrupt(reason: String = CORRUPT_WARNING) = state(phase = FastGameCopyPhase.CORRUPT, error = reason)
+
+        fun refreshFailure(e: Exception): FastGameStorageState {
+            if (logsDir != null) {
+                LauncherLogger.error(logsDir, "FastStorage",
+                    "Refresh/migrate failed for dirKey=$key: ${e.javaClass.simpleName}: ${e.message}", e)
+            }
+            val detail = e.message?.lineSequence()?.firstOrNull()?.take(120)
+            return corrupt(when {
+                detail == LEGACY_SOURCE_UNAVAILABLE -> LEGACY_SOURCE_UNAVAILABLE
+                detail == CORRUPT_WARNING -> CORRUPT_WARNING
+                detail.isNullOrBlank() -> "高速副本检查失败（${e.javaClass.simpleName}），已保留文件"
+                else -> "高速副本检查失败：$detail"
+            })
+        }
+
         fun canResolve(meta: FastGameMeta): Boolean {
             val live = _states.value[norm]
             return live?.phase != FastGameCopyPhase.CORRUPT && meta.pendingRefreshFiles.isEmpty() &&
                 if (owner == null) !meta.pending else live?.sessionPhase == FastSessionPhase.RUNNING
         }
 
-        fun backups() = fastGamesRoot.listFiles { file ->
-            BACKUP.matchEntire(file.name)?.groupValues?.get(1) == key
-        }.orEmpty().sortedBy { it.name }
+        fun backups(allSuffixes: Boolean = false): List<File> {
+            if (!fastGamesRoot.existsNoFollow()) return emptyList()
+            return checkNotNull(fastGamesRoot.listFiles { file ->
+                if (allSuffixes) file.name.removePrefix(".").startsWith("$key.bak")
+                else BACKUP.matchEntire(file.name)?.groupValues?.get(1) == key
+            }) { "无法读取高速空间备份目录" }.sortedBy { it.name }
+        }
 
         fun load(): FastGameMeta? {
             check(!Files.isSymbolicLink(fastGamesRoot.toPath()) && !Files.isSymbolicLink(metaRoot.toPath())) {
                 CORRUPT_WARNING
             }
-            check(backups().isEmpty()) { CORRUPT_WARNING }
+            check(backups().isEmpty()) { "高速空间存在未合并的备份，请先导出救援存档" }
             if (!dir.existsNoFollow() && !control.existsNoFollow()) return null
             check(dir.isDirectoryNoFollow()) { CORRUPT_WARNING }
             if (!control.existsNoFollow()) migrateLegacy(this)
-            return checkNotNull(readManaged(this)) { CORRUPT_WARNING }
+            return checkNotNull(readManaged(this)) { "高速副本清单或身份标记无效，已保留文件" }
         }
 
         fun refresh() {
             if (owner != null) return
-            val snapshot = runCatching {
-                load()?.let { if (hasBrokenExecutable(dir, it)) corrupt() else state(it) }
-            }.getOrElse { corrupt() }
+            val snapshot = try {
+                load()?.let { if (hasBrokenExecutable(dir, it)) corrupt("高速副本中的启动程序缺失或损坏") else state(it) }
+            } catch (e: Exception) {
+                refreshFailure(e)
+            }
             publish(snapshot)
         }
     }
@@ -430,8 +463,8 @@ class FastGameStorageManager internal constructor(
         return try {
             val meta = copy.load() ?: return null
             copy.dir.takeIf { copy.canResolve(meta) }
-        } catch (_: Exception) {
-            if (copy.owner == null) copy.publish(copy.corrupt())
+        } catch (e: Exception) {
+            if (copy.owner == null) copy.publish(copy.refreshFailure(e))
             null
         } finally {
             copy.lock.unlock()
@@ -449,7 +482,9 @@ class FastGameStorageManager internal constructor(
             // A clean copy with only external edits is waiting to be refreshed on next launch.
             return if (!meta.pending && meta.pendingRefreshFiles.isNotEmpty()) copy.source else copy.dir
         } catch (e: Exception) {
-            if (copy.owner == null) copy.publish(copy.corrupt())
+            if (copy.owner == null && _states.value[copy.norm]?.phase != FastGameCopyPhase.CORRUPT) {
+                copy.publish(copy.refreshFailure(e))
+            }
             throw IllegalStateException("高速副本损坏，请先使用救援导出保留存档", e)
         } finally {
             copy.lock.unlock()
@@ -472,8 +507,8 @@ class FastGameStorageManager internal constructor(
                 if (copy.owner == null) copy.publish(copy.corrupt())
                 null
             } else copy.dir to exe
-        } catch (_: Exception) {
-            if (copy.owner == null) copy.publish(copy.corrupt())
+        } catch (e: Exception) {
+            if (copy.owner == null) copy.publish(copy.refreshFailure(e))
             null
         } finally {
             copy.lock.unlock()
@@ -531,8 +566,8 @@ class FastGameStorageManager internal constructor(
                 val raw = if (control.existsNoFollow()) readJson(control) else if (dir.isDirectoryNoFollow()) {
                     readJson(File(dir, LEGACY_META_FILENAME))
                 } else null
-                val norm = raw?.sourceDirPath?.takeIf { raw.dirKey == key && File(it).isAbsolute &&
-                    normalizeExternalPath(it) == it && computeDirKey(File(it)) == key }
+                val norm = raw?.sourceDirPath?.takeIf { raw.dirKey == key && File(it).isAbsolute }
+                    ?.let(::normalizeExternalPath)?.takeIf { computeDirKey(File(it)) == key }
                     ?: _states.value.values.firstOrNull { it.dirKey == key }?.externalDirPath ?: continue
                 val copy = Copy(norm)
                 // Only a generation paired with this external manifest can be restored by rename.
@@ -575,6 +610,21 @@ class FastGameStorageManager internal constructor(
             val existing = seen.putIfAbsent(RuntimeSavePaths.portable(relative), spelling)
             require(existing == null || existing == spelling) { "存档路径大小写或规范化后重名：$existing、$spelling" }
         }
+
+        fun hasCaseDifferences(other: Names) = seen.any { (key, spelling) ->
+            other.seen[key]?.let { it != spelling && it.equals(spelling, ignoreCase = true) } == true
+        }
+
+        // Keep each volume's actual spelling, including the parent of a newly created slot.
+        fun spellingFor(relative: String): String {
+            val found = seen[RuntimeSavePaths.portable(relative)]?.removeSuffix("/")
+            if (found != null) {
+                require(found.equals(relative, ignoreCase = true)) { "存档路径规范化后重名：$found、$relative" }
+                return found
+            }
+            if ('/' !in relative) return relative
+            return spellingFor(relative.substringBeforeLast('/')) + "/" + relative.substringAfterLast('/')
+        }
     }
 
     private fun scan(
@@ -583,6 +633,7 @@ class FastGameStorageManager internal constructor(
         names: Names = Names(),
         importing: Boolean = false,
         recovering: Boolean = false,
+        migrating: Boolean = false,
     ): Tree {
         check(dir.isDirectoryNoFollow() && dir.canRead()) { "目录不存在或无法读取：${dir.name}" }
         val tree = Tree()
@@ -610,7 +661,10 @@ class FastGameStorageManager internal constructor(
                     return FileVisitResult.CONTINUE
                 }
                 if (!attrs.isRegularFile || RuntimeSavePaths.isControl(rel)) return FileVisitResult.CONTINUE
-                if (!importing && shouldIgnoreForSync(rel)) return FileVisitResult.CONTINUE
+                // The old copy may contain transient renderer logs and caches with nonportable names.
+                if ((!importing || migrating && !RuntimeSavePaths.isProtected(rel)) && shouldIgnoreForSync(rel)) {
+                    return FileVisitResult.CONTINUE
+                }
                 if (!recovering) {
                     RuntimeSavePaths.checkRelative(rel)
                     names.add(rel, false)
@@ -832,28 +886,37 @@ class FastGameStorageManager internal constructor(
         ensureRoots()
         val legacy = File(copy.dir, LEGACY_META_FILENAME)
         check(!File(copy.dir, META_FILENAME).existsNoFollow()) { CORRUPT_WARNING }
-        val old = checkNotNull(readJson(legacy)) { CORRUPT_WARNING }
-        check(old.schemaVersion == 1 && old.dirKey == copy.key && old.sourceDirPath == copy.norm) { CORRUPT_WARNING }
+        val old = checkNotNull(readJson(legacy)) { "旧版高速副本清单缺失或无法读取" }
+        check(old.schemaVersion == 1 && old.dirKey == copy.key && normalizeExternalPath(old.sourceDirPath) == copy.norm) {
+            "旧版高速副本清单与原游戏目录不匹配"
+        }
+        check(copy.source.isDirectoryNoFollow() && copy.source.canRead()) { LEGACY_SOURCE_UNAVAILABLE }
         val ctx = kotlin.coroutines.EmptyCoroutineContext
-        val names = Names()
-        val inside = scan(copy.dir, ctx, names, importing = true)
-        val outside = scan(copy.source, ctx, names)
+        // v1 copied from a case-insensitive volume. Check collisions within each tree independently.
+        val insideNames = Names()
+        val outsideNames = Names()
+        val inside = scan(copy.dir, ctx, insideNames, importing = true, migrating = true)
+        val outside = try {
+            scan(copy.source, ctx, outsideNames)
+        } catch (e: java.nio.file.AccessDeniedException) {
+            throw IllegalStateException(LEGACY_SOURCE_UNAVAILABLE, e)
+        }
         val baseline = linkedMapOf<String, FastGameMetaEntry>()
         val conflicts = mutableListOf<FastSaveConflict>()
         val buffer = ByteArray(COPY_BUFFER_BYTES)
         for ((rel, local) in inside.files) {
-            val other = outside.files[rel]
             if (shouldIgnoreForSync(rel)) {
                 baseline[rel] = FastGameMetaEntry(local.size, local.mtime)
                 continue
             }
-            if (other == null) continue
+            val externalRel = outsideNames.spellingFor(rel)
+            val other = outside.files[externalRel] ?: continue
             if (local == other && !needsDigest(rel, local.size)) {
                 baseline[rel] = FastGameMetaEntry(local.size, local.mtime)
                 continue
             }
             val a = transfer(RuntimeSavePaths.resolve(copy.dir, rel), local, ctx, buffer)!!
-            val b = transfer(RuntimeSavePaths.resolve(copy.source, rel), other, ctx, buffer)!!
+            val b = transfer(RuntimeSavePaths.resolve(copy.source, externalRel), other, ctx, buffer)!!
             if (a != b) conflicts += conflict(rel, local, a, other, b)
             else baseline[rel] = common(local, other, a.takeIf { needsDigest(rel, local.size) })
         }
@@ -864,7 +927,8 @@ class FastGameStorageManager internal constructor(
             totalBytes = baseline.values.sumOf { it.size }, fileCount = baseline.size, copiedAtEpochMs = old.copiedAtEpochMs,
             generation = UUID.randomUUID().toString(), baselineFiles = baseline, conflicts = conflicts,
             sessionDirty = dirty, lastSyncErrorZh = if (dirty) DIRTY_WARNING else null,
-            pendingRefreshFiles = outside.files.keys.filterNot { it in inside.files },
+            legacyCaseDifferences = insideNames.hasCaseDifferences(outsideNames),
+            pendingRefreshFiles = outside.files.keys.filterNot { insideNames.spellingFor(it) in inside.files },
         )
         val pending = stageMeta(copy, meta)
         try {
@@ -969,18 +1033,21 @@ class FastGameStorageManager internal constructor(
             check(source.isDirectoryNoFollow() && source.canRead()) { "原外部目录不可访问，请检查存储权限" }
             val names = Names()
             val internal = scan(dir, ctx, names)
-            val external = scan(source, ctx, names)
+            val outsideNames = if (original.legacyCaseDifferences) Names() else names
+            val external = scan(source, ctx, outsideNames)
             val buffer = ByteArray(COPY_BUFFER_BYTES)
             val paths = linkedSetOf<String>()
             resolution?.let { paths += it.first.relPath }
             paths.addAll(original.conflicts.map { it.relPath })
             paths += internal.files.keys
-            paths += external.files.keys
+            if (original.legacyCaseDifferences) external.files.keys.mapTo(paths, names::spellingFor)
+            else paths += external.files.keys
             val unresolved = original.conflicts.mapTo(hashSetOf()) { it.relPath }
             for (rel in paths) {
                 ctx.ensureActive()
                 val local = internal.files[rel]
-                val other = external.files[rel]
+                val externalRel = if (original.legacyCaseDifferences) outsideNames.spellingFor(rel) else rel
+                val other = external.files[externalRel]
                 val base = baseline[rel]
                 val choice = resolution?.takeIf { it.first.relPath == rel }
                 if (rel in unresolved) check(local != null && other != null) { STALE_CONFLICT }
@@ -1002,7 +1069,7 @@ class FastGameStorageManager internal constructor(
                 }
 
                 val inside = RuntimeSavePaths.resolve(dir, rel)
-                val outside = RuntimeSavePaths.resolve(source, rel)
+                val outside = RuntimeSavePaths.resolve(source, externalRel)
                 val a = local?.let { transfer(inside, it, ctx, buffer)!! }
                 val b = other?.let { transfer(outside, it, ctx, buffer)!! }
                 if (choice != null) check(choice.first == conflict(rel, local!!, a!!, other!!, b!!)) { STALE_CONFLICT }
@@ -1030,13 +1097,13 @@ class FastGameStorageManager internal constructor(
                         skipped += rel
                         continue
                     }
-                    val written = copyVerified(dir, source, rel, local, a!!, other, b, ctx, buffer)
+                    val written = copyVerified(dir, source, rel, externalRel, local, a!!, other, b, ctx, buffer)
                     baseline[rel] = common(local, written, a)
                     count++
                     bytes += local.size
                 } else if (refreshInternal || choice != null) {
                     checkNotNull(other)
-                    val written = copyVerified(source, dir, rel, other, b!!, local, a, ctx, buffer)
+                    val written = copyVerified(source, dir, externalRel, rel, other, b!!, local, a, ctx, buffer)
                     // An updated resource can be several GB. Refresh it once, then resume stat filtering.
                     baseline[rel] = common(written, other, b.takeIf {
                         base?.commonSha256 != null || needsDigest(rel, other.size)
@@ -1082,6 +1149,7 @@ class FastGameStorageManager internal constructor(
         fromRoot: File,
         toRoot: File,
         rel: String,
+        targetRel: String,
         from: Stamp,
         hash: String,
         old: Stamp?,
@@ -1090,7 +1158,7 @@ class FastGameStorageManager internal constructor(
         buffer: ByteArray,
     ): Stamp {
         val src = RuntimeSavePaths.resolve(fromRoot, rel)
-        val dest = RuntimeSavePaths.resolve(toRoot, rel)
+        val dest = RuntimeSavePaths.resolve(toRoot, targetRel)
         val parent = checkNotNull(dest.parentFile)
         ArchiveExtractor.createDirectoriesNoFollow(toRoot, parent)
         val temp = Files.createTempFile(parent.toPath(), ".shiori_tmp_", ".tmp").toFile()
@@ -1101,7 +1169,7 @@ class FastGameStorageManager internal constructor(
             }
             temp.setLastModified(from.mtime)
             // A device import may have landed while the large temporary file was streaming.
-            RuntimeSavePaths.resolve(toRoot, rel)
+            RuntimeSavePaths.resolve(toRoot, targetRel)
             if (old == null) check(!dest.existsNoFollow()) { STALE_CONFLICT }
             else check(transfer(dest, old, ctx, buffer) == oldHash) { STALE_CONFLICT }
             check(from.matches(src)) { STALE_CONFLICT }
@@ -1323,20 +1391,47 @@ class FastGameStorageManager internal constructor(
     /** Explicit destructive action for the confirmation dialog, never part of startup cleanup. */
     suspend fun discardCorruptCopy(externalDirPath: String): Result<Unit> = operation(externalDirPath, refreshOnExit = false) {
         check(!Files.isSymbolicLink(fastGamesRoot.toPath()) && !Files.isSymbolicLink(metaRoot.toPath()))
-        val backups = backups()
-        if (backups.isEmpty() && dir.isDirectoryNoFollow() && !control.existsNoFollow()) {
-            val legacy = readJson(File(dir, LEGACY_META_FILENAME))
-            check(legacy?.schemaVersion != 1 || legacy.dirKey != key || legacy.sourceDirPath != norm) {
-                "发现旧版副本，请先刷新存储状态或导出存档"
+        val backups = backups(allSuffixes = true)
+        if (backups.isEmpty() && _states.value[norm]?.phase != FastGameCopyPhase.CORRUPT) {
+            if (dir.isDirectoryNoFollow() && !control.existsNoFollow()) {
+                val legacy = readJson(File(dir, LEGACY_META_FILENAME))
+                if (legacy?.schemaVersion == 1 && legacy.dirKey == key && normalizeExternalPath(legacy.sourceDirPath) == norm) {
+                    check(!source.isDirectoryNoFollow() || !source.canRead()) {
+                        "发现旧版副本，请先刷新存储状态或导出存档"
+                    }
+                    refresh()
+                }
+            }
+            val managed = readManaged(this)
+            check(managed == null || hasBrokenExecutable(dir, managed)) {
+                "正常副本请使用释放高速空间，以便先回写存档"
             }
         }
-        val managed = readManaged(this)
-        check(backups.isNotEmpty() || managed == null || hasBrokenExecutable(dir, managed)) {
-            "正常副本请使用释放高速空间，以便先回写存档"
-        }
         check(dir.existsNoFollow() || control.existsNoFollow() || backups.isNotEmpty())
-        for (entry in backups + dir) ArchiveExtractor.deleteRecursivelyNoFollow(entry)
-        Files.deleteIfExists(control.toPath())
+        discardFiles(backups)
+    }
+
+    /** Explicit confirmation discards even unsynced data. Never resolve or write a save at the source. */
+    suspend fun forceDiscardFastCopy(
+        externalDirPath: String,
+        sessionActiveCheck: () -> Boolean,
+        deleteRunner: suspend (deleteAction: suspend () -> Unit) -> Unit = { it() },
+    ): Result<Unit> = operation(externalDirPath, refreshOnExit = false) {
+        check(!sessionActiveCheck()) { BUSY }
+        var deleted = false
+        deleteRunner {
+            check(!sessionActiveCheck() && !deleted) { BUSY }
+            check(!Files.isSymbolicLink(fastGamesRoot.toPath()) && !Files.isSymbolicLink(metaRoot.toPath()))
+            currentCoroutineContext().ensureActive()
+            discardFiles(backups(allSuffixes = true))
+            deleted = true
+            if (logsDir != null) LauncherLogger.info(logsDir, "FastStorage", "Force-discarded fast copy dirKey=$key")
+        }
+        check(deleted) { "未执行高速副本清理" }
+    }
+
+    private fun Copy.discardFiles(backups: List<File>) {
+        for (entry in backups + dir + control) ArchiveExtractor.deleteRecursivelyNoFollow(entry)
         publish(null)
     }
 
@@ -1364,6 +1459,7 @@ class FastGameStorageManager internal constructor(
             "ogg", "mp3", "wav", "mp4", "avi", "wmv", "webm", "mkv", "png", "jpg", "jpeg", "webp", "bmp")
         private const val BUSY = "该作品正在运行或执行存储操作，请稍后再试"
         private const val CORRUPT_WARNING = "高速副本或清单异常，已保留文件，请先导出存档"
+        private const val LEGACY_SOURCE_UNAVAILABLE = "原游戏目录不存在或无法访问，高速副本已保留；可导出救援存档或直接丢弃高速副本"
         private const val DIRTY_WARNING = "上次存档同步未完成，请先重试同步或导出存档"
         private const val STALE_CONFLICT = "存档已发生变化，请重新同步并确认版本"
         private const val META_TOO_LARGE = "目录文件清单超过 16 MiB，无法提交内部高速副本"

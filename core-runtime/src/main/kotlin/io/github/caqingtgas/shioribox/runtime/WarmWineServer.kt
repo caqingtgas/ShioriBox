@@ -145,7 +145,8 @@ internal class WineProcessScope(
     private val trustedSystemPaths = listOf("c:\\windows\\system32\\", "c:\\windows\\syswow64\\")
     private val headless = setOf("services.exe", "explorer.exe", "winedevice.exe", "rpcss.exe", "plugplay.exe", "mountmgr.exe", "nsi.exe", "svchost.exe")
     private val sessionHelpers = headless + setOf("wineboot.exe", "start.exe", "wineconsole.exe",
-        "conhost.exe", "winedbg.exe", "winemenubuilder.exe", "regsvr32.exe")
+        "conhost.exe", "winedbg.exe", "winemenubuilder.exe", "regsvr32.exe",
+        "tabtip.exe", "rundll32.exe", "control.exe", "msiexec.exe")
     private val servers = setOf("wineserver", "wineserver32", "wineserver64")
     private val loaders = setOf("box64", "wine", "wine64", "wine-preloader", "wine64-preloader")
 

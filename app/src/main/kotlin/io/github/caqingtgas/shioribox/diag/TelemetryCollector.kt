@@ -6,6 +6,7 @@ import io.github.caqingtgas.shioribox.BuildConfig
 import io.github.caqingtgas.shioribox.data.AppPreferences
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameLibraryRepository
+import io.github.caqingtgas.shioribox.data.prefixFor
 import io.github.caqingtgas.shioribox.runtime.ActiveVnSession
 import io.github.caqingtgas.shioribox.runtime.CanvasFrameSnapshot
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
@@ -21,6 +22,8 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+
+internal const val TRIGGER_APP_STATUS = "app_status"
 
 /** Captures local evidence on IO threads. No HTTP calls and no reads from a different title. */
 internal class TelemetryCollector(
@@ -115,6 +118,8 @@ internal class TelemetryCollector(
             xserverLogFile = log(XServerTelemetry.fileNameForSession(shortId)),
             vulkanWrapperLogFile = log("vulkan_wrapper_$shortId.log"),
             launcherLogFile = log(LauncherLogger.LOG_FILENAME),
+            lavRegisterWow64LogFile = log("lav-register-wow64.log"),
+            lavRegisterArm64EcLogFile = log("lav-register-arm64ec.log"),
             logcatText = logcat,
             x11WindowsText = outcome?.lastX11WindowTree ?: live?.x11WindowTree,
             hangXrayText = outcome?.lastThreadSnapshot ?: live?.threadSnapshot,
@@ -123,6 +128,44 @@ internal class TelemetryCollector(
             envSnapshotText = snapshot,
             engineLogs = engineLogs,
             canvasSnapshotJpeg = canvas?.jpegBytes,
+        )
+        return bundleId.takeIf { enqueue(input, anchor, now) }
+    }
+
+    suspend fun collectAppStatus(
+        selectedGame: GameEntryEntity?,
+        note: String,
+        anchor: SessionTelemetryAnchor,
+    ): String? {
+        if (!anchor.matches(preferences.telemetryConfig.value, TRIGGER_APP_STATUS)) return null
+        val now = System.currentTimeMillis()
+        val sessionId = "status_$now"
+        val bundleId = IncrementalTelemetryPacker.generateBundleId(TRIGGER_APP_STATUS, sessionId, now)
+        val status = runCatching { runtimeManager.getStatus() }.getOrNull()
+        val snapshot = runCatching {
+            val home = if (selectedGame != null && !selectedGame.isWebEntry() && status != null) {
+                runtimeManager.prefixFor(selectedGame, status)
+            } else null
+            repository.buildEnvironmentSnapshotForTelemetry(status, prefixDir = home)
+        }.getOrElse { "Environment snapshot failed: ${it.javaClass.simpleName}" }
+        if (!anchor.matches(preferences.telemetryConfig.value, TRIGGER_APP_STATUS)) return null
+        val metadata = buildMetadataJson(
+            bundleId, sessionId, TRIGGER_APP_STATUS, now, selectedGame, null, status,
+            anchor.pairingGeneration, anchor.targetOrigin,
+        ) {
+            putJsonObject("manualReport") { put("note", note.trim().take(500)) }
+        }
+        val logsDir = runtimeManager.getLogsDir()
+        val input = TelemetryBundleInput(
+            bundleId = bundleId,
+            sessionId = sessionId,
+            trigger = TRIGGER_APP_STATUS,
+            metadataJson = metadata,
+            envSnapshotText = snapshot,
+            launcherLogFile = File(logsDir, LauncherLogger.LOG_FILENAME),
+            lavRegisterWow64LogFile = File(logsDir, "lav-register-wow64.log"),
+            lavRegisterArm64EcLogFile = File(logsDir, "lav-register-arm64ec.log"),
+            logcatText = repository.captureProcessLogcatForTelemetry(),
         )
         return bundleId.takeIf { enqueue(input, anchor, now) }
     }
@@ -179,7 +222,8 @@ internal class TelemetryCollector(
     }
 
     private fun enqueue(input: TelemetryBundleInput, anchor: SessionTelemetryAnchor, now: Long): Boolean {
-        if (!anchor.matches(preferences.telemetryConfig.value)) return false
+        fun authorized() = anchor.matches(preferences.telemetryConfig.value, input.trigger)
+        if (!authorized()) return false
         val staging = queueStore.allocateStagingZipFile(input.bundleId, anchor.pairingGeneration)
         try {
             val packed = IncrementalTelemetryPacker.pack(input, staging)
@@ -196,7 +240,7 @@ internal class TelemetryCollector(
                 pairingGeneration = anchor.pairingGeneration,
                 targetOrigin = anchor.targetOrigin,
             )
-            return queueStore.enqueueStaged(item, packed.zipFile) { anchor.matches(preferences.telemetryConfig.value) }
+            return queueStore.enqueueStaged(item, packed.zipFile, ::authorized)
         } finally {
             staging.delete()
         }

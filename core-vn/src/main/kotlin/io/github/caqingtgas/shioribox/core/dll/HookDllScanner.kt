@@ -79,7 +79,7 @@ object HookDllScanner {
     }
 
     private fun baseName(name: String) = name.trimStart('*')
-    private val MANAGED_HELPERS = setOf("winedbg.exe", "winemenubuilder.exe", "conhost.exe")
+    private val MANAGED_HELPERS = setOf("winedbg.exe", "winemenubuilder.exe", "conhost.exe", "tabtip.exe")
     private fun normalize(name: String) = name.trim().lowercase(Locale.ROOT).removeSuffix(".dll")
     private val DLL_NAME = Regex("[a-z0-9_][a-z0-9_.+-]*")
     private val MODE = Regex("(?:n|native|b|builtin)(?:,(?:n|native|b|builtin))?")

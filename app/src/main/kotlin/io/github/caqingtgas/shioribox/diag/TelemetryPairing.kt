@@ -22,14 +22,21 @@ data class SessionTelemetryAnchor(
     val regBaseline: RegistryBaselineSnapshot?,
     val gameDir: File? = null,
 ) {
-    internal fun matches(config: TelemetryConfig): Boolean =
-        config.isActive && pairingGeneration == config.pairingGeneration &&
+    internal fun matches(config: TelemetryConfig, trigger: String? = null): Boolean =
+        (config.enabled || trigger == TRIGGER_APP_STATUS) && config.isConfigured &&
+            pairingGeneration == config.pairingGeneration &&
             targetOrigin.isNotEmpty() && targetOrigin == endpointOrigin(config.endpointUrl)
 
     internal fun baselineFor(effectivePrefixDir: File?): RegistryBaselineSnapshot? =
         regBaseline?.takeIf { prefixDir != null && prefixDir == effectivePrefixDir }
 
     internal companion object {
+        /** A deliberate status report authorizes only the current pairing, without a session baseline. */
+        fun captureAppStatus(config: TelemetryConfig): SessionTelemetryAnchor {
+            val origin = if (config.isConfigured) endpointOrigin(config.endpointUrl).orEmpty() else ""
+            return SessionTelemetryAnchor(config.pairingGeneration, origin, null, null)
+        }
+
         fun capture(config: TelemetryConfig, prefixDir: File?, gameDir: File? = null): SessionTelemetryAnchor {
             val origin = if (config.isActive) endpointOrigin(config.endpointUrl).orEmpty() else ""
             val baseline = if (origin.isNotEmpty() && prefixDir != null) {

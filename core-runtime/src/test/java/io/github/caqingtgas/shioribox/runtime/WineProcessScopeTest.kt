@@ -333,7 +333,7 @@ class WineProcessScopeTest {
         val proc = temp.newFolder("proc-box")
         val container = WineContainer(false, File(base, "wine"), File(base, "fs"), base)
         val services = listOf("services", "winedevice", "plugplay", "svchost", "explorer", "rpcss", "nsi")
-        val helpers = listOf("conhost", "winedbg", "winemenubuilder")
+        val helpers = listOf("conhost", "winedbg", "winemenubuilder", "tabtip", "rundll32", "control", "msiexec")
         val signals = mutableListOf<Int>()
         for ((index, name) in (services + helpers).withIndex()) {
             val cmd = if (index % 2 == 0) "box64\u0000wine\u0000$name.exe" else "C:\\windows\\system32\\$name.exe"
@@ -352,7 +352,7 @@ class WineProcessScopeTest {
         assertTrue(snapshot.contains("PID=28 role=helper"))
         assertTrue(scope.activitySummary().contains("services=7"))
         assertTrue(scope.stopClients(File("novel.exe"), temp.newFolder("logs-box")))
-        assertEquals(listOf(27, 28, 29), signals.sorted())
+        assertEquals(helpers.indices.map { 27 + it }, signals.sorted())
     }
 
     @Test

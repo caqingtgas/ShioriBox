@@ -37,6 +37,8 @@ data class TelemetryBundleInput(
     val canvasSnapshotJpeg: ByteArray? = null,
     val crashReportText: String? = null,
     val exitReasonsText: String? = null,
+    val lavRegisterWow64LogFile: File? = null,
+    val lavRegisterArm64EcLogFile: File? = null,
 )
 
 data class PackedTelemetryBundle(
@@ -61,6 +63,7 @@ object IncrementalTelemetryPacker {
     private const val CAP_ENV_SNAPSHOT_BYTES = 256 * 1024
     private const val CAP_MANIFEST_BYTES = 128 * 1024
     private const val CAP_LAUNCHER_TAIL_BYTES = 128 * 1024
+    private const val CAP_LAV_REGISTER_BYTES = 64 * 1024
     private const val CAP_LOGCAT_BYTES = 512 * 1024
     private const val CAP_WINESERVER_BYTES = 1024 * 1024
     private const val CAP_XSERVER_BYTES = 1024 * 1024
@@ -80,6 +83,7 @@ object IncrementalTelemetryPacker {
             "session_exit" -> "exit"
             "manual_capsule" -> "cap"
             "app_crash" -> "crash"
+            TRIGGER_APP_STATUS -> "status"
             "smoke_test" -> "smoke"
             else -> "diag"
         }
@@ -218,10 +222,10 @@ object IncrementalTelemetryPacker {
             addBytes(name, bytes, isBinary = false, required = required)
         }
 
-        fun addFileTail(name: String, file: File?, maxBytes: Int, fallbackText: String? = null) {
+        fun addFileTail(name: String, file: File?, maxBytes: Int, fallbackText: String? = null, capWithHeader: Boolean = false) {
             val fileBytes = file?.let { readFileTailBytesNoFollow(it, maxBytes) }
             if (fileBytes != null && fileBytes.isNotEmpty()) {
-                addBytes(name, fileBytes, isBinary = false)
+                addBytes(name, if (capWithHeader) tailSliceUtf8Bytes(fileBytes, maxBytes) else fileBytes, isBinary = false)
             } else if (!fallbackText.isNullOrBlank()) {
                 addText(name, fallbackText, maxBytes)
             }
@@ -245,6 +249,8 @@ object IncrementalTelemetryPacker {
         addText("env_snapshot.txt", input.envSnapshotText, CAP_ENV_SNAPSHOT_BYTES)
         addText("game_dir_manifest.txt", input.gameDirManifestText, CAP_MANIFEST_BYTES)
         addFileTail("launcher_tail.log", input.launcherLogFile, CAP_LAUNCHER_TAIL_BYTES)
+        addFileTail("lav-register-wow64.log", input.lavRegisterWow64LogFile, CAP_LAV_REGISTER_BYTES, capWithHeader = true)
+        addFileTail("lav-register-arm64ec.log", input.lavRegisterArm64EcLogFile, CAP_LAV_REGISTER_BYTES, capWithHeader = true)
         addText("logcat.log", input.logcatText, CAP_LOGCAT_BYTES)
         addFileTail("wineserver.log", input.wineserverLogFile, CAP_WINESERVER_BYTES)
         addFileTail("xserver.log", input.xserverLogFile, CAP_XSERVER_BYTES)

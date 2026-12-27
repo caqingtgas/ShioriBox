@@ -133,6 +133,28 @@ class TelemetryCoordinator(
         }
     }
 
+    suspend fun submitAppStatusReport(
+        selectedGame: GameEntryEntity? = null,
+        note: String = "",
+    ): Result<String> {
+        // Pin the destination at the click, before dispatching collection to IO.
+        val config = preferences.telemetryConfig.value
+        if (!config.isConfigured) return Result.failure(IllegalStateException("请先在设置页完成远程诊断配对"))
+        val anchor = SessionTelemetryAnchor.captureAppStatus(config)
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val bundleId = collector.collectAppStatus(selectedGame, note, anchor)
+                    ?: error("诊断配对已变更或解除，本次上报已取消")
+                drain.refreshStatus()
+                val result = drain.sendManualBundle(bundleId, anchor, TRIGGER_APP_STATUS)
+                check(anchor.matches(preferences.telemetryConfig.value, TRIGGER_APP_STATUS)) {
+                    "诊断配对已变更或解除，本次上报已取消"
+                }
+                result
+            }
+        }
+    }
+
     suspend fun testConnection(endpointUrl: String): HealthCheckResult = withContext(Dispatchers.IO) {
         uploader.healthCheck(endpointUrl)
     }

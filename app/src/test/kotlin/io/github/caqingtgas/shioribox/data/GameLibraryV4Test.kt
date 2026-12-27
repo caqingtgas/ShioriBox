@@ -11,6 +11,7 @@ import io.github.caqingtgas.shioribox.diag.SessionTelemetryAnchor
 import io.github.caqingtgas.shioribox.diag.TelemetryCollector
 import io.github.caqingtgas.shioribox.diag.TelemetryQueueStore
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
+import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
 import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
 import io.github.caqingtgas.shioribox.runtime.web.WebVnAssetServer
@@ -343,12 +344,19 @@ class GameLibraryV4Test {
         ).apply { parentFile!!.mkdirs() }
         player(entry.workKey()).apply { writeText("current work"); setLastModified(1000L) }
         player(ShioriRuntimeManager.workKeyForDirectory(temp.newFolder())).writeText("different work")
+        File(runtime.getPrefixDir(entry.workKey(), false), ".wine/.update-timestamp").writeText("disable\n")
+        for (arch in listOf("wow64", "arm64ec")) {
+            File(runtime.getLogsDir(), "lav-register-$arch.log").writeText("$arch registration")
+        }
         val zip = repo.exportDiagnosticBundle("selected", entry, rawDebugMode = true).getOrThrow()
         ZipFile(zip).use { archive ->
             fun log(name: String) = archive.getInputStream(archive.getEntry("logs/$name")).reader().use { it.readText() }
             assertTrue(log("unity_player.log").contains("current work"))
             assertFalse(log("unity_player.log").contains("different work"))
             val snapshot = log("env_snapshot.txt")
+            assertTrue(".update-timestamp: exists=true len=8 content=disable\n" in snapshot)
+            assertTrue("wow64 registration" in log("lav-register-wow64.log"))
+            assertTrue("arm64ec registration" in log("lav-register-arm64ec.log"))
             assertTrue(snapshot.contains("isolatedPrefix=${runtime.getPrefixDir(entry.workKey(), false)}"))
             assertTrue(snapshot.contains(runtime.getTemplateDir(true).path))
             assertTrue(snapshot.contains(runtime.getTemplateDir(false).path))
@@ -421,6 +429,74 @@ class GameLibraryV4Test {
     }
 
     @Test
+    fun gamesSnapshotDistinguishesExternalStorageFromPendingAndCorruptFallback() = runBlocking {
+        val entry = repo.importGame(dir, File(dir, "start.exe").apply { writeText("MZ") })
+        suspend fun location(): String = repo.buildEnvironmentSnapshotForTelemetry().lineSequence()
+            .single { it.startsWith("- title=") }.substringAfter("storage=").substringBefore(" |")
+        assertEquals("EXTERNAL", location())
+        val slot = File(dir, "slot.sav").apply { writeText("one") }
+        val copy = storage.importToFastStorage(entry.gameDirPath, { false }).getOrThrow()
+        assertEquals("FAST_INTERNAL", location())
+        slot.writeText("outside")
+        File(copy.fastDirPath, "slot.sav").writeText("inside")
+        assertEquals(1, storage.syncModifiedFilesBackToExternal(entry.gameDirPath).getOrThrow().conflicts.size)
+        assertEquals("FAST_PENDING(FALLBACK_EXT)", location())
+        assertTrue(File(copy.fastDirPath, FastGameStorageManager.META_FILENAME).delete())
+        assertEquals("CORRUPT_FAST(FALLBACK_EXT)", location())
+    }
+
+    @Test
+    fun appStatusWithoutASessionUsesOnlyTheSelectedPrefixAndCurrentPairing() = runBlocking {
+        val prefs = AppPreferences(AppPreferencesV4Test.Preferences().store, AppPreferencesV4Test.Preferences().store) {}
+        val config = prefs.pairTelemetry("https://example.test", "test-value", enabled = false)
+        val queue = TelemetryQueueStore(temp.newFolder("queue"))
+        val collector = TelemetryCollector(prefs, runtime, repo, queue)
+        val entry = repo.importGame(dir, File(dir, "start.exe").apply { writeText("MZ") })
+        val home = runtime.prefixFor(entry)
+        val wine = File(home, ".wine").apply { mkdirs() }
+        File(wine, ".update-timestamp").writeText("1234567890123456extra\n")
+        val logs = runtime.getLogsDir()
+        LauncherLogger.error(logs, "Library", "Delete blocked")
+        File(logs, "lav-register-wow64.log").writeText("wow64 registration")
+        File(logs, "lav-register-arm64ec.log").writeText("arm64ec registration")
+        File(logs, "session_previous.log").writeText("previous launch")
+        File(dir, "Player.log").writeText("previous engine")
+        val anchor = SessionTelemetryAnchor.captureAppStatus(config)
+        assertEquals(null, collector.collectManual(entry, null, emptySet(), "", anchor))
+        for (target in listOf(null, entry)) {
+            val id = checkNotNull(collector.collectAppStatus(target, "  test report  ", anchor))
+            assertTrue(id.startsWith("status_"))
+            val pending = checkNotNull(queue.findPendingById(id))
+            assertEquals("app_status", pending.trigger)
+            assertEquals(anchor.targetOrigin, pending.targetOrigin)
+            assertEquals(anchor.pairingGeneration, pending.pairingGeneration)
+            ZipFile(queue.resolveZipFile(pending)).use { zip ->
+                assertEquals(setOf(
+                    "metadata.json", "env_snapshot.txt", "launcher_tail.log", "logcat.log",
+                    "lav-register-wow64.log", "lav-register-arm64ec.log",
+                ), zip.entries().asSequence().map { it.name }.toSet())
+                fun read(name: String) = zip.getInputStream(zip.getEntry(name)).reader().use { it.readText() }
+                val meta = read("metadata.json")
+                assertTrue("\"trigger\":\"app_status\"" in meta && "\"note\":\"test report\"" in meta)
+                assertFalse("test-value" in meta)
+                assertEquals(target != null, "\"game\":" in meta)
+                val env = read("env_snapshot.txt")
+                assertEquals(target != null, "isolatedPrefix=$home" in env)
+                assertEquals(target != null, "content=1234567890123456\n" in env)
+                assertTrue("Delete blocked" in read("launcher_tail.log"))
+                assertEquals("wow64 registration", read("lav-register-wow64.log"))
+                assertEquals("arm64ec registration", read("lav-register-arm64ec.log"))
+            }
+        }
+        prefs.pairTelemetry(config.endpointUrl, "changed-value", enabled = false)
+        assertEquals(null, collector.collectAppStatus(entry, "", anchor))
+        val current = SessionTelemetryAnchor.captureAppStatus(prefs.telemetryConfig.value)
+        prefs.unpairTelemetry()
+        assertEquals(null, collector.collectAppStatus(null, "", current))
+        assertEquals(2, queue.snapshotStatus().pendingCount)
+    }
+
+    @Test
     fun exitPackUsesTheSessionPrefixAndRejectsBothTriggersAfterRePairing() = runBlocking {
         val prefs = AppPreferences(AppPreferencesV4Test.Preferences().store, AppPreferencesV4Test.Preferences().store) {}
         val config = prefs.pairTelemetry("https://first.example.test", "first-test-value")
@@ -430,6 +506,8 @@ class GameLibraryV4Test {
         val home = runtime.getPrefixDir(entry.workKey(), true)
         val wine = File(home, ".wine").apply { mkdirs() }
         val anchor = SessionTelemetryAnchor.capture(config, home, dir)
+        File(runtime.getLogsDir(), "lav-register-wow64.log").writeText("wow64")
+        File(runtime.getLogsDir(), "lav-register-arm64ec.log").writeText("arm64ec")
         File(wine, "user.reg").writeText("[Software\\\\NewKey] 1\n\"x\"=\"y\"\n")
         File(wine, "drive_c/users/xuser/AppData/LocalLow/vendor/product/Player.log").apply {
             parentFile!!.mkdirs()
@@ -452,13 +530,20 @@ class GameLibraryV4Test {
             assertTrue(metadata.contains("\"launcherExitCode\":13"))
             assertTrue(text("reg_diff.txt").contains("NewKey"))
             assertTrue(text("env_snapshot.txt").contains(home.path))
+            assertEquals("wow64", text("lav-register-wow64.log"))
+            assertEquals("arm64ec", text("lav-register-arm64ec.log"))
             val log = zip.entries().asSequence().single { it.name.endsWith("Player.log", true) }
             assertEquals("session log", text(log.name))
+        }
+        val manual = checkNotNull(collector.collectManual(entry, null, emptySet(), "", anchor))
+        ZipFile(queue.resolveZipFile(checkNotNull(queue.findPendingById(manual)))).use { zip ->
+            assertNotNull(zip.getEntry("lav-register-wow64.log"))
+            assertNotNull(zip.getEntry("lav-register-arm64ec.log"))
         }
         prefs.pairTelemetry("https://second.example.test", "second-test-value")
         assertEquals(null, collector.collectExit(entry, outcome, anchor))
         assertEquals(null, collector.collectManual(entry, null, emptySet(), "", anchor))
-        assertEquals(1, queue.snapshotStatus().pendingCount)
+        assertEquals(2, queue.snapshotStatus().pendingCount)
     }
 
     @Test

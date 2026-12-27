@@ -1,6 +1,5 @@
 package io.github.caqingtgas.shioribox.runtime
 
-import android.os.Build
 import android.os.Environment
 import com.winlator.cmod.xconnector.UnixSocketConfig
 import io.github.caqingtgas.shioribox.core.engine.AdrenoPresetRouter
@@ -106,14 +105,7 @@ internal class LaunchEnvironmentBuilder(
         }
 
         // LD_PRELOAD: libvnlocale.so (fixes Bionic C.UTF-8 trap for BOTH Box64 and ARM64EC)
-        val preloads = mutableListOf<String>()
-        val vnLocaleSo = files.appContext?.applicationInfo?.nativeLibraryDir?.let { File(it, "libvnlocale.so") }
-        if (vnLocaleSo?.isFile == true) preloads.add(vnLocaleSo.absolutePath)
-        val sysvShmSo = File(imageFsRoot, "usr/lib/libandroid-sysvshm.so")
-        if (sysvShmSo.isFile) preloads.add(sysvShmSo.absolutePath)
-        if (preloads.isNotEmpty()) {
-            env["LD_PRELOAD"] = preloads.joinToString(":")
-        }
+        preloads(files.appContext?.applicationInfo?.nativeLibraryDir, imageFsRoot)?.let { env["LD_PRELOAD"] = it }
 
         // Assemble command: invoke `box64 wine <WindowsDOSPath>` directly.
         // Virtual desktop is driven via HKCU\Software\Wine\Explorer\Desktops so Wine spawns the
@@ -415,14 +407,6 @@ internal class LaunchEnvironmentBuilder(
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun applicationVersion(): Int? = files.appContext?.let {
-        runCatching {
-            val info = it.packageManager.getPackageInfo(it.packageName, 0)
-            if (Build.VERSION.SDK_INT >= 28) info.longVersionCode.toInt() else info.versionCode
-        }.getOrNull()
-    }
-
     private fun mergeHotfix(env: MutableMap<String, String>) {
         // Signed cloud hotfix launch environment overrides (applied after Box64/FEX/Zink/DXVK defaults
         // and before sealing WINEDLLOVERRIDES / LD_PRELOAD; wineserver prestart still enforces BOX64_WINESERVER_SAFE_ENV).
@@ -436,7 +420,7 @@ internal class LaunchEnvironmentBuilder(
                 gpuGeneration = gpuGeneration,
                 policies = hotfixEnvPolicies,
                 peArchitecture = request.peArchitecture,
-                appVersionCode = applicationVersion(),
+                appVersionCode = files.appVersionCode().takeIf { it > 0 },
                 unsetEnv = unsetEnv,
             )
             if (appliedPolicyIds.isNotEmpty()) {
@@ -453,7 +437,12 @@ internal class LaunchEnvironmentBuilder(
     companion object {
         internal const val WINED3D_GL_CONFIG =
             "csmt=0x3,strict_shader_math=0x1,VideoMemorySize=2048,VideoPciVendorID=0x10de,VideoPciDeviceID=0x06c0,renderer=gl"
-        private val BOX64_COMPATIBILITY_DYNAREC_ENV = mapOf(
+        internal fun preloads(nativeLibraryDir: String?, imageFsRoot: File): String? = listOfNotNull(
+            nativeLibraryDir?.let { File(it, "libvnlocale.so") },
+            File(imageFsRoot, "usr/lib/libandroid-sysvshm.so"),
+        ).filter(File::isFile).joinToString(":") { it.absolutePath }.ifEmpty { null }
+
+        internal val BOX64_COMPATIBILITY_DYNAREC_ENV = mapOf(
             "BOX64_DYNAREC_SAFEFLAGS" to "2",
             "BOX64_DYNAREC_STRONGMEM" to "1",
             "BOX64_DYNAREC_BIGBLOCK" to "1",
