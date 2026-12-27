@@ -53,6 +53,7 @@ import androidx.lifecycle.lifecycleScope
 import io.github.caqingtgas.shioribox.MainActivity
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
+import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
@@ -359,7 +360,9 @@ class VnGameActivity : ComponentActivity() {
                                     ctrlLockedState.value = false
                                     isLaunchingState.value = false
 
-                                    val (recordedExitCode, recordedDiagnosisTitle) = resolveRecordedSessionExit(outcome)
+                                    val isRegistryHelper = GameDirectoryScanner.isRegistryHelper(request.executableFile)
+                                    val (recordedExitCode, recordedDiagnosisTitle) =
+                                        resolveRecordedSessionExit(outcome, isRegistryHelper)
                                     appRef.repository.recordSessionAsync(
                                         gameId = game.id,
                                         durationMs = outcome.durationMs,
@@ -375,6 +378,11 @@ class VnGameActivity : ComponentActivity() {
                                     if (shouldShowCrashDoctor(outcome)) {
                                         crashOutcomeState.value = outcome
                                     } else if (!exitingForSwitch.get() && !isFinishing && !isDestroyed) {
+                                        if (isRegistryHelper && !outcome.userStopped &&
+                                            outcome.findings.isEmpty() && recordedExitCode == 0
+                                        ) {
+                                            Toast.makeText(appCtx, "注册表工具已执行完毕", Toast.LENGTH_SHORT).show()
+                                        }
                                         finish()
                                     }
                                 }

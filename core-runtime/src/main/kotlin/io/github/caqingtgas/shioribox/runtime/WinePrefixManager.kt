@@ -86,6 +86,7 @@ internal data class TemplateMeta(
     val lavDigest: String,
     val lavRegistered: Boolean,
     val lavFailedAttemptKey: String = "",
+    val fontConfigVersion: Int = 0,
 )
 
 /** All mutations are offline. Only the architecture-matched template can seed a game. */
@@ -202,6 +203,7 @@ internal class WinePrefixManager(
         }
         configureLayout(root)
         ensureUpdateTimestampDisabled(root, prefix)
+        val prunedFonts = WineRegistryPatcher.pruneStaleExternalFontEntries(File(prefix, "user.reg"))
         val native = File(wine, if (arm) "lib/wine/aarch64-windows" else "lib/wine/x86_64-windows")
         val system32 = File(prefix, "drive_c/windows/system32")
         val syswow64 = File(prefix, "drive_c/windows/syswow64")
@@ -231,9 +233,11 @@ internal class WinePrefixManager(
         val meta = TemplateMeta(arch, version, revision, files.fontRevision(), files.lavRevision(), digest,
             lavRegistered = digest.isNotEmpty() && prior?.lavRegistered == true && prior.lavDigest == digest && !changed && !missingHive,
             lavFailedAttemptKey = if (skipRetry) attemptKey else "",
+            fontConfigVersion = FONT_CONFIG_VERSION,
         )
-        if (changed || missingHive || meta != prior) {
-            patchPrefix(root, arm, patchDefaultLocale || changed || missingHive)
+        val refreshFonts = prunedFonts > 0 || prior?.fontConfigVersion != FONT_CONFIG_VERSION
+        if (changed || missingHive || refreshFonts || meta != prior) {
+            patchPrefix(root, arm, patchDefaultLocale || changed || missingHive || refreshFonts)
         }
         val registered = if (skipRetry) {
             LauncherLogger.info(logs, "LAV", "Skipping failed $arch registration until update or manual retry")
@@ -336,6 +340,7 @@ internal class WinePrefixManager(
         mirrorSystemAndUsers(template, prefix)
         configureLayout(root)
         ensureUpdateTimestampDisabled(root, prefix)
+        WineRegistryPatcher.pruneStaleExternalFontEntries(File(prefix, "user.reg"))
         check(validSkeleton(prefix)) { "作品 Wine 目录修复失败：$key/${templateMeta.arch}" }
         val inherited = fresh || (old?.lavRegistered == true && old.lavDigest == templateMeta.lavDigest &&
             old.protonRevision == templateMeta.protonRevision && !needsRepair)
@@ -523,6 +528,7 @@ internal class WinePrefixManager(
     }
 
     companion object {
+        private const val FONT_CONFIG_VERSION = 1
         private const val TEMPLATE_META = ".shiori_template_meta.json"
         private const val GAME_META = ".shiori_prefix_meta.json"
         private val HIVE_NAMES = setOf("system.reg", "user.reg", "userdef.reg")

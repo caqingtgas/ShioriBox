@@ -464,7 +464,17 @@ internal class DiagnosticExporter(
             appendLine("  ${f.relativeTo(winePrefix).path}: exists=${f.exists()} len=${f.length()}$mtime$sym")
         }
 
-        appendLine("=== user.reg [Software\\\\Wine\\\\Explorer|Drivers|X11 Driver|Fonts|DllOverrides] ===")
+        appendLine("=== drive_c/windows/Fonts symlinks ===")
+        val fonts = File(winePrefix, "drive_c/windows/Fonts")
+        if (Files.isDirectory(fonts.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            for (font in fonts.listFiles().orEmpty().sortedBy { it.name }) {
+                if (!Files.isSymbolicLink(font.toPath())) continue
+                val target = runCatching { Files.readSymbolicLink(font.toPath()).toString() }.getOrDefault("(read err)")
+                appendLine("  ${font.name} -> $target exists=${font.exists()}")
+            }
+        }
+
+        appendLine("=== user.reg [Software\\\\Wine\\\\Explorer|Drivers|X11 Driver|Fonts|Fonts\\\\Replacements|DllOverrides] ===")
         val userReg = File(winePrefix, "user.reg")
         if (userReg.isFile) {
             runCatching {
@@ -476,6 +486,7 @@ internal class DiagnosticExporter(
                                 line.contains("Software\\\\Wine\\\\Drivers", ignoreCase = true) ||
                                 line.contains("Software\\\\Wine\\\\X11 Driver]", ignoreCase = true) ||
                                 line.contains("Software\\\\Wine\\\\Fonts]", ignoreCase = true) ||
+                                line.startsWith("[Software\\\\Wine\\\\Fonts\\\\Replacements]", ignoreCase = true) ||
                                 line.contains("Software\\\\Wine\\\\DllOverrides]", ignoreCase = true)
                         }
                         if (capture) appendLine("  $line")

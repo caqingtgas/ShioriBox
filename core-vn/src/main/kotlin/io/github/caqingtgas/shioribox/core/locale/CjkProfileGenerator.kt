@@ -1,6 +1,8 @@
 package io.github.caqingtgas.shioribox.core.locale
 
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 object CjkProfileGenerator {
     const val NOTO_CJK_FILENAME: String = "NotoSansCJK-Regular.ttc"
@@ -55,6 +57,10 @@ object CjkProfileGenerator {
 
     private data class AliasGroup(val family: String, val charset: Int, val style: Style, val names: List<String>)
 
+    private val systemFaces = listOf(
+        "MS Shell Dlg", "MS Shell Dlg 2", "System", "Tahoma", "Segoe UI", "MS Sans Serif", "Microsoft Sans Serif",
+    )
+
     private val aliases = listOf(
         AliasGroup("BIZ UDGothic", 128, Style.MONO, listOf("MS Gothic", "ＭＳ ゴシック", "MS ゴシック")),
         AliasGroup("BIZ UDPGothic", 128, Style.SANS, listOf("MS PGothic", "ＭＳ Ｐゴシック", "MS Pゴシック",
@@ -96,7 +102,7 @@ object CjkProfileGenerator {
 
     fun buildFontReplacements(locale: GameLocale): Map<String, String> = buildMap {
         for (group in aliases) group.names.forEach { put(it, group.family) }
-        for (name in listOf("MS Shell Dlg", "MS Shell Dlg 2", "System")) put(name, noto(Style.SANS, locale))
+        for (name in systemFaces) put(name, noto(Style.SANS, locale))
     }
 
     /** Explicit charsets also cover translated games that request a Japanese face with GB2312 or Big5. */
@@ -115,18 +121,33 @@ object CjkProfileGenerator {
     }
 
     fun buildSystemLinkEntries(locale: GameLocale): Map<String, List<String>> = buildMap {
-        fun links(vararg families: String) = families.distinct().map { fontFilesByFamily.getValue(it) + "," + it }
+        fun link(name: String, vararg families: String) {
+            val targets = linkedSetOf(*families)
+            // Some GDI paths cannot use CFF collections. Keep a TrueType fallback without linking a face to itself.
+            if (targets.any { fontFilesByFamily.getValue(it) == NOTO_CJK_FILENAME }) targets.add("BIZ UDPGothic")
+            targets.remove(name)
+            put(name, targets.map { fontFilesByFamily.getValue(it) + "," + it })
+        }
         val sans = noto(Style.SANS, locale)
-        for (name in listOf("Arial", "Tahoma", "Segoe UI", "MS Sans Serif", "Microsoft Sans Serif",
-            "MS Shell Dlg", "MS Shell Dlg 2", "System")) put(name, links(sans))
-        put("Times New Roman", links(noto(Style.SERIF, locale)))
-        put("Courier New", links(noto(Style.MONO, locale)))
+        for (name in systemFaces + "Arial") link(name, sans)
+        link("Times New Roman", noto(Style.SERIF, locale))
+        link("Courier New", noto(Style.MONO, locale))
         for (group in aliases) {
             val fallback = noto(group.style, locale)
-            for (alias in group.names) put(alias, links(group.family, fallback))
+            for (alias in group.names) link(alias, group.family, fallback)
             // Proton rewrites some Windows FontLink values at startup. Also link the actual replacement faces.
-            if (group.family.startsWith("BIZ ")) put(group.family, links(fallback))
+            if (group.family.startsWith("BIZ ")) link(group.family, fallback)
         }
+    }
+
+    // Match prefixPack's LOGFONTW metrics. The zero-filled WCHAR[32] includes the terminating NUL.
+    private fun windowFont(family: String, height: Int): String {
+        val font = ByteBuffer.allocate(92).order(ByteOrder.LITTLE_ENDIAN)
+        font.putInt(0, height)
+        font.putInt(16, 400) // FW_NORMAL
+        font.put(23, 1) // DEFAULT_CHARSET
+        family.toByteArray(Charsets.UTF_16LE).copyInto(font.array(), destinationOffset = 28)
+        return font.array().joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
     }
 
     fun buildUserRegPatches(locale: GameLocale): List<WineRegistryEntry> {
@@ -137,6 +158,12 @@ object CjkProfileGenerator {
             buildFontReplacements(effective).forEach { (alias, family) ->
                 add(WineRegistryEntry("$WINE_FONTS\\Replacements", alias, family))
             }
+            val metrics = "Control Panel\\Desktop\\WindowMetrics"
+            val normal = windowFont(effective.notoFamily, 8)
+            for (name in listOf("MenuFont", "IconFont", "MessageFont", "SmCaptionFont", "StatusFont")) {
+                add(WineRegistryEntry(metrics, name, normal, RegValueType.BINARY))
+            }
+            add(WineRegistryEntry(metrics, "CaptionFont", windowFont(effective.notoFamily, 10), RegValueType.BINARY))
             add(WineRegistryEntry("Control Panel\\International", "Locale", effective.lcidHex.padStart(8, '0')))
             add(WineRegistryEntry("Control Panel\\International", "LocaleName", effective.unixLocale.substringBefore('.').replace('_', '-')))
         }

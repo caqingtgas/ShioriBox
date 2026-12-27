@@ -6,7 +6,7 @@ import io.github.caqingtgas.shioribox.core.locale.WineRegistryEntry
 import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
 import java.io.File
 import java.io.IOException
-import java.io.RandomAccessFile
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
 /** Registration runs only with exclusive access to a cold prefix. */
@@ -34,6 +34,8 @@ internal class LavFilterRegistration(
     }
 
     fun register(container: WineContainer): Boolean {
+        val arch = archName(container.useArm64Ec)
+        val log = File(logs, "lav-register-$arch.log")
         val system = File(container.winePrefix, "drive_c/windows/syswow64")
         val cwd = File(system, "LAVFilters")
         val regsvr = File(system, "regsvr32.exe")
@@ -61,10 +63,9 @@ internal class LavFilterRegistration(
             LaunchEnvironmentBuilder.preloads(files.appContext?.applicationInfo?.nativeLibraryDir, container.imageFsRoot)
                 ?.let { env["LD_PRELOAD"] = it }
         }
-        val arch = archName(container.useArm64Ec)
-        val log = File(logs, "lav-register-$arch.log")
         val scope = scopeFactory(container)
         var started = false
+        var timedOut = false
         fun start(command: List<String>, planned: Map<String, String>): Process =
             ProcessBuilder(command).directory(cwd)
                 .redirectErrorStream(true)
@@ -77,6 +78,7 @@ internal class LavFilterRegistration(
 
         files.noteWineStarted(container)
         try {
+            Files.deleteIfExists(log.toPath())
             if (!container.useArm64Ec) {
                 try {
                     val serverEnv = LaunchEnvironmentBuilder.wineServerPrestartEnvironment(env, false)
@@ -97,18 +99,28 @@ internal class LavFilterRegistration(
                     add("/s")
                     add("C:\\windows\\syswow64\\LAVFilters\\$filter")
                 }
+                val beforeOffset = log.length()
                 val process = start(command, env)
                 val exit = if (process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) process.exitValue() else null
-                val result = "$arch $filter regsvr32 exit=${exit ?: "timeout"}"
-                if (exit != 0) {
-                    LauncherLogger.error(logs, "LAV", "$result tail=${failureTail(log)}")
-                    return false
+                val output = log.inputStream().use { input ->
+                    input.channel.position(beforeOffset)
+                    input.bufferedReader().readText()
                 }
-                LauncherLogger.info(logs, "LAV", result)
+                // WoW64 may exit 137 after the DLL has already registered.
+                val success = exit == 0 || (exit != null && output.contains("Successfully registered DLL", true) &&
+                    output.contains(filter, true))
+                val result = "$arch $filter regsvr32 exit=${exit ?: "timeout"}"
+                if (!success) {
+                    timedOut = exit == null
+                    val tail = CrashDoctorEngine.scrubSensitivePaths(output).takeLast(4096).lineSequence()
+                        .map(String::trim).filter(String::isNotEmpty).joinToString(" | ").ifEmpty { "(empty)" }
+                    LauncherLogger.error(logs, "LAV", "$result tail=$tail")
+                    break
+                }
+                LauncherLogger.info(logs, "LAV", if (exit == 0) result else "$result confirmed by regsvr32 log")
             }
-            return true
         } catch (error: IOException) {
-            LauncherLogger.error(logs, "LAV", "Unable to start regsvr32: ${error.message}", error)
+            LauncherLogger.error(logs, "LAV", "$arch registration I/O failed: ${CrashDoctorEngine.scrubSensitivePaths(error.message.orEmpty())}")
             return false
         } finally {
             // Do not destroy the registration client ahead of the server, even after a timeout.
@@ -118,21 +130,29 @@ internal class LavFilterRegistration(
             }
             files.noteWineStopped()
         }
+
+        // Only a stopped wineserver has flushed the hive. A timed-out client may have left old keys behind.
+        val systemReg = File(container.winePrefix, "system.reg")
+        val hive = try {
+            if (systemReg.isRegular()) systemReg.readText() else ""
+        } catch (error: IOException) {
+            LauncherLogger.error(logs, "LAV", "$arch cannot read system.reg: ${error.javaClass.simpleName}")
+            ""
+        }
+        val (found, missing) = CORE_CLSIDS.entries.partition { hive.contains(it.value, ignoreCase = true) }
+        val summary = "$arch system.reg CLSIDs found=$found missing=$missing"
+        if (missing.isEmpty()) LauncherLogger.info(logs, "LAV", summary)
+        else LauncherLogger.error(logs, "LAV", summary)
+        return !timedOut && missing.isEmpty()
     }
 
-    private fun failureTail(log: File): String = runCatching {
-        if (!log.isRegular()) return "(missing)"
-        val tail = RandomAccessFile(log, "r").use { input ->
-            val length = input.length()
-            val size = minOf(4096L, length).toInt()
-            input.seek(length - size)
-            ByteArray(size).also(input::readFully).toString(Charsets.UTF_8)
-        }
-        CrashDoctorEngine.scrubSensitivePaths(tail).lineSequence()
-            .map(String::trim).filter(String::isNotEmpty).joinToString(" | ").ifEmpty { "(empty)" }
-    }.getOrDefault("(unreadable)")
-
     companion object {
+        private val CORE_CLSIDS = mapOf(
+            "LAVSplitter" to "{171252A0-8820-4AFE-9DF8-5C92B2D66B04}",
+            "LAVVideo" to "{EE30215D-164F-4A92-A4EB-9D4C13390F9F}",
+            "LAVAudio" to "{E8E73B6B-4CB3-44A4-BE99-4F7BCB96E491}",
+        )
+
         fun softwareDecoderPatches(): List<WineRegistryEntry> {
             val audio = "Software\\LAV\\Audio"
             val video = "Software\\LAV\\Video"

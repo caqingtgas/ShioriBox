@@ -90,7 +90,8 @@ object GameDirectoryScanner {
     ): Boolean {
         val exe = resolveExecutable(gameDir, executableFile)
         val exeStem = exe.nameWithoutExtension.key()
-        if (!isFile(exe) || isRegistryHelper(exe) || isAuxiliaryName(exeStem) || exeStem in MENU_HELPERS) return false
+        if (!exe.extension.equals("exe", true) || !isFile(exe) || isRegistryHelper(exe) ||
+            isAuxiliaryName(exeStem) || exeStem in MENU_HELPERS) return false
         val workingDir = exe.parentFile ?: gameDir
         if (!isDirectory(workingDir)) return false
 
@@ -105,9 +106,12 @@ object GameDirectoryScanner {
         if (hasGraphicsImport) return false
 
         val importsPsapi = "psapi.dll" in imports
-        val isSmallLauncher = exe.length() in 1L until CROSS_PROCESS_LAUNCHER_MAX_BYTES
+        val size = exe.length()
+        val isSmallLauncher = size in 1L until CROSS_PROCESS_LAUNCHER_MAX_BYTES
         val namedLauncher = LAUNCHER_HINTS.any { exeStem.contains(it) }
-        if (listOf(importsPsapi, isSmallLauncher, namedLauncher).count { it } < 2) return false
+        val signals = listOf(importsPsapi, isSmallLauncher, namedLauncher).count { it }
+        val baseStem = exeStem.replace(LOCALIZED_SUFFIX, "").takeIf { it.isNotEmpty() && it != exeStem }
+        if (signals == 0 || (signals == 1 && baseStem == null)) return false
 
         val selfCanon = runCatching { exe.canonicalPath }.getOrDefault(exe.absolutePath)
         var hasCompanionDll = false
@@ -131,6 +135,9 @@ object GameDirectoryScanner {
         }
         if (!hasCompanionDll || siblingExes.isEmpty()) return false
         return siblingExes.any { sib ->
+            // A suffix counts only against the same larger PE32 sibling that passes validation below.
+            val hasLocalizedSiblingBase = baseStem != null && sib.nameWithoutExtension.key() == baseStem && sib.length() > size
+            if (signals < 2 && !hasLocalizedSiblingBase) return@any false
             val sibling = PeInspector.inspect(sib)
             sibling.isValidPe && sibling.architecture == PeArchitecture.X86_32
         }
@@ -314,6 +321,7 @@ object GameDirectoryScanner {
     private val REGISTRY_TOOLS = listOf("注册表", "註冊表", "regfix", "regrestore", "reg_fix", "reg_restore", "レジストリ")
     private val MENU_HELPERS = setOf("menu", "gamemenu", "launcher_menu")
     private val LAUNCHER_HINTS = listOf("loader", "launcher", "patch", "inject", "启动器", "補丁", "补丁")
+    private val LOCALIZED_SUFFIX = Regex("""[_-](?:cn|chs|cht|chn|zh(?:[_-]?(?:cn|tw))?|sc|tc|jp|ja|en)$""")
     private val BINARY_DIRS = setOf("bin", "binaries", "win32", "win64", "x64", "x86")
     private val LAUNCH_DIRS = BINARY_DIRS + setOf(
         "chs", "cht", "cn", "jp", "en", "patch", "game", "main", "release", "原版", "本篇", "本体",

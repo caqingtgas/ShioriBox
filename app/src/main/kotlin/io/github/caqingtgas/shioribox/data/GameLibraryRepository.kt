@@ -6,6 +6,7 @@ import io.github.caqingtgas.shioribox.core.engine.AdrenoPresetRouter
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
 import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
 import io.github.caqingtgas.shioribox.core.model.AdrenoGeneration
+import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
 import io.github.caqingtgas.shioribox.core.model.EngineMatch
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
@@ -490,10 +491,14 @@ class GameLibraryRepository internal constructor(
             arm64EcReady: Boolean,
             alreadyMigratedIds: Set<String>,
             entryId: String,
+            // Only pre-v4 callers need the old one-off marker. An explicit source takes precedence.
+            wineRuntimeSource: String? = if (entryId in alreadyMigratedIds) {
+                ConfigValueSource.MANUAL.name
+            } else ConfigValueSource.AUTO.name,
         ): WineRuntimeMode? {
+            if (wineRuntimeSource != ConfigValueSource.AUTO.name) return null
             if (!arm64EcReady || isRegistryHelper || !isCrossProcessLauncher) return null
             if (!currentWineRuntime.equals(WineRuntimeMode.WOW64_BOX64.name, ignoreCase = true)) return null
-            if (entryId in alreadyMigratedIds) return null
             return WineRuntimeMode.ARM64EC_FEX
         }
 

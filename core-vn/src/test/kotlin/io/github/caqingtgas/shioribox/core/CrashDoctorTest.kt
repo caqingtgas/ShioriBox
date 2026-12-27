@@ -184,10 +184,7 @@ class CrashDoctorTest {
                 launch.copy(isRegistryHelper = true),
             ).isEmpty(),
         )
-        assertEquals(
-            "early-exit",
-            CrashDoctorEngine.diagnose("# Command=wine regedit.exe\n", launch.copy(isRegistryHelper = true)).single().ruleId,
-        )
+        assertTrue(CrashDoctorEngine.diagnose("# Command=wine regedit.exe\n", launch.copy(isRegistryHelper = true)).isEmpty())
         assertEquals(
             "early-exit",
             CrashDoctorEngine.diagnose(
@@ -195,6 +192,26 @@ class CrashDoctorTest {
                 launch.copy(isRegistryHelper = true),
             ).single().ruleId,
         )
+    }
+
+    @Test
+    fun registryHelperCompletionDoesNotHideCrashesOrUnconfirmedShutdown() {
+        val helper = context.copy(isRegistryHelper = true, detectedDisabledHookDlls = emptyList())
+        val loaded = "trace:loaddll:build_module Loaded regedit.exe"
+        for (exit in listOf(0, 1, 137)) {
+            val run = helper.copy(exitCode = exit)
+            assertTrue(CrashDoctorEngine.diagnose("No X11 window was mapped", run).isEmpty())
+            assertTrue(CrashDoctorEngine.diagnose(loaded, run).isEmpty())
+            for (fatal in listOf("Unhandled exception", "page fault", "SEGFAULT", "wine: Unhandled", "Assertion failed",
+                "regedit: access is denied", "Wine shutdown not confirmed")) {
+                val finding = CrashDoctorEngine.diagnose("$loaded\n$fatal", run.copy(runDurationMs = 20_000)).single()
+                assertEquals("early-exit", finding.ruleId)
+                assertEquals(fatal, finding.matchedEvidence)
+            }
+        }
+        assertEquals("early-exit", CrashDoctorEngine.diagnose(loaded, helper.copy(exitCode = -1, runDurationMs = 18_000)).single().ruleId)
+        assertEquals("early-exit", CrashDoctorEngine.diagnose(loaded, helper.copy(exitCode = 139)).single().ruleId)
+        assertEquals("early-exit", CrashDoctorEngine.diagnose("", helper.copy(isRegistryHelper = false, exitCode = 137)).single().ruleId)
     }
 
     @Test

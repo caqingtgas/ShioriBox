@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
+import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeCatalog
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentSpec
 import io.github.caqingtgas.shioribox.core.manifest.RuntimeComponentType
@@ -382,7 +383,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         "《${group.title}》已导入高速空间（${FastGameStorageManager.formatByteSizeZh(st.totalBytes)}），下次启动自动加速",
                     )
                 }.onFailure { err ->
-                    logFailure("FastStorage", "Import failed", err, group.gameDirPath)
+                    val detail = err.message?.let { CrashDoctorEngine.scrubSensitivePaths(it, group.gameDirPath) }
+                        ?.lineSequence()?.firstOrNull()?.take(240)
+                    logFailure("FastStorage", "Import failed" + (detail?.let { " message=$it" } ?: ""), err, group.gameDirPath)
                     _messages.tryEmit("导入失败：${err.message ?: "请检查可用空间与目录权限"}")
                 }
             } catch (_: CancellationException) {

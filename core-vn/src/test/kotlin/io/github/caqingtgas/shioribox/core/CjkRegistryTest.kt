@@ -118,7 +118,7 @@ class CjkRegistryTest {
             assertTrue("\"Noto Sans CJK JP (TrueType)\"=\"NotoSansCJK-Regular.ttc\"" in systemReg)
             val link = systemReg.lineSequence().single { it.startsWith("\"Tahoma\"=hex(7):") }.substringAfter(':')
             val decoded = link.split(',').map { it.toInt(16).toByte() }.toByteArray().toString(Charsets.UTF_16LE)
-            assertEquals("NotoSansCJK-Regular.ttc,${locale.notoFamily}\u0000\u0000", decoded)
+            assertEquals("NotoSansCJK-Regular.ttc,${locale.notoFamily}\u0000BIZUDPGothic-Regular.ttf,BIZ UDPGothic\u0000\u0000", decoded)
             assertEquals(1, userReg.lineSequence().count { it.startsWith("\"Codepages\"=") })
             assertEquals(userReg, WineRegistryPatcher.patchContent(userReg, working))
             assertEquals(systemReg, WineRegistryPatcher.patchContent(systemReg, system))
@@ -126,6 +126,70 @@ class CjkRegistryTest {
         assertEquals(GameLocale.JA_JP, CjkProfileGenerator.resolveEffectiveLocale(GameLocale.AUTO, GameLocale.JA_JP))
         assertEquals(GameLocale.ZH_CN, CjkProfileGenerator.resolveEffectiveLocale(GameLocale.AUTO))
         assertEquals(setOf("ja_JP.UTF-8"), CjkProfileGenerator.buildLocaleEnvVars(GameLocale.JA_JP).values.toSet())
+    }
+
+    @Test
+    fun replacesPrefixPackWindowMetricsAndSystemFacesForEachLocale() {
+        var user = """
+            WINE REGISTRY Version 2
+            [Control Panel\\Desktop\\WindowMetrics] 42
+            "MenuFont"=hex:08,00,00,00,\
+              54,00,00,00
+            "MenuHeight"="18"
+            [Software\\Wine\\Fonts\\Replacements]
+            "Segoe UI"="Times New Roman"
+        """.trimIndent()
+        for (locale in listOf(GameLocale.ZH_CN, GameLocale.JA_JP, GameLocale.ZH_TW)) {
+            val patches = CjkProfileGenerator.buildUserRegPatches(locale)
+            user = WineRegistryPatcher.patchContent(user, patches)
+            assertEquals(user, WineRegistryPatcher.patchContent(user, patches))
+            assertFalse("Times New Roman" in user || "  54,00" in user)
+            assertTrue("\"MenuHeight\"=\"18\"" in user)
+            val metrics = user.substringAfter("WindowMetrics] 42").substringBefore('[')
+            for (name in listOf("MenuFont", "CaptionFont", "IconFont", "MessageFont", "SmCaptionFont", "StatusFont")) {
+                val line = metrics.lineSequence().single { it.startsWith("\"$name\"=hex:") }
+                val bytes = line.substringAfter(':').split(',').map { it.toInt(16).toByte() }.toByteArray()
+                val expected = ByteArray(92)
+                expected[0] = if (name == "CaptionFont") 10 else 8
+                expected[16] = 0x90.toByte()
+                expected[17] = 1
+                expected[23] = 1
+                locale.notoFamily.toByteArray(Charsets.UTF_16LE).copyInto(expected, 28)
+                assertArrayEquals(expected, bytes, name)
+            }
+            val conf = FontConfigGenerator.generateFontsConf("/fonts", emptyList(), "/cache", locale)
+            val substitutes = CjkProfileGenerator.buildFontSubstitutes(locale)
+            for (face in listOf("Tahoma", "Segoe UI", "MS Sans Serif", "Microsoft Sans Serif")) {
+                assertTrue("\"$face\"=\"${locale.notoFamily}\"" in user)
+                assertEquals(locale.notoFamily, substitutes[face])
+                for ((charset, region) in mapOf(128 to "JP", 134 to "SC", 136 to "TC")) {
+                    assertEquals("Noto Sans CJK $region,$charset", substitutes["$face,$charset"])
+                }
+                val alias = conf.split("<alias binding=\"strong\">").single { it.trimStart().startsWith("<family>$face</family>") }
+                assertTrue("<family>${locale.notoFamily}</family>" in alias.substringBefore("</alias>"))
+            }
+        }
+    }
+
+    @Test
+    fun prunesOnlyStaleExternalFontValuesAndSkipsUnchangedFiles() {
+        val file = temp.resolve("user.reg").toFile()
+        val kept = listOf(
+            "WINE REGISTRY Version 2", "[Software\\\\Wine\\\\Fonts\\\\External Fonts] 42", "#time=123",
+            "\"Same\"=\"C:\\\\windows\\\\Fonts\\\\local.ttf\"", "\"com.termux\"=\"custom.ttf\"",
+            "[Other]", "\"Keep\"=\"/system/fonts/other.ttf\"", "",
+        )
+        val stale = listOf(
+            "\"Same\"=\"Z:\\\\system\\\\fonts\\\\legacy.ttf\"",
+            "\"Stale\"=\"Z:\\\\data\\\\data\\\\com.termux\\\\fonts\\\\old.ttf\"",
+            "\"System\"=\"/system/fonts/stale.ttf\"",
+        )
+        file.writeText((kept.take(3) + stale + kept.drop(3)).joinToString("\r\n"))
+        assertEquals(3, WineRegistryPatcher.pruneStaleExternalFontEntries(file))
+        assertEquals(kept.joinToString("\r\n"), file.readText())
+        assertTrue(file.setLastModified(1_600_000_000_000L))
+        assertEquals(0, WineRegistryPatcher.pruneStaleExternalFontEntries(file))
+        assertEquals(1_600_000_000_000L, file.lastModified())
     }
 
     @Test

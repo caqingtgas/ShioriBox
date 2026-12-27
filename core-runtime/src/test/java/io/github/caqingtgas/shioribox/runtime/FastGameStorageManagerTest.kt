@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.file.Files
+import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 import kotlinx.coroutines.runBlocking
@@ -54,6 +55,35 @@ class FastGameStorageV4Test {
         return File(internal, FastGameStorageManager.LEGACY_META_FILENAME).apply {
             writeText(Json.encodeToString(legacy))
         }
+    }
+
+    @Test fun importPreservesMillisecondsAndDetectsARealChangeWithinTheSameSecond() = runBlocking {
+        outside.parentFile!!.mkdirs()
+        outside.writeText("zero")
+        val time = 1_700_000_000_123L
+        Files.setLastModifiedTime(outside.toPath(), FileTime.fromMillis(time))
+        assertEquals(FastGameCopyPhase.READY, manager.importToFastStorage(path, { false }).getOrThrow().phase)
+        assertEquals(time, meta().baselineFiles.getValue(slot).mtimeMs)
+        assertEquals(0, sync().syncedFileCount)
+        val changed = manager.importToFastStorage(path, { false }) {
+            if (it.copiedFiles == it.totalFiles) Files.setLastModifiedTime(outside.toPath(), FileTime.fromMillis(time + 1))
+        }
+        assertTrue(changed.exceptionOrNull()?.message.orEmpty().contains("原文件发生变化"))
+    }
+
+    @Test fun legacyMigrationKeepsDistinctMillisecondStampsForTheSameSave() = runBlocking {
+        import()
+        val legacy = restoreLegacyManifest()
+        Files.setLastModifiedTime(inside.toPath(), FileTime.fromMillis(1_700_000_000_123L))
+        Files.setLastModifiedTime(outside.toPath(), FileTime.fromMillis(1_700_000_000_456L))
+        val restarted = manager()
+        restarted.refreshKnownExternalDirs(listOf(path))
+        assertEquals(FastGameCopyPhase.READY, restarted.getStateForDir(path)?.phase)
+        assertFalse(legacy.exists())
+        val entry = meta().baselineFiles.getValue(slot)
+        assertEquals(1_700_000_000_123L, entry.mtimeMs)
+        assertEquals(1_700_000_000_456L, entry.externalMtimeMs)
+        assertEquals(sha("zero"), entry.commonSha256)
     }
 
     @Test fun compactPrivateMetadataAndEmptyDirectories() = runBlocking {

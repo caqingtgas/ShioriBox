@@ -595,7 +595,9 @@ class FastGameStorageManager internal constructor(
     }
 
     private data class Stamp(val size: Long, val mtime: Long) {
-        fun matches(file: File): Boolean = file.isRegular() && file.length() == size && file.lastModified() == mtime
+        constructor(attrs: BasicFileAttributes) : this(attrs.size(), attrs.lastModifiedTime().toMillis())
+
+        fun matches(file: File): Boolean = readStamp(file) == this
     }
 
     private class Tree {
@@ -672,14 +674,14 @@ class FastGameStorageManager internal constructor(
                     // Rescue even duplicate portable spellings, but never put an unsafe path in a ZIP.
                     require(rel.split('/').none { it.isEmpty() || it == "." || it == ".." || '\\' in it || ':' in it })
                 }
+                val stamp = Stamp(attrs)
                 if (importing) {
                     // JSON punctuation + decimal size and mtime + optional digest, in UTF-8 bytes.
-                    budget += rel.toByteArray().size + 22 + attrs.size().toString().length +
-                        attrs.lastModifiedTime().toMillis().toString().length +
-                        if (needsDigest(rel, attrs.size())) 82 else 0
+                    budget += rel.toByteArray().size + 22 + stamp.size.toString().length +
+                        stamp.mtime.toString().length + if (needsDigest(rel, stamp.size)) 82 else 0
                     require(budget <= MAX_META_BYTES) { META_TOO_LARGE }
                 }
-                tree.files[rel] = Stamp(attrs.size(), attrs.lastModifiedTime().toMillis())
+                tree.files[rel] = stamp
                 return FileVisitResult.CONTINUE
             }
         })
@@ -743,9 +745,10 @@ class FastGameStorageManager internal constructor(
                         if (bytes - emitted >= PROGRESS_EMIT_INTERVAL_BYTES) progress(rel)
                     }
                 }
-                check(to.length() == stamp.size) { "高速副本长度校验失败：$rel" }
                 to.setLastModified(stamp.mtime)
-                entries[rel] = FastGameMetaEntry(stamp.size, to.lastModified(), hash, stamp.mtime.takeIf { it != to.lastModified() })
+                val written = readStamp(to)
+                check(written.size == stamp.size) { "高速副本长度校验失败：$rel" }
+                entries[rel] = common(written, stamp, hash)
             }
             progress(tree.files.keys.last())
             check(!sessionActiveCheck()) { BUSY }
@@ -1175,8 +1178,8 @@ class FastGameStorageManager internal constructor(
             check(from.matches(src)) { STALE_CONFLICT }
             ctx.ensureActive()
             replace(temp, dest)
-            val written = Stamp(from.size, dest.lastModified())
-            check(transfer(dest, written, ctx, buffer) == hash) { "目标存档校验失败：$rel" }
+            val written = readStamp(dest)
+            check(written.size == from.size && transfer(dest, written, ctx, buffer) == hash) { "目标存档校验失败：$rel" }
             return written
         } finally {
             Files.deleteIfExists(temp.toPath())
@@ -1319,7 +1322,7 @@ class FastGameStorageManager internal constructor(
                 val buffer = ByteArray(COPY_BUFFER_BYTES)
                 for ((rel, hash) in export.hashes) {
                     val file = RuntimeSavePaths.resolve(dir, rel)
-                    check(transfer(file, Stamp(file.length(), file.lastModified()), ctx, buffer) == hash) {
+                    check(transfer(file, readStamp(file), ctx, buffer) == hash) {
                         "大存档已变化，请重新导出：$rel"
                     }
                 }
@@ -1467,6 +1470,13 @@ class FastGameStorageManager internal constructor(
         private fun File.isDirectoryNoFollow() = Files.isDirectory(toPath(), NOFOLLOW_LINKS)
         private fun File.existsNoFollow() = Files.exists(toPath(), NOFOLLOW_LINKS)
         private fun File.isRegular() = Files.isRegularFile(toPath(), NOFOLLOW_LINKS)
+
+        // Match walkFileTree's millisecond precision on both FUSE and internal storage.
+        private fun readStamp(file: File): Stamp {
+            val attrs = Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            check(attrs.isRegularFile) { "源文件发生变化：${file.name}" }
+            return Stamp(attrs)
+        }
 
         private fun ByteArray.toHex(): String {
             val chars = "0123456789abcdef"

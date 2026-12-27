@@ -1,5 +1,6 @@
 package io.github.caqingtgas.shioribox.ui.game
 
+import io.github.caqingtgas.shioribox.core.doctor.CrashDoctorEngine
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
 import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
@@ -97,8 +98,10 @@ internal fun resolveLaunchTrackDecision(
  * Distinguishes a normal user-initiated stop from an abnormal crash for bookshelf persistence.
  * Telemetry still receives the unmodified [VnSessionOutcome].
  */
-internal fun resolveRecordedSessionExit(outcome: VnSessionOutcome): Pair<Int, String?> {
-    if (outcome.userStopped && outcome.findings.isEmpty()) {
+internal fun resolveRecordedSessionExit(outcome: VnSessionOutcome, isRegistryHelper: Boolean = false): Pair<Int, String?> {
+    val completed = isRegistryHelper && CrashDoctorEngine.isRegistryHelperCompletionCode(outcome.exitCode)
+    val stopped = outcome.userStopped && !(isRegistryHelper && outcome.exitCode == -1)
+    if ((completed || stopped) && outcome.findings.isEmpty()) {
         return 0 to null
     }
     return outcome.exitCode to outcome.findings.firstOrNull()?.titleZh

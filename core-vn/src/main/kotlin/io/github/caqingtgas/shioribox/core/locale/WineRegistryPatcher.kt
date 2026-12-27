@@ -112,12 +112,40 @@ object WineRegistryPatcher {
 
     fun patchFile(regFile: File, patches: List<WineRegistryEntry>) {
         if (patches.isEmpty()) return
+        updateFile(regFile) { patchContent(it, patches) }
+    }
+
+    /** Drop only stale records, even if another record with the same name points to a valid font. */
+    fun pruneStaleExternalFontEntries(userReg: File): Int {
+        var removed = 0
+        updateFile(userReg) { source ->
+            if (!source.contains("External Fonts", ignoreCase = true)) return@updateFile source
+            val lines = splitPhysicalLines(source)
+            var external = false
+            val kept = lines.filterIndexed { index, line ->
+                if (line.text.trimStart().startsWith('[')) {
+                    external = sectionName(line.text).equals("Software\\Wine\\Fonts\\External Fonts", ignoreCase = true)
+                }
+                if (!external) return@filterIndexed true
+                val value = valueAt(lines, index, lines.size) ?: return@filterIndexed true
+                val path = value.assignment.replace("\\\\", "\\").replace('\\', '/')
+                !path.contains("com.termux", ignoreCase = true) && !path.contains("/system/fonts/", ignoreCase = true)
+            }
+            removed = lines.size - kept.size
+            if (removed == 0) source else buildString {
+                for (line in kept) append(line.text).append(line.eol)
+            }
+        }
+        return removed
+    }
+
+    private fun updateFile(regFile: File, transform: (String) -> String) {
         val file = regFile.toPath().toAbsolutePath()
         require(!Files.isSymbolicLink(file)) { "registry file cannot be a symbolic link" }
         val exists = Files.exists(file, NOFOLLOW_LINKS)
         require(!exists || Files.isRegularFile(file, NOFOLLOW_LINKS)) { "registry file must be regular" }
         val old = if (exists) file.toFile().readText(Charsets.UTF_8) else ""
-        val patched = patchContent(old, patches)
+        val patched = transform(old)
         if (patched == old) return
         Files.createDirectories(file.parent)
         val temp = Files.createTempFile(file.parent, ".shioribox-reg-", ".tmp")
@@ -144,7 +172,7 @@ object WineRegistryPatcher {
     private data class Section(val line: Int, val key: String)
     // A null replacement removes all matching records and never creates a value.
     private data class Group(val section: String, val entries: MutableMap<String, String?> = linkedMapOf())
-    private data class Value(val name: String, val end: Int)
+    private data class Value(val name: String, val end: Int, val assignment: String)
 
     private fun sectionName(line: String): String? {
         val text = line.trimStart()
@@ -166,7 +194,7 @@ object WineRegistryPatcher {
         if (isHexValueStart(rest, 1)) {
             while (end < limit && lines[end - 1].text.trimEnd().endsWith('\\')) end++
         }
-        return Value(name.first, end)
+        return Value(name.first, end, rest)
     }
 
     /**

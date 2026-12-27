@@ -425,6 +425,28 @@ class WaveEFix2UiLifecycleTest {
     }
 
     @Test
+    fun registryHelperNormalizesOnlyCleanCompletionForTheBookshelf() {
+        val outcome = VnSessionOutcome("tool", 137, 1_000L, null, "", emptyList())
+        for (exit in listOf(0, 1, 137)) {
+            val run = outcome.copy(exitCode = exit)
+            assertEquals(0 to null, resolveRecordedSessionExit(run, isRegistryHelper = true))
+            assertEquals(exit to null, resolveRecordedSessionExit(run))
+            assertEquals(exit, run.exitCode)
+            assertFalse(shouldShowCrashDoctor(run))
+        }
+        val fatal = DiagnosticFinding("early-exit", DiagnosisSeverity.INFO, "异常退出", "detail", "导出诊断包",
+            RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, "Unhandled exception")
+        val crashed = outcome.copy(findings = listOf(fatal))
+        assertEquals(137 to fatal.titleZh, resolveRecordedSessionExit(crashed, isRegistryHelper = true))
+        assertTrue(shouldShowCrashDoctor(crashed))
+        val unconfirmed = outcome.copy(exitCode = -1)
+        assertEquals(-1 to null, resolveRecordedSessionExit(unconfirmed, isRegistryHelper = true))
+        assertEquals(-1 to null, resolveRecordedSessionExit(unconfirmed.copy(userStopped = true), isRegistryHelper = true))
+        val stopped = outcome.copy(exitCode = 143, userStopped = true)
+        assertEquals(0 to null, resolveRecordedSessionExit(stopped, isRegistryHelper = true))
+    }
+
+    @Test
     fun webSessionExitClassificationDistinguishesNormalFromFailures() {
         val normal = classifyWebSessionExit(
             loadFailureCode = null,

@@ -384,7 +384,12 @@ class GameLibraryV4Test {
         val wine = File(home, ".wine")
         val drives = File(wine, "dosdevices").apply { mkdirs() }
         Files.createSymbolicLink(File(drives, "d:").toPath(), dir.toPath())
-        File(wine, "user.reg").writeText("[Software\\\\Wine\\\\Drivers]\n\"Graphics\"=\"x11\"\n")
+        val fonts = File(wine, "drive_c/windows/Fonts").apply { mkdirs() }
+        val face = temp.newFile("open.ttf")
+        Files.createSymbolicLink(File(fonts, "open.ttf").toPath(), face.toPath())
+        Files.createSymbolicLink(File(fonts, "missing.ttf").toPath(), File("gone.ttf").toPath())
+        File(wine, "user.reg").writeText("[Software\\\\Wine\\\\Drivers]\n\"Graphics\"=\"x11\"\n" +
+            "[Software\\\\Wine\\\\Fonts\\\\Replacements]\n\"Tahoma\"=\"Noto Sans CJK SC\"\n")
         File(wine, "system.reg").writeText("[Software\\\\Wine\\\\Drives]\n\"d:\"=\"cdrom\"\n")
         val template = runtime.getTemplateDir(true)
         File(template, ".wine/.shiori_template_meta.json").apply { parentFile!!.mkdirs(); writeText("{}") }
@@ -398,6 +403,7 @@ class GameLibraryV4Test {
             assertTrue(read("logs/unity_player.log").contains("actual game"))
             val snapshot = read("logs/env_snapshot.txt")
             for (expected in listOf("isolatedPrefix=$home", "template=$template meta=true", "d: -> $dir",
+                "open.ttf -> $face exists=true", "missing.ttf -> gone.ttf exists=false", "\"Tahoma\"=\"Noto Sans CJK SC\"",
                 "\"Graphics\"=\"x11\"", "\"d:\"=\"cdrom\"")) {
                 assertTrue(expected, snapshot.contains(expected))
             }

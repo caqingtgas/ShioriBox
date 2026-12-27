@@ -37,11 +37,16 @@ object CrashDoctorEngine {
     private val regToolBinary = Regex("""(?i)\b(?:regedit|reg)\.exe\b""")
     private val regToolLogSource = Regex("""(?i)(?:^\s*(?:regedit|reg)(?:\.exe)?\s*:|:(?:err|warn):(?:regedit|reg):)""")
     private val regToolErrorDetail = Regex("""(?i)\b(?:unable to|invalid|denied|access is denied)\b""")
+    private val regHelperFatal = Regex(
+        """(?i)\b(?:unhandled exception|page fault|segfault|segmentation fault|SIGSEGV|SIGABRT|fatal signal \d+|wine:\s*unhandled|assertion(?: .{1,160})? failed|Wine shutdown not confirmed)\b"""
+    )
     private val d3dCompilerError = Regex("""(?i)\bd3dcompiler:D3DCompile2\b[^\r\n]{0,160}\bFailed to compile shader\b""")
     private val vk32BitPointerOverflow = Regex("""(?i)\b(?:wine_vkMapMemory2KHR|vkMapMemory2(?:KHR)?)\b[^\r\n]{0,160}\bdoes not fit 32-bit pointer\b""")
     private val dxvkMappingOom = Regex("""(?i)\bDxvkMemoryAllocator:\s*Mapping memory failed with VK_ERROR_OUT_OF_HOST_MEMORY\b""")
     private val dxvkAllocationFailed = Regex("""(?i)\bDxvkMemoryAllocator:\s*Memory allocation failed\b""")
     private val mediaChainFailure = Regex("""(?i)DelayLoadFailureHook|winegstreamer_create_wm_sync_reader|\b0x80000100\b""")
+
+    fun isRegistryHelperCompletionCode(exitCode: Int): Boolean = exitCode == 0 || exitCode == 1 || exitCode == 137
 
     @JvmOverloads
     fun diagnose(
@@ -65,7 +70,8 @@ object CrashDoctorEngine {
             val bounded = abbreviateMiddle(it, LINE_SCAN_LIMIT)
             bounded.isNotBlank() && matches(bounded)
         }
-        if (context.terminatedByUser) {
+        val unconfirmedHelperExit = context.isRegistryHelper && context.exitCode == -1
+        if (context.terminatedByUser && !unconfirmedHelperExit) {
             if ((context.lastCanvasBlackRatio ?: -1f) >= BLACK_SCREEN_RATIO_THRESHOLD) {
                 firstEvidence { d3dCompilerError.containsMatchIn(it) }?.let { line ->
                     return listOf(d3dCompilerFinding(line))
@@ -82,10 +88,12 @@ object CrashDoctorEngine {
         var regToolExecuted = false
         var regToolFailed = false
         var regToolFailureLine: String? = null
+        var fatalHelperLine: String? = null
         if (context.isRegistryHelper) {
             for (raw in logText.lineSequence()) {
                 val line = abbreviateMiddle(raw, LINE_SCAN_LIMIT)
                 if (line.trimStart().startsWith("#")) continue
+                if (fatalHelperLine == null && regHelperFatal.containsMatchIn(line)) fatalHelperLine = raw
                 val isBinaryRef = regToolBinary.containsMatchIn(line)
                 val isToolLog = regToolLogSource.containsMatchIn(line)
                 if (!isBinaryRef && !isToolLog) continue
@@ -408,11 +416,12 @@ object CrashDoctorEngine {
                 "切换到内置轻运行舱", RepairActionType.SWITCH_TRACK_WEBVIEW,
                 context.webProbe.entryRelativePath ?: "index.html")
         }
-        if (findings.isEmpty() && (earlyAbort || (regToolFailed && context.exitCode != 0))) {
-            if (regToolCleanRun) {
-                return emptyList()
-            }
-            val regTool = if (regToolFailed) null else context.detectedRegistryTool?.trim()
+        val helperFailed = regToolFailed || fatalHelperLine != null || unconfirmedHelperExit
+        if (context.isRegistryHelper && findings.isEmpty() && !helperFailed && isRegistryHelperCompletionCode(context.exitCode)) {
+            return emptyList()
+        }
+        if (findings.isEmpty() && (earlyAbort || helperFailed)) {
+            val regTool = if (context.isRegistryHelper) null else context.detectedRegistryTool?.trim()
                 ?.substringAfterLast('/')?.substringAfterLast('\\')
                 ?.takeIf { it.isNotEmpty() && it.length <= 80 && !it.contains('\n') && !it.contains('\r') }
             if (regTool != null) {
@@ -423,7 +432,7 @@ object CrashDoctorEngine {
                     "导出诊断包", RepairActionType.EXPORT_DIAGNOSTIC_BUNDLE, regTool,
                 )
             } else {
-                val line = regToolFailureLine
+                val line = regToolFailureLine ?: fatalHelperLine
                     ?: firstEvidence {
                         !it.trimStart().startsWith("#") &&
                             failure.containsMatchIn(it) &&

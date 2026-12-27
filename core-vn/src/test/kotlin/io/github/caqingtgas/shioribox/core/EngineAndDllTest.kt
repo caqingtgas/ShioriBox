@@ -282,6 +282,27 @@ class EngineAndDllTest {
     }
 
     @Test
+    fun localizedLauncherRequiresALargerMatchingPe32SiblingInItsOwnDirectory() {
+        val dir = temp.toFile()
+        val pe = buildSyntheticPe32WithImports(listOf("kernel32.dll", "user32.dll"))
+        val launcher = File(dir, "novel_cn.exe").apply { writeBytes(pe) }
+        val main = File(dir, "Novel.EXE").apply { writeBytes(pe.copyOf(pe.size + 1)) }
+        File(dir, "support.dll").writeText("fixture")
+        assertTrue(GameDirectoryScanner.isCrossProcessLauncher(launcher, dir))
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, GameDirectoryScanner.inspectGame(dir, launcher).recommendedPreset.wineRuntime)
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(main, dir))
+
+        val standalone = File(dir, "engine_cn.exe").apply { writeBytes(pe) }
+        File(dir, "other/engine.exe").apply { parentFile.mkdirs(); writeBytes(pe.copyOf(pe.size + 1)) }
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(standalone, dir))
+        assertEquals(WineRuntimeMode.WOW64_BOX64, GameDirectoryScanner.inspectGame(dir, standalone).recommendedPreset.wineRuntime)
+        main.writeBytes(pe)
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(launcher, dir))
+        main.writeBytes(ByteArray(pe.size + 1))
+        assertFalse(GameDirectoryScanner.isCrossProcessLauncher(launcher, dir))
+    }
+
+    @Test
     fun weakFileExtensionsDoNotSelectEnginesAlone() {
         val game = temp.toFile()
         for (weak in listOf("scene.int", "data.pack", "archive.dat")) {
