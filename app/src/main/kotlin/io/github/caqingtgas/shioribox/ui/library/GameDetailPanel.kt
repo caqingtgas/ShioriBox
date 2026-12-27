@@ -565,7 +565,7 @@ fun DeleteWorkGroupBlockedDialog(
                     }
                 }
                 Text(
-                    text = "强制移除仅会清除应用内部高速副本与书架记录，绝不会删除手机原目录里的游戏文件。",
+                    text = "丢弃后，高速副本中尚未回写原目录的存档将永久丢失；仅移除高速副本与书架记录，绝不会删除手机原目录里的游戏文件。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

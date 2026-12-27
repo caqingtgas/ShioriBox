@@ -133,6 +133,7 @@ class V041HotfixUiTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithText("移除《初雪之栞》前需确认").assertIsDisplayed()
+        composeRule.onNodeWithText("尚未回写原目录的存档将永久丢失", substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("绝不会删除手机原目录里的游戏文件", substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("导出救援存档").performClick()
         composeRule.onNodeWithText("丢弃高速副本并移除作品").performClick()
