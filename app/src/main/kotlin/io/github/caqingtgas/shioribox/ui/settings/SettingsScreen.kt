@@ -40,12 +40,16 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -125,6 +129,7 @@ fun SettingsScreen(
     telemetryQueueStatus: TelemetryQueueStatus = TelemetryQueueStatus(),
     isTestingTelemetry: Boolean = false,
     isFlushingTelemetry: Boolean = false,
+    isSubmittingAppStatus: Boolean = false,
     onTelemetryEnabledChange: (Boolean) -> Unit = {},
     onPastePairingString: (String?) -> Unit = {},
     onProposeManualPairing: (endpointUrl: String, bearerToken: String, enabled: Boolean) -> Unit = { _, _, _ -> },
@@ -132,6 +137,7 @@ fun SettingsScreen(
     onTestTelemetryConnection: (String) -> Unit = {},
     onFlushTelemetryQueue: () -> Unit = {},
     onClearTelemetryQueue: () -> Unit = {},
+    onSubmitAppStatusReport: () -> Unit = {},
     initialDiagnosticsExpanded: Boolean = false,
     listState: LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier,
@@ -407,6 +413,7 @@ fun SettingsScreen(
                                 queueStatus = telemetryQueueStatus,
                                 isTesting = isTestingTelemetry,
                                 isFlushing = isFlushingTelemetry,
+                                isSubmittingAppStatus = isSubmittingAppStatus,
                                 onEnabledChange = onTelemetryEnabledChange,
                                 onPastePairing = {
                                     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -419,6 +426,7 @@ fun SettingsScreen(
                                 onTestConnection = { onTestTelemetryConnection(telemetryConfig.endpointUrl) },
                                 onFlushQueue = onFlushTelemetryQueue,
                                 onClearQueue = onClearTelemetryQueue,
+                                onSubmitAppStatusReport = onSubmitAppStatusReport,
                             )
 
                             HorizontalDivider()
@@ -954,6 +962,7 @@ private fun RemoteTelemetrySection(
     queueStatus: TelemetryQueueStatus,
     isTesting: Boolean,
     isFlushing: Boolean,
+    isSubmittingAppStatus: Boolean = false,
     onEnabledChange: (Boolean) -> Unit,
     onPastePairing: () -> Unit,
     onOpenManualConfig: () -> Unit,
@@ -961,6 +970,7 @@ private fun RemoteTelemetrySection(
     onTestConnection: () -> Unit,
     onFlushQueue: () -> Unit,
     onClearQueue: () -> Unit,
+    onSubmitAppStatusReport: () -> Unit = {},
 ) {
     val semantic = ShioriTheme.semanticColors
     val authErrCode = queueStatus.authenticationErrorCode
@@ -1109,6 +1119,49 @@ private fun RemoteTelemetrySection(
                         SummaryKeyValueRow(label = "最近", value = lastStatus, muted = false)
                     }
                 }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                FilledTonalButton(
+                    onClick = onSubmitAppStatusReport,
+                    enabled = !isSubmittingAppStatus,
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    ),
+                    shape = MaterialTheme.shapes.medium,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                ) {
+                    if (isSubmittingAppStatus) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.UploadFile,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (isSubmittingAppStatus) "正在上报状态…" else "上报当前应用状态",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    text = "无需进入游戏，即可上报当前书架与运行环境状态",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 2.dp),
+                )
             }
 
             Row(

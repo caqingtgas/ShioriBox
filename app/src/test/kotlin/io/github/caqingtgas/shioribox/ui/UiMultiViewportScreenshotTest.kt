@@ -3,6 +3,10 @@ package io.github.caqingtgas.shioribox.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -19,22 +23,32 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -61,6 +75,7 @@ import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.TouchGestureConfig
 import io.github.caqingtgas.shioribox.ui.game.CrashDoctorDialogContent
 import io.github.caqingtgas.shioribox.ui.game.GameControlOverlay
+import io.github.caqingtgas.shioribox.ui.library.DeleteWorkGroupBlockedDialog
 import io.github.caqingtgas.shioribox.ui.library.GameDetailPanel
 import io.github.caqingtgas.shioribox.ui.library.LibraryScreen
 import io.github.caqingtgas.shioribox.ui.runtime.RuntimeScreen
@@ -624,6 +639,198 @@ class UiMultiViewportScreenshotTest {
     }
 
     // -------------------------------------------------------------------------
+    // 20–23: v0.4.1 真机体验修复 4 张多视口真实渲染截图
+    // -------------------------------------------------------------------------
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-xxhdpi")
+    fun capture20_phone360dp_detailSheetForegroundSnackbar() {
+        val groups = sampleWorkGroups()
+        val fastStates = sampleFastStates(groups)
+        val first = groups.first()
+        val snackbarMessage = "已回写 2 个变动文件至原目录"
+        composeRule.setContent {
+            val snackbarHostState = remember { SnackbarHostState() }
+            LaunchedEffect(Unit) {
+                snackbarHostState.showSnackbar(
+                    message = snackbarMessage,
+                    duration = SnackbarDuration.Indefinite,
+                )
+            }
+            PhoneShell(themeMode = ThemeMode.DARK, currentTab = TopDestination.LIBRARY) {
+                LibraryScreen(
+                    workGroups = groups,
+                    selectedGroupDirPath = first.gameDirPath,
+                    fastStorageStates = fastStates,
+                    runtimeReady = true,
+                    isExpandedWidth = false,
+                    onSelectGroup = {},
+                    onLaunchGame = {},
+                    onImportDirectory = {},
+                    onGoToRuntime = {},
+                )
+                ModalBottomSheet(
+                    onDismissRequest = {},
+                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                ) {
+                    DetailSheetOverlayHost(snackbarHostState = snackbarHostState) {
+                        SampleDetailPanel(
+                            group = first,
+                            fastState = fastStates[FastGameStorageManager.normalizeExternalPath(first.gameDirPath)],
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val snackNodes = composeRule.onAllNodesWithText(snackbarMessage).fetchSemanticsNodes()
+        assertTrue("详情层前景应仅渲染唯一 SnackbarHost: count=${snackNodes.size}", snackNodes.size == 1)
+        val snackBounds = snackNodes.single().boundsInRoot
+        assertTrue("前景 Snackbar 应具备有效可视尺寸: $snackBounds", snackBounds.width > 100f && snackBounds.height > 20f)
+        assertZeroFrontScreenJargon()
+        saveScreenshot("20_phone_360dp_detail_sheet_foreground_snackbar.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-xxhdpi")
+    fun capture21_phone360dp_deleteCorruptFastCopyDialog() {
+        val groups = sampleWorkGroups()
+        val first = groups.first()
+        val normPath = FastGameStorageManager.normalizeExternalPath(first.gameDirPath)
+        val corruptFastState = FastGameStorageState(
+            dirKey = "1111222233334444",
+            externalDirPath = normPath,
+            fastDirPath = "/data/user/0/fast_games/1111222233334444",
+            phase = FastGameCopyPhase.CORRUPT,
+            totalBytes = 2_380_000_000L,
+            fileCount = 48,
+            lastSyncErrorZh = "检测到高速副本校验异常，为防止丢失未回写进度已阻止直接移除。",
+        )
+        composeRule.setContent {
+            ShioriBoxTheme(themeMode = ThemeMode.DARK) {
+                Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize()) {
+                    SampleDetailPanel(
+                        group = first,
+                        fastState = corruptFastState,
+                    )
+                    DeleteWorkGroupBlockedDialog(
+                        workTitle = first.title,
+                        reasonZh = "检测到异常高速副本，内部可能仍保留尚未回写的进度，直接移除前请先确认处理方式。",
+                        isCorrupt = true,
+                        onRescueOrHandleSaves = {},
+                        onConfirmForceDiscardAndDelete = {},
+                        onDismiss = {},
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val titleBounds = composeRule.onNode(
+            hasText("移除《初雪之栞》前需确认") and hasAnyAncestor(isDialog()),
+        ).fetchSemanticsNode().boundsInRoot
+        val rescueBounds = composeRule.onNode(
+            hasText("导出救援存档") and hasAnyAncestor(isDialog()),
+        ).fetchSemanticsNode().boundsInRoot
+        val discardBounds = composeRule.onNode(
+            hasText("丢弃高速副本并移除作品") and hasAnyAncestor(isDialog()),
+        ).fetchSemanticsNode().boundsInRoot
+        val cancelBounds = composeRule.onNode(
+            hasText("取消") and hasAnyAncestor(isDialog()),
+        ).fetchSemanticsNode().boundsInRoot
+        assertTrue("弹窗标题尺寸异常: $titleBounds", titleBounds.height > 10f)
+        assertTrue("导出救援存档按钮尺寸异常: $rescueBounds", rescueBounds.height > 20f)
+        assertTrue("丢弃高速副本并移除作品按钮尺寸异常: $discardBounds", discardBounds.height > 20f)
+        assertTrue("取消按钮尺寸异常: $cancelBounds", cancelBounds.height > 10f)
+        assertTrue("弹窗双按钮应垂直清晰排列: rescue=$rescueBounds, discard=$discardBounds", discardBounds.top > rescueBounds.bottom)
+        assertZeroFrontScreenJargon()
+        saveScreenshot("21_phone_360dp_delete_corrupt_fast_copy_dialog.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w800dp-h1280dp-xhdpi")
+    fun capture22_tablet800dp_portraitDrawerForegroundSnackbar() {
+        val groups = sampleWorkGroups()
+        val fastStates = sampleFastStates(groups)
+        val selected = groups.first()
+        val snackbarMessage = "已重新识别《初雪之栞》"
+        composeRule.setContent {
+            val snackbarHostState = remember { SnackbarHostState() }
+            LaunchedEffect(Unit) {
+                snackbarHostState.showSnackbar(
+                    message = snackbarMessage,
+                    duration = SnackbarDuration.Indefinite,
+                )
+            }
+            Box(modifier = Modifier.fillMaxSize()) {
+                TabletShell(themeMode = ThemeMode.DARK, currentTab = TopDestination.LIBRARY) {
+                    LibraryScreen(
+                        workGroups = groups,
+                        selectedGroupDirPath = selected.gameDirPath,
+                        fastStorageStates = fastStates,
+                        runtimeReady = true,
+                        isExpandedWidth = false,
+                        isMediumWidth = true,
+                        onSelectGroup = {},
+                        onLaunchGame = {},
+                        onImportDirectory = {},
+                        onGoToRuntime = {},
+                    )
+                }
+                ShioriBoxTheme(themeMode = ThemeMode.DARK) {
+                    TabletPortraitDetailDrawer(
+                        visible = true,
+                        onDismiss = {},
+                        snackbarHostState = snackbarHostState,
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        SampleDetailPanel(
+                            group = selected,
+                            fastState = fastStates[FastGameStorageManager.normalizeExternalPath(selected.gameDirPath)],
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        val snackNodes = composeRule.onAllNodesWithText(snackbarMessage).fetchSemanticsNodes()
+        assertTrue("平板竖屏抽屉前景应仅渲染唯一 SnackbarHost: count=${snackNodes.size}", snackNodes.size == 1)
+        val snackBounds = snackNodes.single().boundsInRoot
+        assertTrue("抽屉前景 Snackbar 尺寸异常: $snackBounds", snackBounds.width > 100f && snackBounds.height > 20f)
+        assertZeroFrontScreenJargon()
+        saveScreenshot("22_tablet_800dp_portrait_drawer_foreground_snackbar.png")
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-xxhdpi")
+    fun capture23_phone360dp_settingsAppStatusReportButton() {
+        val groups = sampleWorkGroups()
+        composeRule.setContent {
+            PhoneShell(themeMode = ThemeMode.DARK, currentTab = TopDestination.SETTINGS) {
+                SampleSettingsScreen(
+                    themeMode = ThemeMode.DARK,
+                    workGroups = groups,
+                    linkedSelectedWorkTitle = groups.first().title,
+                    telemetryConfig = samplePairedTelemetryConfig(),
+                    telemetryQueueStatus = sampleTelemetryQueueStatus(),
+                    initialDiagnosticsExpanded = true,
+                    listState = LazyListState(firstVisibleItemIndex = 4),
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        val reportBtn = composeRule.onNodeWithText("上报当前应用状态").fetchSemanticsNode().boundsInRoot
+        val testConnBtn = composeRule.onNodeWithText("测试连接").fetchSemanticsNode().boundsInRoot
+        val flushBtn = composeRule.onNodeWithText("立即补传").fetchSemanticsNode().boundsInRoot
+        assertTrue("上报当前应用状态按钮尺寸异常: $reportBtn", reportBtn.width > 160f && reportBtn.height > 20f)
+        assertTrue("测试连接与立即补传应并排不重叠: test=$testConnBtn, flush=$flushBtn", flushBtn.left > testConnBtn.right)
+        assertTrue("上报按钮应与下方按钮行垂直分离: report=$reportBtn, test=$testConnBtn", testConnBtn.top > reportBtn.bottom)
+        assertZeroFrontScreenJargon()
+        saveScreenshot("23_phone_360dp_settings_app_status_report_button.png")
+    }
+
+    // -------------------------------------------------------------------------
     // Shared test shells, fixtures & assertions
     // -------------------------------------------------------------------------
 
@@ -644,7 +851,49 @@ class UiMultiViewportScreenshotTest {
         val height = decorView.height
         assertTrue("视图尺寸异常: ${width}x${height}", width > 0 && height > 0)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        decorView.draw(AndroidCanvas(bitmap))
+        val canvas = AndroidCanvas(bitmap)
+        decorView.draw(canvas)
+
+        // 将同时挂载在活动窗口之上的 Dialog / ModalBottomSheet 顶层窗口按 Z 序叠加
+        val globalViews = runCatching { WindowInspector.getGlobalWindowViews() }.getOrDefault(emptyList())
+        val baseLoc = IntArray(2)
+        decorView.getLocationOnScreen(baseLoc)
+        for (view in globalViews) {
+            if (view === decorView || view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) {
+                continue
+            }
+            val lp = view.layoutParams as? WindowManager.LayoutParams
+            if (lp != null && (lp.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0) {
+                val alpha = (lp.dimAmount.coerceIn(0f, 1f) * 255f).toInt()
+                if (alpha > 0) {
+                    canvas.drawColor(android.graphics.Color.argb(alpha, 0, 0, 0))
+                }
+            }
+            val loc = IntArray(2)
+            view.getLocationOnScreen(loc)
+            var dx = (loc[0] - baseLoc[0]).toFloat()
+            var dy = (loc[1] - baseLoc[1]).toFloat()
+            if (dx == 0f && dy == 0f && (view.width < width || view.height < height)) {
+                val gravity = lp?.gravity ?: Gravity.CENTER
+                val hGravity = gravity and Gravity.HORIZONTAL_GRAVITY_MASK
+                val vGravity = gravity and Gravity.VERTICAL_GRAVITY_MASK
+                dx = when (hGravity) {
+                    Gravity.LEFT, Gravity.START -> 0f
+                    Gravity.RIGHT, Gravity.END -> (width - view.width).toFloat()
+                    else -> (width - view.width) / 2f
+                }
+                dy = when (vGravity) {
+                    Gravity.TOP -> 0f
+                    Gravity.BOTTOM -> (height - view.height).toFloat()
+                    else -> (height - view.height) / 2f
+                }
+            }
+            val saveCount = canvas.save()
+            canvas.translate(dx, dy)
+            view.draw(canvas)
+            canvas.restoreToCount(saveCount)
+        }
+
         val outDir = resolveScreenshotOutputDir().apply { mkdirs() }
         val file = File(outDir, fileName)
         FileOutputStream(file).use { out ->
