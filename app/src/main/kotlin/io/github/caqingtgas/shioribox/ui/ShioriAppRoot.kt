@@ -20,10 +20,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -69,11 +71,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.data.GameWorkGroup
 import io.github.caqingtgas.shioribox.diag.TelemetryPairingPayload
 import io.github.caqingtgas.shioribox.diag.endpointOrigin
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
+import io.github.caqingtgas.shioribox.ui.library.DeleteWorkGroupBlockedDialog
 import io.github.caqingtgas.shioribox.ui.library.GameDetailPanel
 import io.github.caqingtgas.shioribox.ui.library.InfoBadge
 import io.github.caqingtgas.shioribox.ui.library.LibraryScreen
@@ -90,6 +94,24 @@ enum class TopDestination(val label: String, val icon: ImageVector) {
     SETTINGS("设置", Icons.Rounded.Settings),
 }
 
+/**
+ * 作品移除受阻（异常高速副本或未回写存档）二次确认弹窗的声明式 UI 状态。
+ * 供主干合流时直接与 MainViewModel.deleteBlockedState 对接。
+ */
+data class DeleteBlockedDialogState(
+    val group: GameWorkGroup,
+    val reasonZh: String,
+    val isCorrupt: Boolean,
+)
+
+internal fun shouldRouteSnackbarToOverlayDetail(
+    widthSizeClass: WindowWidthSizeClass,
+    currentTab: TopDestination,
+    hasExplicitSelectedGroup: Boolean,
+): Boolean = currentTab == TopDestination.LIBRARY &&
+    hasExplicitSelectedGroup &&
+    (widthSizeClass == WindowWidthSizeClass.Compact || widthSizeClass == WindowWidthSizeClass.Medium)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShioriAppRoot(
@@ -105,6 +127,12 @@ fun ShioriAppRoot(
     onOpenOfficialVcRedist: () -> Unit,
     onShareFile: (File, String) -> Unit,
     onInstallUpdateApk: (File, ReleaseManifest) -> Unit,
+    deleteBlockedDialogState: DeleteBlockedDialogState? = null,
+    onHandleDeleteBlockedSaves: (DeleteBlockedDialogState) -> Unit = {},
+    onConfirmForceDeleteWorkGroup: (GameWorkGroup) -> Unit = {},
+    onDismissDeleteBlockedDialog: () -> Unit = {},
+    isSubmittingAppStatus: Boolean = false,
+    onSubmitAppStatusReport: () -> Unit = {},
 ) {
     val games by viewModel.games.collectAsState()
     val workGroups by viewModel.workGroups.collectAsState()
@@ -154,6 +182,12 @@ fun ShioriAppRoot(
     val explicitSelectedGroup = remember(workGroups, selectedGroupDir) {
         workGroups.find { it.gameDirPath == selectedGroupDir }
     }
+    // 当手机竖屏 ModalBottomSheet 或平板竖屏抽屉处于前景打开状态时，将唯一 SnackbarHost 路由至前景详情层
+    val hasOverlayDetail = shouldRouteSnackbarToOverlayDetail(
+        widthSizeClass = windowSizeClass.widthSizeClass,
+        currentTab = currentTab,
+        hasExplicitSelectedGroup = explicitSelectedGroup != null,
+    )
     // 平板横屏（Expanded）未显式选中时自动聚焦首作，确保主从分栏丰盈充实
     val expandedDetailGroup = explicitSelectedGroup ?: if (isExpanded) workGroups.firstOrNull() else null
 
@@ -194,7 +228,11 @@ fun ShioriAppRoot(
         Scaffold(
             containerColor = Color.Transparent,
             contentColor = MaterialTheme.colorScheme.onBackground,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
+            snackbarHost = {
+                if (!hasOverlayDetail) {
+                    SnackbarHost(snackbarHostState)
+                }
+            },
             bottomBar = {
                 if (isCompact) {
                     NavigationBar {
@@ -352,6 +390,7 @@ fun ShioriAppRoot(
                             telemetryQueueStatus = telemetryQueueStatus,
                             isTestingTelemetry = isTestingTelemetry,
                             isFlushingTelemetry = isFlushingTelemetry,
+                            isSubmittingAppStatus = isSubmittingAppStatus,
                             onTelemetryEnabledChange = viewModel::setTelemetryEnabled,
                             onPastePairingString = viewModel::proposePairingFromClipboard,
                             onProposeManualPairing = viewModel::proposeManualPairing,
@@ -359,6 +398,7 @@ fun ShioriAppRoot(
                             onTestTelemetryConnection = viewModel::testTelemetryConnection,
                             onFlushTelemetryQueue = viewModel::flushTelemetryQueueNow,
                             onClearTelemetryQueue = viewModel::clearTelemetryQueue,
+                            onSubmitAppStatusReport = onSubmitAppStatusReport,
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -366,33 +406,35 @@ fun ShioriAppRoot(
             }
         }
 
-        // 手机竖屏（Compact）：底部 ModalBottomSheet 详情
+        // 手机竖屏（Compact）：底部 ModalBottomSheet 详情（前景托管唯一 SnackbarHost 防底层遮挡）
         if (isCompact && explicitSelectedGroup != null && currentTab == TopDestination.LIBRARY) {
             ModalBottomSheet(
                 onDismissRequest = { viewModel.selectWorkGroup(null) },
                 sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             ) {
-                WiredGameDetailPanel(
-                    group = explicitSelectedGroup,
-                    viewModel = viewModel,
-                    runtimeStatus = runtimeStatus,
-                    fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(explicitSelectedGroup.gameDirPath)],
-                    webProbe = selectedWebProbe,
-                    isMaintenanceBusy = isMaintenanceBusy,
-                    onRequestLargeSaveExport = onRequestLargeSaveExport,
-                    onLaunch = {
-                        viewModel.selectWorkGroup(null)
-                        onLaunchGame(it)
-                    },
-                    onGoToRuntime = {
-                        viewModel.selectWorkGroup(null)
-                        currentTab = TopDestination.RUNTIME
-                    },
-                )
+                DetailSheetOverlayHost(snackbarHostState = snackbarHostState) {
+                    WiredGameDetailPanel(
+                        group = explicitSelectedGroup,
+                        viewModel = viewModel,
+                        runtimeStatus = runtimeStatus,
+                        fastStorageState = fastStorageStates[FastGameStorageManager.normalizeExternalPath(explicitSelectedGroup.gameDirPath)],
+                        webProbe = selectedWebProbe,
+                        isMaintenanceBusy = isMaintenanceBusy,
+                        onRequestLargeSaveExport = onRequestLargeSaveExport,
+                        onLaunch = {
+                            viewModel.selectWorkGroup(null)
+                            onLaunchGame(it)
+                        },
+                        onGoToRuntime = {
+                            viewModel.selectWorkGroup(null)
+                            currentTab = TopDestination.RUNTIME
+                        },
+                    )
+                }
             }
         }
 
-        // 平板竖屏（Medium 800×1280）：右侧滑入详情抽屉
+        // 平板竖屏（Medium 800×1280）：右侧滑入详情抽屉（前景托管唯一 SnackbarHost）
         if (isMedium && currentTab == TopDestination.LIBRARY) {
             val drawerVisible = explicitSelectedGroup != null
             BackHandler(enabled = drawerVisible) {
@@ -401,6 +443,7 @@ fun ShioriAppRoot(
             TabletPortraitDetailDrawer(
                 visible = drawerVisible,
                 onDismiss = { viewModel.selectWorkGroup(null) },
+                snackbarHostState = snackbarHostState,
                 modifier = Modifier.fillMaxSize(),
             ) {
                 if (explicitSelectedGroup != null) {
@@ -527,6 +570,38 @@ fun ShioriAppRoot(
                 onDismiss = viewModel::dismissPendingPairing,
             )
         }
+
+        // 移除作品受阻（异常高速副本或待处理存档）二次确认双出口弹窗
+        val blockedDelete = deleteBlockedDialogState
+        if (blockedDelete != null) {
+            DeleteWorkGroupBlockedDialog(
+                workTitle = blockedDelete.group.title,
+                reasonZh = blockedDelete.reasonZh,
+                isCorrupt = blockedDelete.isCorrupt,
+                onRescueOrHandleSaves = { onHandleDeleteBlockedSaves(blockedDelete) },
+                onConfirmForceDiscardAndDelete = { onConfirmForceDeleteWorkGroup(blockedDelete.group) },
+                onDismiss = onDismissDeleteBlockedDialog,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun DetailSheetOverlayHost(
+    snackbarHostState: SnackbarHostState,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Box(modifier = modifier.fillMaxWidth()) {
+        content()
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .zIndex(2f)
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+        )
     }
 }
 
@@ -535,6 +610,7 @@ internal fun TabletPortraitDetailDrawer(
     visible: Boolean,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    snackbarHostState: SnackbarHostState? = null,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
     Box(modifier = modifier) {
@@ -596,6 +672,17 @@ internal fun TabletPortraitDetailDrawer(
                     content()
                 }
             }
+        }
+        if (visible && snackbarHostState != null) {
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .zIndex(2f)
+                    .widthIn(max = 420.dp)
+                    .navigationBarsPadding()
+                    .padding(16.dp),
+            )
         }
     }
 }
