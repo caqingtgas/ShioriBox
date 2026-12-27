@@ -128,11 +128,11 @@ fun ShioriAppRoot(
     onShareFile: (File, String) -> Unit,
     onInstallUpdateApk: (File, ReleaseManifest) -> Unit,
     deleteBlockedDialogState: DeleteBlockedDialogState? = null,
-    onHandleDeleteBlockedSaves: (DeleteBlockedDialogState) -> Unit = {},
-    onConfirmForceDeleteWorkGroup: (GameWorkGroup) -> Unit = {},
-    onDismissDeleteBlockedDialog: () -> Unit = {},
+    onHandleDeleteBlockedSaves: ((DeleteBlockedDialogState) -> Unit)? = null,
+    onConfirmForceDeleteWorkGroup: ((GameWorkGroup) -> Unit)? = null,
+    onDismissDeleteBlockedDialog: (() -> Unit)? = null,
     isSubmittingAppStatus: Boolean = false,
-    onSubmitAppStatusReport: () -> Unit = {},
+    onSubmitAppStatusReport: (() -> Unit)? = null,
 ) {
     val games by viewModel.games.collectAsState()
     val workGroups by viewModel.workGroups.collectAsState()
@@ -152,6 +152,8 @@ fun ShioriAppRoot(
     val telemetryQueueStatus by viewModel.telemetryQueueStatus.collectAsState()
     val isTestingTelemetry by viewModel.isTestingTelemetry.collectAsState()
     val isFlushingTelemetry by viewModel.isFlushingTelemetry.collectAsState()
+    val vmSubmittingAppStatus by viewModel.isSubmittingAppStatus.collectAsState()
+    val vmDeleteBlocked by viewModel.deleteBlockedState.collectAsState()
     val pendingPairing by viewModel.pendingPairing.collectAsState()
     val isVerifyingPairing by viewModel.isVerifyingPairing.collectAsState()
     val pairingError by viewModel.pairingError.collectAsState()
@@ -390,7 +392,7 @@ fun ShioriAppRoot(
                             telemetryQueueStatus = telemetryQueueStatus,
                             isTestingTelemetry = isTestingTelemetry,
                             isFlushingTelemetry = isFlushingTelemetry,
-                            isSubmittingAppStatus = isSubmittingAppStatus,
+                            isSubmittingAppStatus = isSubmittingAppStatus || vmSubmittingAppStatus,
                             onTelemetryEnabledChange = viewModel::setTelemetryEnabled,
                             onPastePairingString = viewModel::proposePairingFromClipboard,
                             onProposeManualPairing = viewModel::proposeManualPairing,
@@ -398,7 +400,8 @@ fun ShioriAppRoot(
                             onTestTelemetryConnection = viewModel::testTelemetryConnection,
                             onFlushTelemetryQueue = viewModel::flushTelemetryQueueNow,
                             onClearTelemetryQueue = viewModel::clearTelemetryQueue,
-                            onSubmitAppStatusReport = onSubmitAppStatusReport,
+                            onSubmitAppStatusReport = onSubmitAppStatusReport
+                                ?: { viewModel.submitAppStatusReport(effectiveDiagnosticTarget) },
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -572,15 +575,38 @@ fun ShioriAppRoot(
         }
 
         // 移除作品受阻（异常高速副本或待处理存档）二次确认双出口弹窗
-        val blockedDelete = deleteBlockedDialogState
+        val blockedDelete = deleteBlockedDialogState ?: vmDeleteBlocked?.let {
+            DeleteBlockedDialogState(
+                group = it.group,
+                reasonZh = it.reasonZh,
+                isCorrupt = it.isCorrupt,
+            )
+        }
         if (blockedDelete != null) {
             DeleteWorkGroupBlockedDialog(
                 workTitle = blockedDelete.group.title,
                 reasonZh = blockedDelete.reasonZh,
                 isCorrupt = blockedDelete.isCorrupt,
-                onRescueOrHandleSaves = { onHandleDeleteBlockedSaves(blockedDelete) },
-                onConfirmForceDiscardAndDelete = { onConfirmForceDeleteWorkGroup(blockedDelete.group) },
-                onDismiss = onDismissDeleteBlockedDialog,
+                onRescueOrHandleSaves = {
+                    if (onHandleDeleteBlockedSaves != null) {
+                        onHandleDeleteBlockedSaves(blockedDelete)
+                    } else {
+                        viewModel.dismissDeleteBlocked()
+                        if (blockedDelete.isCorrupt) {
+                            viewModel.recoverCorruptFastSaves(blockedDelete.group)
+                        } else {
+                            viewModel.openSaveManager(blockedDelete.group.activeEntry)
+                        }
+                    }
+                },
+                onConfirmForceDiscardAndDelete = {
+                    if (onConfirmForceDeleteWorkGroup != null) {
+                        onConfirmForceDeleteWorkGroup(blockedDelete.group)
+                    } else {
+                        viewModel.confirmForceDeleteWorkGroup(blockedDelete.group)
+                    }
+                },
+                onDismiss = onDismissDeleteBlockedDialog ?: viewModel::dismissDeleteBlocked,
             )
         }
     }
