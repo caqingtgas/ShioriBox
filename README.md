@@ -7,14 +7,14 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/latest"><img src="https://img.shields.io/badge/Release-v0.4.2-5B8DEF.svg?style=flat-square" alt="Release: v0.4.2" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/latest"><img src="https://img.shields.io/badge/Release-v0.4.3-5B8DEF.svg?style=flat-square" alt="Release: v0.4.3" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.4.2`（`versionCode = 27` · `v0.4.x` 五项底层精准热修版）**  
+> **当前版本：`v0.4.3`（`versionCode = 28` · `v0.4.x` 四项底层修复与提速版）**  
 > 统一正式签名包名 **`io.github.caqingtgas.shioribox`**，可直接从 [GitHub Releases 最新版](https://github.com/caqingtgas/ShioriBox/releases/latest) 安装或由 `v0.3.x` / `v0.4.x` 应用内一键原地覆盖升级。  
-> **四层验真实态**：1）**离线检查与真图门禁（已通过）**：三模块全量单元测试 **555/555 PASS**（含 `RuntimeNoticesConsistencyTest` 锁死 19 项固定源四源一致、`WebGameTest`、`V041HotfixUiTest` 与 `LauncherBackfillTest`）、**23/23**（`v0.4.0` 19 张深浅双主题多视口 + `v0.4.1` 新增 4 张手机 360dp / 平板 800dp 弹窗、抽屉与状态上报）真实 Compose 渲染截图经目视签收、全部 9/9 自有 ARM64 `.so` 满足 Android 16 16 KiB 页对齐与双侧非空 `GNU_RELRO` 隔离、全 DEX 零 API 34 `Path.of`、零 `BROWSABLE` 深链、全公仓脱敏零泄露、`apksigner verify` v2+v3 与官方证书指纹锁核验通过，并完成跨模型独立复核闭环（0 P0 / 0 P1）；2）**连接健康（已通过）**：GitHub Releases `v0.4.2` 4 件套外网 `HTTP 200` 与发布清单 ECDSA P-256 验签通过；3）**真机自然体验（待验）**：物理骁龙手机升级 `v0.4.2` 补验（经典作品菜单栏无豆腐块、FUSE 毫秒高速导入与迁移、WoW64 LAVFilters 三 CLSID 实机注册、跨进程启动器回填、注册表工具温和退场及 `v0.4.0`–`v0.4.1` 全链路实测）与正常日用实体安卓平板实机验真均标为**待真机补验**。详见 [路线图与里程碑](docs/路线图与里程碑.md)、[意图与产品蓝图](docs/意图与产品蓝图.md) 与 [ADR-003](docs/ADR-003-现代隔离架构与双轨运行重构.md)。
+> **四层验真实态**：1）**离线检查、隔离实调与真图门禁（已通过）**：三模块全量单元测试 **574/574 PASS**（含 `RuntimeNoticesConsistencyTest` 锁死 19 项固定源四源一致、`WebGameTest`、`V041HotfixUiTest` 与 `LauncherBackfillTest`）及 Room/临时文件系统隔离实调通过、**23/23**（`v0.4.0` 19 张深浅双主题多视口 + `v0.4.1` 新增 4 张手机 360dp / 平板 800dp 弹窗、抽屉与状态上报）真实 Compose 渲染截图经目视签收、全部 9/9 自有 ARM64 `.so` 满足 Android 16 16 KiB 页对齐与双侧非空 `GNU_RELRO` 隔离、全 DEX 零 API 34 `Path.of`、零 `BROWSABLE` 深链、全公仓脱敏零泄露、`apksigner verify` v2+v3 与官方证书指纹锁核验通过，并完成跨模型独立 `1+1` 复核 `PASS`；2）**连接健康（已通过）**：GitHub Releases `v0.4.3` 4 件套与最新清单共 5/5 外网 `HTTP 200` 及发布清单 ECDSA P-256 独立验签通过；3）**真机自然体验（待验）**：物理骁龙手机升级 `v0.4.3` 实机补证（SystemNNN `WineD3D` 无斜纹花屏与存量回填、同目录辅助工具五链跟随、新导入经典作品 `ARM64EC_FEX` 默认提速与双向存量前缀保护、高速空间六态诊断标签及 `v0.4.0`–`v0.4.2` 待验链路）与正常日用实体安卓平板自然体验均标为**待用户升级 `v0.4.3` 实机补证**。详见 [路线图与里程碑](docs/路线图与里程碑.md)、[意图与产品蓝图](docs/意图与产品蓝图.md) 与 [ADR-003](docs/ADR-003-现代隔离架构与双轨运行重构.md)。
 
 ---
 
@@ -85,7 +85,7 @@ flowchart TB
 
 ## 快速使用（玩家指南）
 
-1. **安装正式签名本体 APK**：从 [GitHub Releases 最新版](https://github.com/caqingtgas/ShioriBox/releases/latest) 下载并安装正式签名包（当前最新为 **`ShioriBox-v0.4.2-arm64-release.apk`**，包名 `io.github.caqingtgas.shioribox`，`arm64-v8a`，约 14.6 MiB）。`v0.3.x` / `v0.4.x` 正式版用户可直接原地覆盖升级或通过应用内「检查更新」一键升级，书架记录与配对设置完整保留。
+1. **安装正式签名本体 APK**：从 [GitHub Releases 最新版](https://github.com/caqingtgas/ShioriBox/releases/latest) 下载并安装正式签名包（当前最新为 **`ShioriBox-v0.4.3-arm64-release.apk`**，包名 `io.github.caqingtgas.shioribox`，`arm64-v8a`，约 14.6 MiB）。`v0.3.x` / `v0.4.x` 正式版用户可直接原地覆盖升级或通过应用内「检查更新」一键升级，书架记录与配对设置完整保留。
 2. **安装一次「AVG 黄金底座」**：首次打开进入「底座」页，选择：
    - **一键在线拉取** 100% 锁定固定源的纯开源底座组件（主力引擎先行、备用引擎按需补装，自动校验 64 位 SHA-256），或
    - **导入离线包**（由 `./scripts/fetch-runtime-pack.sh` 生成的净空微软字体 `.shioripack v3` 或单个组件归档）。
