@@ -10,13 +10,17 @@ import io.github.caqingtgas.shioribox.core.saves.SaveRootType
 import io.github.caqingtgas.shioribox.diag.SessionTelemetryAnchor
 import io.github.caqingtgas.shioribox.diag.TelemetryCollector
 import io.github.caqingtgas.shioribox.diag.TelemetryQueueStore
+import io.github.caqingtgas.shioribox.runtime.FastGameCopyPhase
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageState
+import io.github.caqingtgas.shioribox.runtime.FastSessionPhase
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
 import io.github.caqingtgas.shioribox.runtime.VnSessionOutcome
 import io.github.caqingtgas.shioribox.runtime.web.WebVnAssetServer
 import io.github.caqingtgas.shioribox.runtime.web.WebVnSaveBridge
 import java.io.File
+import java.io.RandomAccessFile
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -26,6 +30,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -91,6 +96,49 @@ class GameLibraryV4Test {
                 "customCoverPath TEXT",
             ).map { prefix + it }, sql,
         )
+    }
+
+    @Test
+    fun referenceProgramPrefersPrimaryThenPlayTimeAndNameSkippingToolsAndWebEntries() {
+        fun entry(name: String) = GameEntryEntity(name, "work", "work", name, "generic-win32", "Windows")
+        val tool = entry("regfix.exe").copy(isPrimaryLaunch = true)
+        val web = entry("www/index.html").copy(lastPlayedEpochMs = 200)
+        val webExe = entry("browser.exe").copy(launchTrack = LaunchTrack.NATIVE_WEBVIEW.name, lastPlayedEpochMs = 150)
+        val others = listOf(tool, entry("config.exe"), web, webExe)
+        assertNull(findReferencePrimaryWindowsEntry(others))
+        assertEquals(tool, resolveEffectiveLaunchEntry(tool, others))
+        val primary = entry("bin/game.EXE").copy(isPrimaryLaunch = true, wineRuntimeMode = "ARM64EC_FEX")
+        val a = entry("A.exe").copy(lastPlayedEpochMs = 100)
+        val b = entry("B.exe").copy(lastPlayedEpochMs = 100)
+        val recent = entry("other.exe").copy(lastPlayedEpochMs = 101)
+        assertEquals(a, findReferencePrimaryWindowsEntry(others + b + a))
+        assertEquals(recent, findReferencePrimaryWindowsEntry(others + recent + a))
+        assertEquals(primary, findReferencePrimaryWindowsEntry(others + recent + primary))
+        assertEquals(tool, resolveEffectiveLaunchEntry(tool, listOf(primary.copy(gameDirPath = "other"))))
+        assertEquals(tool.copy(wineRuntimeMode = "ARM64EC_FEX"), resolveEffectiveLaunchEntry(tool, listOf(primary)))
+        for (entry in listOf(a, web, tool.copy(wineRuntimeSource = null), tool.copy(wineRuntimeSource = "MANUAL"))) {
+            assertEquals(entry, resolveEffectiveLaunchEntry(entry, listOf(primary)))
+        }
+    }
+
+    @Test
+    fun resolvingAnAutomaticToolKeepsDaoReadsAndWritesOffTheCallerThread() = runBlocking {
+        val caller = Thread.currentThread()
+        val tool = GameEntryEntity("tool", "work", dir.path, "config.exe", "generic-win32", "Windows")
+        val primary = tool.copy(id = "game", executableName = "game.exe", wineRuntimeMode = "ARM64EC_FEX")
+        rows = listOf(primary, tool)
+        val checkedDao = Proxy.newProxyInstance(
+            GameEntryDao::class.java.classLoader, arrayOf(GameEntryDao::class.java),
+        ) { _, method, args ->
+            assertFalse(method.name, Thread.currentThread() === caller)
+            if (method.name == "updateWineRuntimeIfAuto") {
+                rows = rows.map { if (it.id == args[0]) it.copy(wineRuntimeMode = args[1] as String) else it }
+            }
+            method.invoke(dao, *args)
+        } as GameEntryDao
+        val library = GameLibraryRepository(files, "lib", checkedDao, runtime)
+        assertEquals(tool.copy(wineRuntimeMode = primary.wineRuntimeMode), library.resolveLaunchEntry(tool))
+        assertEquals(listOf("updateWineRuntimeIfAuto" to primary.wineRuntimeMode), writes)
     }
 
     @Test
@@ -279,7 +327,7 @@ class GameLibraryV4Test {
     @Test
     fun webAndUnitySaveArchiveRoundTripUsesOnlyTheChosenWork() = runBlocking {
         File(dir, "index.html").writeText("<html></html>")
-        val entry = repo.importGame(dir)
+        val entry = repo.importGame(dir).copy(wineRuntimeMode = "WOW64_BOX64")
         val config = repo.buildWebLaunchConfig(entry)
         WebVnSaveBridge(config).use { assertTrue(it.setItem("slot", "first")) }
         fun profile(key: String) = File(
@@ -432,6 +480,47 @@ class GameLibraryV4Test {
             val log = zip.getInputStream(zip.getEntry("logs/unity_player.log")).reader().use { it.readText() }
             assertTrue(log.contains("Windows fallback"))
         }
+    }
+
+    @Test
+    fun storageLabelsRespectResolutionSessionAndPendingIssuePrecedence() {
+        val ready = FastGameStorageState("key", "external", "internal", FastGameCopyPhase.READY)
+        fun label(state: FastGameStorageState?) = DiagnosticExporter.formatGameStorageLabel(false, state)
+        val corrupt = ready.copy(phase = FastGameCopyPhase.CORRUPT, sessionPhase = FastSessionPhase.SYNCING)
+        assertEquals("FAST_INTERNAL", DiagnosticExporter.formatGameStorageLabel(true, corrupt))
+        assertEquals("FAST_INTERNAL", label(ready.copy(sessionPhase = FastSessionPhase.RUNNING)))
+        assertEquals("EXTERNAL", label(null))
+        assertEquals("EXTERNAL", label(ready.copy(phase = FastGameCopyPhase.NOT_IMPORTED)))
+        assertEquals("CORRUPT_FAST(FALLBACK_EXT)", label(corrupt))
+        assertEquals("FAST_SYNCING", label(ready.copy(phase = FastGameCopyPhase.SYNCING)))
+        val refresh = ready.copy(pendingRefreshFiles = listOf("slot.sav"))
+        for (phase in listOf(FastSessionPhase.SYNCING, FastSessionPhase.PENDING_SYNC)) {
+            assertEquals("FAST_SYNCING", label(refresh.copy(sessionPhase = phase)))
+        }
+        assertEquals("FAST_REFRESH_ON_LAUNCH", label(refresh))
+        for (state in listOf(
+            ready, ready.copy(phase = FastGameCopyPhase.COPYING), ready.copy(phase = FastGameCopyPhase.RELEASING),
+            refresh.copy(lastSyncErrorZh = "error"), refresh.copy(sessionDirty = true),
+            refresh.copy(skippedLargeFiles = listOf("large.sav")),
+        )) assertEquals("FAST_PENDING(FALLBACK_EXT)", label(state))
+    }
+
+    @Test
+    fun snapshotReportsRefreshAndLargeFileCountsFromTheSameFastCopy() = runBlocking {
+        val entry = repo.importGame(dir, File(dir, "start.exe").apply { writeText("MZ") })
+        val copy = storage.importToFastStorage(entry.gameDirPath, { false }).getOrThrow()
+        File(dir, "slot.sav").writeText("external")
+        storage.syncModifiedFilesBackToExternal(entry.gameDirPath).getOrThrow()
+        val pending = repo.buildEnvironmentSnapshotForTelemetry()
+        assertTrue("storage=FAST_REFRESH_ON_LAUNCH" in pending)
+        assertTrue("pendingRefresh=1 skippedLarge=0" in pending.substringAfter("=== Fast Internal Storage ==="))
+        RandomAccessFile(File(copy.fastDirPath, "large.sav"), "rw").use {
+            it.setLength(FastGameStorageManager.MAX_SYNC_FILE_BYTES + 1)
+        }
+        storage.syncModifiedFilesBackToExternal(entry.gameDirPath).getOrThrow()
+        val skipped = repo.buildEnvironmentSnapshotForTelemetry()
+        assertTrue("storage=FAST_PENDING(FALLBACK_EXT)" in skipped)
+        assertTrue("pendingRefresh=1 skippedLarge=1" in skipped.substringAfter("=== Fast Internal Storage ==="))
     }
 
     @Test

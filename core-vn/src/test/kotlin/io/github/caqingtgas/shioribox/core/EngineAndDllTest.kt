@@ -118,29 +118,35 @@ class EngineAndDllTest {
         assertEquals(AdrenoGeneration.OTHER_GPU, AdrenoPresetRouter.detectAdrenoGeneration("Adreno 7100"))
         val draw = AdrenoPresetRouter.recommendPreset(generic, x86.copy(usesDirectDraw = true), "Adreno 740")
         assertEquals(RendererBackend.CNC_DDRAW, draw.renderer)
-        assertEquals(WineRuntimeMode.WOW64_BOX64, draw.wineRuntime)
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, draw.wineRuntime)
         assertFalse(draw.virtualDesktop)
         val generic32 = AdrenoPresetRouter.recommendPreset(generic, x86, "Adreno 740")
         assertEquals(RendererBackend.WINED3D, generic32.renderer)
-        assertEquals(WineRuntimeMode.WOW64_BOX64, generic32.wineRuntime)
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, generic32.wineRuntime)
         assertFalse(generic32.virtualDesktop)
         val unity32 = AdrenoPresetRouter.recommendPreset(unity, x86.copy(usesDirect3d9 = true), "Adreno 740")
         assertEquals(RendererBackend.DXVK_SAREK, unity32.renderer)
-        assertEquals(WineRuntimeMode.WOW64_BOX64, unity32.wineRuntime)
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, unity32.wineRuntime)
         assertTrue(unity32.virtualDesktop)
 
-        // Built-in systemnnn fingerprint routes to CNC_DDRAW natively even without cloud hotfix rules.
+        // SystemNNN uses a windowed 32-bit surface even with a DirectDraw import.
         val systemNnnDir = temp.resolve("sysnnn-native").toFile().apply {
             mkdir()
             File(this, "spt/sys.spt").apply { parentFile.mkdirs(); writeText("") }
         }
         val systemNnnMatch = EngineFingerprinter.identify(systemNnnDir, x86, hotfixRules = null)
         assertEquals("systemnnn", systemNnnMatch.engineId)
-        assertEquals(RendererBackend.CNC_DDRAW, systemNnnMatch.preferredRenderer)
+        assertEquals(RendererBackend.WINED3D, systemNnnMatch.preferredRenderer)
         assertEquals(
-            RendererBackend.CNC_DDRAW,
+            RendererBackend.WINED3D,
             AdrenoPresetRouter.recommendPreset(systemNnnMatch, x86, "Adreno (TM) 740", hotfixRules = null).renderer,
         )
+        val draw32 = x86.copy(usesDirectDraw = true)
+        fun systemRenderer(pe: PeInspectionResult) =
+            AdrenoPresetRouter.recommendPreset(systemNnnMatch, pe, "Adreno 740", hotfixRules = null).renderer
+        assertEquals(RendererBackend.WINED3D, systemRenderer(draw32))
+        assertEquals(RendererBackend.DXVK_SAREK, systemRenderer(draw32.copy(usesDirect3d9 = true)))
+        assertEquals(RendererBackend.DXVK_MODERN, systemRenderer(draw32.copy(usesDirect3d11 = true)))
 
         // Pure 32-bit D3D9 uses Sarek independently of the Vulkan driver selection.
         val d3d9Game = x86.copy(usesDirect3d9 = true, requiresD3dx9 = true)
@@ -210,6 +216,80 @@ class EngineAndDllTest {
     }
 
     @Test
+    fun classicPe32DefaultsFollowInstalledStacksIndependentlyOfVirtualDesktop() {
+        val chromium = setOf("tyrano", "rpg-maker-mv", "rpg-maker-mz", "electron-asar")
+        for (id in EngineFingerprinter.listSupportedEngineIds() + listOf("generic-win32", "electron-asar")) {
+            val engine = EngineMatch(id, id, 100, emptyList())
+            for (ready in listOf(true, false)) {
+                val preset = AdrenoPresetRouter.recommendPreset(
+                    engine, x86.copy(usesDirectDraw = true), null, hotfixRules = null, arm64EcReady = ready,
+                )
+                val expected = if (ready && id !in chromium) WineRuntimeMode.ARM64EC_FEX else WineRuntimeMode.WOW64_BOX64
+                assertEquals(expected, preset.wineRuntime, "$id ready=$ready")
+                assertEquals(id == "unity", preset.virtualDesktop, id)
+                if (id in chromium) assertEquals(RendererBackend.WINED3D, preset.renderer, id)
+            }
+        }
+    }
+
+    @Test
+    fun classicX64AndUnidentifiedAi6winFollowStackAvailabilityWithoutVirtualDesktop() {
+        val cases = listOf("cmvs", "kirikiri-z", "artemis", "renpy", "generic-win32").map { it to x64 } +
+            listOf("ai6win" to unknown, "ai6win" to unknown.copy(isPacked = true))
+        for ((id, pe) in cases) {
+            val engine = EngineMatch(id, id, 100, emptyList())
+            for (ready in listOf(true, false)) {
+                val preset = AdrenoPresetRouter.recommendPreset(engine, pe, null, hotfixRules = null, arm64EcReady = ready)
+                val case = "$id ${pe.architecture} packed=${pe.isPacked} ready=$ready"
+                assertEquals(if (ready) WineRuntimeMode.ARM64EC_FEX else WineRuntimeMode.WOW64_BOX64, preset.wineRuntime, case)
+                assertFalse(preset.virtualDesktop, case)
+            }
+        }
+    }
+
+    @Test
+    fun modernX64AndArm64KeepTheirArchitectureDefaultsWithOnlyWow64Installed() {
+        for ((id, pe) in listOf("unity" to x64, "unreal" to x64, "generic-win32" to arm64)) {
+            val preset = AdrenoPresetRouter.recommendPreset(
+                EngineMatch(id, id, 100, emptyList()), pe, null, hotfixRules = null, arm64EcReady = false,
+            )
+            assertEquals(WineRuntimeMode.ARM64EC_FEX, preset.wineRuntime, id)
+            assertTrue(preset.virtualDesktop, id)
+        }
+    }
+
+    @Test
+    fun directoryMarkersKeepChromiumFallbackOnWow64AndWineD3d() {
+        for (marker in listOf("chrome_elf.dll", "bin/NW.DLL", "electron.asar", "resources/app.asar")) {
+            val root = temp.resolve(marker.substringAfterLast('/')).toFile().apply { mkdir() }
+            val exe = File(root, "bin/game.exe").apply {
+                parentFile.mkdirs()
+                writeBytes(buildSyntheticPe32WithImports(listOf("D3D9.dll")))
+            }
+            File(root, marker).apply { parentFile.mkdirs(); writeText("fixture") }
+            val preset = GameDirectoryScanner.inspectGame(root, exe, "Adreno 740").recommendedPreset
+            assertEquals(LaunchTrack.WINDOWS_WINE, preset.launchTrack, marker)
+            assertEquals(WineRuntimeMode.WOW64_BOX64, preset.wineRuntime, marker)
+            assertEquals(RendererBackend.WINED3D, preset.renderer, marker)
+        }
+    }
+
+    @Test
+    fun auxiliaryNamesNeedNoFileAndDoNotInheritUnityDesktop() {
+        val names = listOf("reg_fix.EXE", "注册表工具.exe", "Config.exe", "環境設定.exe", "配置工具.exe")
+        for (name in names) assertTrue(GameDirectoryScanner.isAuxiliaryTool(File("bin", name)), name)
+        for (name in listOf("config.dll", "regfix.txt", "game.exe", "menu.exe", "index.html")) {
+            assertFalse(GameDirectoryScanner.isAuxiliaryTool(File(name)), name)
+        }
+        val root = temp.toFile()
+        File(root, "UnityPlayer.dll").writeText("fixture")
+        for (name in names) {
+            val exe = File(root, name).apply { writeBytes(buildMinimalPe32WithSection(".text")) }
+            assertFalse(GameDirectoryScanner.inspectGame(root, exe).recommendedPreset.virtualDesktop, name)
+        }
+    }
+
+    @Test
     fun crossProcessLauncherRoutesToArm64EcWithoutForcingVirtualDesktop() {
         // 1. Generic 32-bit psapi.dll non-graphics launcher + sibling 32-bit game exe + companion dll.
         val dir1 = temp.resolve("cross-proc-psapi").toFile().apply { mkdir() }
@@ -228,12 +308,22 @@ class EngineAndDllTest {
 
         val launcherReport = GameDirectoryScanner.inspectGame(dir1, launcher1, "Adreno (TM) 735")
         assertEquals(WineRuntimeMode.ARM64EC_FEX, launcherReport.recommendedPreset.wineRuntime)
-        assertEquals(RendererBackend.CNC_DDRAW, launcherReport.recommendedPreset.renderer)
+        assertEquals(RendererBackend.WINED3D, launcherReport.recommendedPreset.renderer)
+        assertTrue(launcherReport.recommendedPreset.notesZh.any { "跨进程启动器" in it })
         assertFalse(launcherReport.recommendedPreset.virtualDesktop)
 
         val mainReport = GameDirectoryScanner.inspectGame(dir1, mainExe1, "Adreno (TM) 735")
-        assertEquals(WineRuntimeMode.WOW64_BOX64, mainReport.recommendedPreset.wineRuntime)
-        assertEquals(RendererBackend.CNC_DDRAW, mainReport.recommendedPreset.renderer)
+        assertTrue(mainReport.pe.usesDirectDraw)
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, mainReport.recommendedPreset.wineRuntime)
+        assertEquals(RendererBackend.WINED3D, mainReport.recommendedPreset.renderer)
+        assertFalse(mainReport.recommendedPreset.virtualDesktop)
+        val wowOnly = GameDirectoryScanner.inspectGame(dir1, launcher1, arm64EcReady = false).recommendedPreset
+        assertEquals(WineRuntimeMode.ARM64EC_FEX, wowOnly.wineRuntime)
+        assertTrue(wowOnly.notesZh.any { "跨进程启动器" in it && "自动回退" in it })
+        assertEquals(
+            WineRuntimeMode.WOW64_BOX64,
+            GameDirectoryScanner.inspectGame(dir1, mainExe1, arm64EcReady = false).recommendedPreset.wineRuntime,
+        )
 
         // 2. Small (< 512 KiB) non-graphics launcher without psapi.dll also matches.
         val dir2 = temp.resolve("cross-proc-small").toFile().apply { mkdir() }
@@ -295,7 +385,10 @@ class EngineAndDllTest {
         val standalone = File(dir, "engine_cn.exe").apply { writeBytes(pe) }
         File(dir, "other/engine.exe").apply { parentFile.mkdirs(); writeBytes(pe.copyOf(pe.size + 1)) }
         assertFalse(GameDirectoryScanner.isCrossProcessLauncher(standalone, dir))
-        assertEquals(WineRuntimeMode.WOW64_BOX64, GameDirectoryScanner.inspectGame(dir, standalone).recommendedPreset.wineRuntime)
+        assertEquals(
+            WineRuntimeMode.WOW64_BOX64,
+            GameDirectoryScanner.inspectGame(dir, standalone, arm64EcReady = false).recommendedPreset.wineRuntime,
+        )
         main.writeBytes(pe)
         assertFalse(GameDirectoryScanner.isCrossProcessLauncher(launcher, dir))
         main.writeBytes(ByteArray(pe.size + 1))

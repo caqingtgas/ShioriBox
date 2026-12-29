@@ -4,7 +4,9 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Transaction
+import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
 import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
+import io.github.caqingtgas.shioribox.core.model.WineRuntimeMode
 import kotlinx.coroutines.flow.Flow
 import java.io.File
 
@@ -56,6 +58,13 @@ interface GameEntryDao {
     )
     suspend fun updateWineRuntimeIfAuto(id: String, runtime: String)
 
+    @Transaction
+    suspend fun updateWineRuntimeWithTools(id: String, runtime: String) {
+        val entry = getById(id) ?: return
+        updateWineRuntime(id, runtime)
+        if (entry.isWindowsProgram()) alignAuxiliaryRuntimes(entry.gameDirPath, runtime)
+    }
+
     @Query("UPDATE games SET translatorPreset = :preset WHERE id = :id")
     suspend fun updateTranslatorPreset(id: String, preset: String)
 
@@ -101,13 +110,19 @@ interface GameEntryDao {
 
     @Transaction
     suspend fun setPrimaryVariant(gameDirPath: String, entryId: String) {
-        clearPrimaryInDir(gameDirPath)
-        markPrimary(entryId)
+        val entry = getById(entryId)?.takeIf { it.gameDirPath == gameDirPath } ?: return
+        selectPrimary(gameDirPath, entryId)
+        if (entry.isWindowsProgram()) alignAuxiliaryRuntimes(gameDirPath, entry.wineRuntimeMode)
     }
 
     /** Look up the current row inside the transaction, after the potentially slow file scan. */
     @Transaction
-    suspend fun importScans(scans: List<GameEntryEntity>, makePrimary: Boolean): List<GameEntryEntity> {
+    suspend fun importScans(
+        scans: List<GameEntryEntity>,
+        makePrimary: Boolean,
+        hasWow64Prefix: Boolean = false,
+        hasArm64EcPrefix: Boolean = false,
+    ): List<GameEntryEntity> {
         val dir = scans.first().gameDirPath
         val siblings = findByDirPath(dir)
         val customCover = siblings.firstNotNullOfOrNull { it.customCoverPath }
@@ -118,18 +133,25 @@ interface GameEntryDao {
                 insert(scan.copy(title = siblings.firstOrNull()?.title ?: scan.title, customCoverPath = customCover))
                 scan.id
             } else {
-                mergeScan(current, scan)
+                mergeScan(current, scan, hasWow64Prefix, hasArm64EcPrefix)
                 current.id
             }
         }
-        if (makePrimary || siblings.none { it.isPrimaryLaunch }) setPrimaryVariant(dir, ids.first())
+        if (makePrimary || siblings.none { it.isPrimaryLaunch }) selectPrimary(dir, ids.first())
+        // Resolve after the whole batch, including any manual choices kept by mergeScan.
+        alignAuxiliaryRuntimes(dir)
         return ids.map { checkNotNull(getById(it)) }
     }
 
     @Transaction
-    suspend fun refreshScan(scan: GameEntryEntity): GameEntryEntity? {
+    suspend fun refreshScan(
+        scan: GameEntryEntity,
+        hasWow64Prefix: Boolean = false,
+        hasArm64EcPrefix: Boolean = false,
+    ): GameEntryEntity? {
         val current = getById(scan.id) ?: return null
-        mergeScan(current, scan)
+        mergeScan(current, scan, hasWow64Prefix, hasArm64EcPrefix)
+        alignAuxiliaryRuntimes(current.gameDirPath)
         return getById(scan.id)
     }
 
@@ -191,9 +213,41 @@ interface GameEntryDao {
     )
 }
 
+internal fun GameEntryEntity.isAuxiliaryTool() = GameDirectoryScanner.isAuxiliaryTool(File(executableName))
+
+internal fun GameEntryEntity.isAutoAuxiliary() = wineRuntimeSource == ConfigValueSource.AUTO.name && isAuxiliaryTool()
+
+private fun GameEntryEntity.isWindowsProgram() =
+    executableName.endsWith(".exe", ignoreCase = true) && !isWebEntry() && !isAuxiliaryTool()
+
+internal fun findReferencePrimaryWindowsEntry(siblings: List<GameEntryEntity>): GameEntryEntity? =
+    siblings.asSequence().filter { it.isWindowsProgram() }.minWithOrNull(
+        compareByDescending<GameEntryEntity> { it.isPrimaryLaunch }
+            .thenByDescending { it.lastPlayedEpochMs }
+            .thenBy { it.executableName },
+    )
+
+private suspend fun GameEntryDao.selectPrimary(dir: String, id: String) {
+    clearPrimaryInDir(dir)
+    markPrimary(id)
+}
+
+private suspend fun GameEntryDao.alignAuxiliaryRuntimes(dir: String, runtime: String? = null) {
+    val siblings = findByDirPath(dir)
+    val mode = runtime ?: findReferencePrimaryWindowsEntry(siblings)?.wineRuntimeMode ?: return
+    for (entry in siblings) {
+        if (entry.isAutoAuxiliary() && entry.wineRuntimeMode != mode) updateWineRuntimeIfAuto(entry.id, mode)
+    }
+}
+
 /** Never write a scanned entity back wholesale. v3 had no provenance for these three fields.
  * Matching a recommendation does not prove a legacy value was automatic. */
-internal suspend fun GameEntryDao.mergeScan(current: GameEntryEntity, scan: GameEntryEntity) {
+internal suspend fun GameEntryDao.mergeScan(
+    current: GameEntryEntity,
+    scan: GameEntryEntity,
+    hasWow64Prefix: Boolean = false,
+    hasArm64EcPrefix: Boolean = false,
+) {
     val id = current.id
     val dirName = File(current.gameDirPath).name
     if ((current.title == dirName && scan.title != current.title) ||
@@ -217,10 +271,15 @@ internal suspend fun GameEntryDao.mergeScan(current: GameEntryEntity, scan: Game
     ) {
         updateRendererIfAuto(id, scan.rendererBackend)
     }
+    // Preserve the program's existing prefix in either direction. Tools follow it after merging.
+    val keepWow64 = hasWow64Prefix && current.wineRuntimeMode == WineRuntimeMode.WOW64_BOX64.name &&
+        scan.wineRuntimeMode == WineRuntimeMode.ARM64EC_FEX.name
+    val keepArm64Ec = hasArm64EcPrefix && current.wineRuntimeMode == WineRuntimeMode.ARM64EC_FEX.name &&
+        scan.wineRuntimeMode == WineRuntimeMode.WOW64_BOX64.name
     if (current.wineRuntimeSource == null && current.wineRuntimeMode != scan.wineRuntimeMode) {
         updateWineRuntime(id, current.wineRuntimeMode)
-    } else if (current.parsedWineRuntimeSource() == ConfigValueSource.AUTO &&
-        current.wineRuntimeMode != scan.wineRuntimeMode
+    } else if (current.parsedWineRuntimeSource() == ConfigValueSource.AUTO && !current.isAuxiliaryTool() &&
+        !keepWow64 && !keepArm64Ec && current.wineRuntimeMode != scan.wineRuntimeMode
     ) {
         updateWineRuntimeIfAuto(id, scan.wineRuntimeMode)
     }

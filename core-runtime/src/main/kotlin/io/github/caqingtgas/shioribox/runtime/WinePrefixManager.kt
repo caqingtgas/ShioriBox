@@ -16,6 +16,24 @@ import java.util.concurrent.TimeUnit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 
+private const val GAME_META = ".shiori_prefix_meta.json"
+private val HIVE_NAMES = setOf("system.reg", "user.reg", "userdef.reg")
+
+/** Even an incomplete prefix can hold saves. Check each component without following links. */
+fun hasExistingIsolatedPrefix(filesDir: File, workKey: String, useArm64Ec: Boolean = false): Boolean {
+    var wine = filesDir
+    if (!wine.isRealDirectory()) return false
+    for (part in listOf("prefix", "games", checkedWorkKey(workKey), archName(useArm64Ec), ".wine")) {
+        wine = File(wine, part)
+        if (!wine.isRealDirectory()) return false
+    }
+    if (HIVE_NAMES.any { File(wine, it).isRegular() } ||
+        File(wine, GAME_META).isRegular() || File(wine, ".shiori_game_meta.json").isRegular()
+    ) return true
+    val drive = File(wine, "drive_c")
+    return drive.isRealDirectory() && File(drive, "users").isRealDirectory()
+}
+
 internal fun validateWineBinaryInRoot(root: File): File {
     val wineBin = File(root, "bin/wine")
     val resolved = runCatching {
@@ -530,8 +548,6 @@ internal class WinePrefixManager(
     companion object {
         private const val FONT_CONFIG_VERSION = 1
         private const val TEMPLATE_META = ".shiori_template_meta.json"
-        private const val GAME_META = ".shiori_prefix_meta.json"
-        private val HIVE_NAMES = setOf("system.reg", "user.reg", "userdef.reg")
         private val IMMUTABLE_EXTENSIONS = setOf(
             "dll", "exe", "sys", "nls", "ttf", "ttc", "fon", "ax", "ocx", "mui", "drv", "msstyles", "vxd", "icm", "manifest",
         )

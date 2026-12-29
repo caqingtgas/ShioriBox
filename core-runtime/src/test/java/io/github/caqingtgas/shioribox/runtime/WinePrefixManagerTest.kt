@@ -59,6 +59,38 @@ class WinePrefixManagerTest {
     private val files get() = manager.files
 
     @Test
+    fun existingPrefixRecognizesEachHiveMetadataOrUsersWithoutFollowingLinks() {
+        val root = files.filesRootDir
+        val wow = manager.getPrefixDir("work", false)
+        val wine = File(wow, ".wine").apply { mkdirs() }
+        fun exists() = hasExistingIsolatedPrefix(root, "work")
+        assertFalse(exists())
+        for (name in listOf("user.reg", "system.reg", "userdef.reg", ".shiori_game_meta.json", ".shiori_prefix_meta.json")) {
+            val marker = File(wine, name).apply { writeText("fixture") }
+            assertTrue(name, exists())
+            assertFalse(hasExistingIsolatedPrefix(root, "work", useArm64Ec = true))
+            assertTrue(marker.delete())
+        }
+        val other = manager.getPrefixDir("other", true)
+        File(other, ".wine/user.reg").writeFixture()
+        File(other, ".wine/drive_c/users").mkdirs()
+        assertTrue(hasExistingIsolatedPrefix(root, "other", useArm64Ec = true))
+        Files.createSymbolicLink(File(wine, "user.reg").toPath(), File(other, ".wine/user.reg").toPath())
+        val drive = File(wine, "drive_c")
+        Files.createSymbolicLink(drive.toPath(), File(other, ".wine/drive_c").toPath())
+        assertFalse(exists())
+        Files.delete(drive.toPath())
+        val users = File(drive, "users").apply { mkdirs() }
+        assertTrue(exists())
+        assertTrue(users.delete())
+        Files.createSymbolicLink(users.toPath(), File(other, ".wine/drive_c/users").toPath())
+        assertFalse(exists())
+        val linked = manager.getPrefixDir("linked", false).apply { parentFile!!.mkdirs() }
+        Files.createSymbolicLink(linked.toPath(), other.toPath())
+        assertFalse(hasExistingIsolatedPrefix(root, "linked"))
+    }
+
+    @Test
     fun baseAndEitherCompleteStackCanLaunchWithoutCreatingOtherStack() {
         files.seedBase()
         assertEquals(RuntimeCatalog.REQUIRED_BASE_IDS, manager.getStatus().installedIds)

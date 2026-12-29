@@ -227,12 +227,13 @@ class VnGameActivity : ComponentActivity() {
                 bestCoverFrameJpeg.set(null)
                 launchBannerState.value = "正在校验运行环境…"
 
-                val game = appRef.repository.getGame(gameId)
-                if (game == null) {
+                val storedGame = appRef.repository.getGame(gameId)
+                if (storedGame == null) {
                     Toast.makeText(this@VnGameActivity, "未找到作品记录", Toast.LENGTH_SHORT).show()
                     finish()
                     return@launch
                 }
+                val game = appRef.repository.resolveLaunchEntry(storedGame)
                 currentGame = game
                 autoFitWindowState.value = game.autoFitWindow
                 view.setAutoFitActiveWindow(game.autoFitWindow)

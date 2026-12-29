@@ -5,6 +5,8 @@ import io.github.caqingtgas.shioribox.core.model.WebGameProbeResult
 import io.github.caqingtgas.shioribox.core.pe.PeIconExtractor
 import io.github.caqingtgas.shioribox.core.web.WebGameDetector
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
+import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
+import io.github.caqingtgas.shioribox.runtime.hasExistingIsolatedPrefix
 import java.io.File
 import java.security.MessageDigest
 import java.util.UUID
@@ -20,6 +22,7 @@ internal class GameInspector(
     private val gameDao: GameEntryDao,
     private val gpuRenderer: () -> String,
     private val logsDir: () -> File,
+    private val preferArm64EcForNew32Bit: () -> Boolean = { true },
 ) {
     suspend fun importEntries(
         gameDir: File,
@@ -32,24 +35,33 @@ internal class GameInspector(
         val candidates = entries.ifEmpty { GameDirectoryScanner.discoverPrimaryExecutables(dir) }
         require(candidates.isNotEmpty()) { "未找到可导入的游戏程序或网页入口" }
         val gpu = gpuRenderer()
+        val workKey = ShioriRuntimeManager.workKeyForDirectory(dir)
+        val hasWow64 = hasExistingIsolatedPrefix(filesDir, workKey, useArm64Ec = false)
+        val hasArm64Ec = hasExistingIsolatedPrefix(filesDir, workKey, useArm64Ec = true)
+        val arm64EcReady = preferArm64EcForNew32Bit()
+        // New variants bypass mergeScan. Prefer WoW64 when it holds the work's only prefix.
+        val effectiveArm64EcReady = arm64EcReady && !(hasWow64 && !hasArm64Ec)
         val scans = candidates.map { it.canonicalFile }.distinct().map { file ->
             require(file.isFile && file.toPath().startsWith(dir.toPath())) { "启动文件必须位于游戏目录内" }
-            inspect(dir, file, gpu, defaultAutoFit)
+            inspect(dir, file, gpu, defaultAutoFit, effectiveArm64EcReady)
         }
-        gameDao.importScans(scans, makePrimary)
+        gameDao.importScans(scans, makePrimary, hasWow64Prefix = hasWow64, hasArm64EcPrefix = hasArm64Ec)
     }
 
     suspend fun refreshOnStartup() = withContext(Dispatchers.IO) {
         val entries = gameDao.listAll()
         if (entries.isEmpty()) return@withContext
         val gpu = gpuRenderer()
-        for (entry in entries) {
-            try {
-                rescan(entry, gpu, reuseIcon = true)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                LauncherLogger.info(logsDir(), "GameInspector", "Skipped metadata refresh: ${e.javaClass.simpleName}")
+        val arm64EcReady = preferArm64EcForNew32Bit()
+        for (siblings in entries.groupBy { it.gameDirPath }.values) {
+            for (entry in siblings.sortedBy { it.isAuxiliaryTool() }) {
+                try {
+                    rescan(entry, gpu, reuseIcon = true, arm64EcReady = arm64EcReady)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    LauncherLogger.info(logsDir(), "GameInspector", "Skipped metadata refresh: ${e.javaClass.simpleName}")
+                }
             }
         }
     }
@@ -58,13 +70,19 @@ internal class GameInspector(
         entry: GameEntryEntity,
         gpu: String = gpuRenderer(),
         reuseIcon: Boolean = false,
+        arm64EcReady: Boolean = preferArm64EcForNew32Bit(),
     ): GameEntryEntity? {
         val dir = File(entry.gameDirPath).canonicalFile
         val file = File(dir, entry.executableName).canonicalFile
         if (!dir.isDirectory || !file.isFile || !file.toPath().startsWith(dir.toPath())) return null
         val cachedIcon = entry.extractedIconPath?.takeIf { reuseIcon && File(filesDir, it).isFile }
-        val scan = inspect(dir, file, gpu, entry.autoFitWindow, entry.id, cachedIcon)
-        return gameDao.refreshScan(scan)
+        val scan = inspect(dir, file, gpu, entry.autoFitWindow, arm64EcReady, entry.id, cachedIcon)
+        val workKey = entry.workKey()
+        return gameDao.refreshScan(
+            scan,
+            hasWow64Prefix = hasExistingIsolatedPrefix(filesDir, workKey, useArm64Ec = false),
+            hasArm64EcPrefix = hasExistingIsolatedPrefix(filesDir, workKey, useArm64Ec = true),
+        )
     }
 
     private fun inspect(
@@ -72,10 +90,11 @@ internal class GameInspector(
         file: File,
         gpu: String,
         defaultAutoFit: Boolean,
+        arm64EcReady: Boolean,
         id: String = UUID.randomUUID().toString(),
         cachedIcon: String? = null,
     ): GameEntryEntity {
-        val report = GameDirectoryScanner.inspectGame(dir, file, gpu)
+        val report = GameDirectoryScanner.inspectGame(dir, file, gpu, arm64EcReady)
         val windows = file.extension.equals("exe", true)
         val relative = file.relativeTo(dir).invariantSeparatorsPath
         val web = report.webProbe

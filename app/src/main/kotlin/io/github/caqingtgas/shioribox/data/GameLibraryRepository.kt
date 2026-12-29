@@ -43,6 +43,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+internal fun resolveEffectiveLaunchEntry(
+    entity: GameEntryEntity,
+    siblings: List<GameEntryEntity>,
+): GameEntryEntity {
+    if (!entity.isAutoAuxiliary()) return entity
+    val primary = findReferencePrimaryWindowsEntry(siblings.filter { it.gameDirPath == entity.gameDirPath })
+        ?: return entity
+    if (entity.wineRuntimeMode == primary.wineRuntimeMode) return entity
+    return entity.copy(wineRuntimeMode = primary.wineRuntimeMode)
+}
+
 class GameLibraryRepository internal constructor(
     private val filesDir: File,
     nativeLibraryDir: String,
@@ -68,7 +79,13 @@ class GameLibraryRepository internal constructor(
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val autoFitMutexes = ConcurrentHashMap<String, Mutex>()
     private val pendingAutoFit = ConcurrentHashMap<String, Boolean>()
-    private val inspector = GameInspector(filesDir, gameDao, runtimeManager::getGpuRendererString, runtimeManager::getLogsDir)
+    private val inspector = GameInspector(
+        filesDir, gameDao, runtimeManager::getGpuRendererString, runtimeManager::getLogsDir,
+        preferArm64EcForNew32Bit = {
+            val status = runtimeManager.getStatus()
+            status.hasArm64EcStack || !status.hasWow64Stack
+        },
+    )
     private val saves = GameSaveRepository(filesDir, gameDao, runtimeManager, fastGameStorageManager, ::resolveSaveSourceDir)
     private val diagnostics = DiagnosticExporter(
         filesDir, nativeLibraryDir, gameDao, runtimeManager, hotfixRulesStore, fastGameStorageManager, ::resolveEffectiveGameDir,
@@ -173,7 +190,7 @@ class GameLibraryRepository internal constructor(
     }
 
     suspend fun updateWineRuntime(gameId: String, runtime: WineRuntimeMode) = withContext(Dispatchers.IO) {
-        gameDao.updateWineRuntime(gameId, runtime.name)
+        gameDao.updateWineRuntimeWithTools(gameId, runtime.name)
     }
 
     suspend fun updateTranslatorPreset(gameId: String, preset: TranslatorPreset) = withContext(Dispatchers.IO) {
@@ -246,7 +263,7 @@ class GameLibraryRepository internal constructor(
                 RepairActionType.SWITCH_TRACK_WEBVIEW -> gameDao.updateLaunchTrack(gameId, LaunchTrack.NATIVE_WEBVIEW.name)
                 RepairActionType.SWITCH_RENDERER_WINED3D -> gameDao.updateRenderer(gameId, RendererBackend.WINED3D.name)
                 RepairActionType.SWITCH_DRIVER_SYSTEM -> gameDao.updateVulkanDriver(gameId, VulkanDriverMode.SYSTEM.name)
-                RepairActionType.SWITCH_WINE_WOW64_BOX64 -> gameDao.updateWineRuntime(gameId, WineRuntimeMode.WOW64_BOX64.name)
+                RepairActionType.SWITCH_WINE_WOW64_BOX64 -> updateWineRuntime(gameId, WineRuntimeMode.WOW64_BOX64)
                 RepairActionType.OPEN_RUNTIME_DX9,
                 RepairActionType.OPEN_RUNTIME_PREFIX,
                 RepairActionType.INSTALL_VC_REDIST,
@@ -340,11 +357,27 @@ class GameLibraryRepository internal constructor(
         return entity.webConfig(filesDir, gameDir, probe)
     }
 
+    /** Resolve once before the telemetry anchor and launch request capture the same runtime. */
+    suspend fun resolveLaunchEntry(entity: GameEntryEntity): GameEntryEntity {
+        if (!entity.isAutoAuxiliary()) return entity
+        return withContext(Dispatchers.IO) {
+            val siblings = gameDao.findByDirPath(entity.gameDirPath)
+            val current = siblings.firstOrNull { it.id == entity.id } ?: entity
+            val resolved = resolveEffectiveLaunchEntry(current, siblings)
+            if (current.wineRuntimeMode == resolved.wineRuntimeMode) return@withContext current
+            gameDao.updateWineRuntimeIfAuto(current.id, resolved.wineRuntimeMode)
+            gameDao.getById(current.id) ?: resolved
+        }
+    }
+
+    @JvmOverloads
     fun buildLaunchRequest(
         entity: GameEntryEntity,
         verboseDiagnostics: Boolean = false,
         activeSessionId: String? = null,
+        siblings: List<GameEntryEntity> = emptyList(),
     ): VnLaunchRequest {
+        val effective = resolveEffectiveLaunchEntry(entity, siblings)
         val gameDir = launchDir(entity, activeSessionId)
         val exeFile = File(gameDir, entity.executableName).canonicalFile
         if (exeFile.path != gameDir.path && !exeFile.path.startsWith(gameDir.path + File.separator)) {
@@ -363,7 +396,7 @@ class GameLibraryRepository internal constructor(
             gameDir = gameDir,
             executableFile = exeFile,
             locale = effectiveLocale,
-            wineRuntime = entity.parsedWineRuntime(),
+            wineRuntime = effective.parsedWineRuntime(),
             renderer = entity.parsedRenderer(),
             vulkanDriver = entity.parsedVulkanDriver(),
             translatorPreset = entity.parsedTranslatorPreset(),
@@ -379,7 +412,7 @@ class GameLibraryRepository internal constructor(
             peArchitecture = entity.parsedArchitecture(),
             workKey = entity.workKey(),
             launchTrack = LaunchTrack.WINDOWS_WINE,
-        ).also { lastWindowsLaunch = entity }
+        ).also { lastWindowsLaunch = effective }
     }
 
     suspend fun saveAutoExitCover(gameDirPath: String, jpegBytes: ByteArray): Boolean =
@@ -533,22 +566,19 @@ class GameLibraryRepository internal constructor(
             }
         }
 
-        internal fun resolveSystemNnnCncBackfillTarget(
+        internal fun resolveSystemNnnWineD3dBackfillTarget(
             engineId: String,
             currentRenderer: String,
+            rendererSource: String?,
             pe: PeInspectionResult,
             isRegistryHelper: Boolean,
             isChromium: Boolean = false,
-            alreadyMigratedIds: Set<String>,
-            priorManualOrBackfilledIds: Set<String> = emptySet(),
-            entryId: String,
         ): RendererBackend? {
-            if (isRegistryHelper || isChromium) return null
+            if (rendererSource != ConfigValueSource.AUTO.name || isRegistryHelper || isChromium) return null
             if (!engineId.equals("systemnnn", ignoreCase = true)) return null
-            if (!currentRenderer.equals(RendererBackend.WINED3D.name, ignoreCase = true)) return null
-            if (entryId in alreadyMigratedIds || entryId in priorManualOrBackfilledIds) return null
+            if (!currentRenderer.equals(RendererBackend.CNC_DDRAW.name, ignoreCase = true)) return null
             if (pe.usesDirect3d9 || pe.usesDirect3d11 || pe.requiresD3dx9) return null
-            return RendererBackend.CNC_DDRAW
+            return RendererBackend.WINED3D
         }
 
         internal fun resolveD3d9SarekBackfillTarget(

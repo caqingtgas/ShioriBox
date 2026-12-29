@@ -375,68 +375,34 @@ class AppV0211Test {
     }
 
     @Test
-    fun resolveSystemNnnCncAndD3d9SarekBackfillsRespectManualEditsAndScope() {
+    fun systemNnnWineD3dAndD3d9SarekBackfillsRespectManualEditsAndScope() {
         val pureGdiPe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32)
         val d3d9Pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, usesDirect3d9 = true)
         val d3d11Pe32 = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, usesDirect3d11 = true)
         val d3d11Pe64 = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_64, usesDirect3d11 = true)
         val packedAi6Pe = PeInspectionResult(isValidPe = true, architecture = PeArchitecture.X86_32, isPacked = true)
 
-        // SystemNNN legacy WINED3D migrates once to CNC_DDRAW and skips manual/prior/D3D/helper entries.
-        assertEquals(
-            RendererBackend.CNC_DDRAW,
-            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
-                engineId = "systemnnn",
-                currentRenderer = RendererBackend.WINED3D.name,
-                pe = pureGdiPe,
-                isRegistryHelper = false,
-                alreadyMigratedIds = emptySet(),
-                priorManualOrBackfilledIds = emptySet(),
-                entryId = "sys-1",
-            ),
+        fun systemTarget(
+            source: String? = "AUTO",
+            engine: String = "systemnnn",
+            renderer: RendererBackend = RendererBackend.CNC_DDRAW,
+            pe: PeInspectionResult = pureGdiPe,
+            helper: Boolean = false,
+            chromium: Boolean = false,
+        ) = GameLibraryRepository.resolveSystemNnnWineD3dBackfillTarget(
+            engine, renderer.name, source, pe, isRegistryHelper = helper, isChromium = chromium,
         )
-        assertNull(
-            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
-                engineId = "systemnnn",
-                currentRenderer = RendererBackend.WINED3D.name,
-                pe = pureGdiPe,
-                isRegistryHelper = false,
-                alreadyMigratedIds = setOf("sys-1"),
-                entryId = "sys-1",
-            ),
-        )
-        assertNull(
-            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
-                engineId = "systemnnn",
-                currentRenderer = RendererBackend.WINED3D.name,
-                pe = pureGdiPe,
-                isRegistryHelper = false,
-                alreadyMigratedIds = emptySet(),
-                priorManualOrBackfilledIds = setOf("sys-manual"),
-                entryId = "sys-manual",
-            ),
-        )
-        assertNull(
-            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
-                engineId = "systemnnn",
-                currentRenderer = RendererBackend.WINED3D.name,
-                pe = pureGdiPe,
-                isRegistryHelper = false,
-                isChromium = true,
-                alreadyMigratedIds = emptySet(),
-                entryId = "sys-chromium",
-            ),
-        )
-        assertNull(
-            GameLibraryRepository.resolveSystemNnnCncBackfillTarget(
-                engineId = "systemnnn",
-                currentRenderer = RendererBackend.WINED3D.name,
-                pe = d3d9Pe,
-                isRegistryHelper = false,
-                alreadyMigratedIds = emptySet(),
-                entryId = "sys-d3d9",
-            ),
-        )
+        assertEquals(RendererBackend.WINED3D, systemTarget())
+        assertEquals(RendererBackend.WINED3D, systemTarget(pe = pureGdiPe.copy(usesDirectDraw = true)))
+        assertNull(systemTarget(source = "MANUAL"))
+        assertNull(systemTarget(source = null))
+        assertNull(systemTarget(engine = "avg32"))
+        assertNull(systemTarget(renderer = RendererBackend.WINED3D))
+        assertNull(systemTarget(helper = true))
+        assertNull(systemTarget(chromium = true))
+        assertNull(systemTarget(pe = d3d9Pe))
+        assertNull(systemTarget(pe = d3d11Pe32))
+        assertNull(systemTarget(pe = pureGdiPe.copy(requiresD3dx9 = true)))
 
         // Legacy 32-bit pure D3D9 / packed ai6win on DXVK_MODERN migrates once to DXVK_SAREK on Adreno,
         // while entries carrying the legacy v0.3.0 manual/backfill marker retain DXVK_MODERN.

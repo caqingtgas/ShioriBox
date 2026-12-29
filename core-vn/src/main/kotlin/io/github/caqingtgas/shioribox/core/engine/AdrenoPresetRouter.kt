@@ -38,6 +38,7 @@ object AdrenoPresetRouter {
         localeOverride: GameLocale? = null,
         hotfixRules: HotfixRulesBundle? = HotfixRulesHolder.current(),
         webProbe: WebGameProbeResult = WebGameProbeResult(),
+        arm64EcReady: Boolean = true,
     ): LaunchPreset {
         val gpu = detectAdrenoGeneration(gpuRenderer)
         val isChromiumEngine = EngineFingerprinter.isChromiumEngineId(engine.engineId, hotfixRules)
@@ -45,8 +46,9 @@ object AdrenoPresetRouter {
             engine.engineId in setOf("unity", "unreal")
         val usesDirect3d = pe.usesDirect3d9 || pe.usesDirect3d11 || pe.requiresD3dx9 ||
             ((!pe.isValidPe || pe.isPacked) && !pe.usesDirectDraw && engine.engineId.equals("ai6win", ignoreCase = true))
-        val legacyDraw = (pe.usesDirectDraw || engine.preferredRenderer == RendererBackend.CNC_DDRAW) &&
-            !usesDirect3d
+        // Windowed SystemNNN never sets a display mode. cnc-ddraw assumes 16 bpp for its 32-bit surface.
+        val legacyDraw = !usesDirect3d && !engine.engineId.equals("systemnnn", ignoreCase = true) &&
+            (pe.usesDirectDraw || engine.preferredRenderer == RendererBackend.CNC_DDRAW)
         val preferDxvk = !isChromiumEngine && (modern64 || usesDirect3d)
         val preferDxvkSarek = preferDxvk && (
             gpu == AdrenoGeneration.ADRENO_6XX ||
@@ -54,6 +56,7 @@ object AdrenoPresetRouter {
             )
         val hasD3d9 = pe.usesDirect3d9 || pe.requiresD3dx9
         val renderer = when {
+            isChromiumEngine -> RendererBackend.WINED3D
             preferDxvkSarek && (hasD3d9 || gpu != AdrenoGeneration.OTHER_GPU) -> RendererBackend.DXVK_SAREK
             preferDxvk && gpu != AdrenoGeneration.OTHER_GPU -> RendererBackend.DXVK_MODERN
             legacyDraw -> RendererBackend.CNC_DDRAW
@@ -63,10 +66,10 @@ object AdrenoPresetRouter {
             AdrenoGeneration.ADRENO_6XX, AdrenoGeneration.ADRENO_7XX_TURNIP -> VulkanDriverMode.TURNIP
             AdrenoGeneration.ADRENO_710_720_732, AdrenoGeneration.ADRENO_8XX, AdrenoGeneration.OTHER_GPU -> VulkanDriverMode.SYSTEM
         }
-        val wineRuntime = if (modern64 || pe.architecture == PeArchitecture.ARM64) {
-            WineRuntimeMode.ARM64EC_FEX
-        } else {
-            WineRuntimeMode.WOW64_BOX64
+        val wineRuntime = when {
+            isChromiumEngine -> WineRuntimeMode.WOW64_BOX64
+            modern64 || pe.architecture == PeArchitecture.ARM64 || arm64EcReady -> WineRuntimeMode.ARM64EC_FEX
+            else -> WineRuntimeMode.WOW64_BOX64
         }
         var preset = LaunchPreset(
             launchTrack = if (webProbe.canRunInNativeWebView) LaunchTrack.NATIVE_WEBVIEW else LaunchTrack.WINDOWS_WINE,
@@ -78,7 +81,7 @@ object AdrenoPresetRouter {
                 ?: engine.suggestedLocale?.takeUnless { it == GameLocale.AUTO }
                 ?: GameLocale.ZH_CN,
             virtualDesktop = engine.engineId.equals("unity", ignoreCase = true) ||
-                wineRuntime == WineRuntimeMode.ARM64EC_FEX,
+                modern64 || pe.architecture == PeArchitecture.ARM64,
             notesZh = buildList {
                 webProbe.fallbackReasonZh?.let(::add)
                 if (gpu == AdrenoGeneration.ADRENO_710_720_732) add("此型号默认使用设备原生 Vulkan 驱动。")
@@ -111,7 +114,7 @@ object AdrenoPresetRouter {
             }
             preset = preset.copy(
                 renderer = nextRenderer,
-                wineRuntime = rule.wineRuntime ?: preset.wineRuntime,
+                wineRuntime = if (isChromiumEngine) WineRuntimeMode.WOW64_BOX64 else rule.wineRuntime ?: preset.wineRuntime,
                 virtualDesktop = rule.virtualDesktop ?: preset.virtualDesktop,
                 notesZh = nextNotes,
             )

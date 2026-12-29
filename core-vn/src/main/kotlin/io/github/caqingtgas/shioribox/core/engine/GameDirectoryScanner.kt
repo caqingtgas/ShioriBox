@@ -42,7 +42,7 @@ object GameDirectoryScanner {
             }
         }
         val executableFiles = candidates.filter { it.extension.equals("exe", true) && isFile(it) }
-        if (executableFiles.none { !isAuxiliaryName(it.nameWithoutExtension.key()) && !isRegistryHelper(it) }) {
+        if (executableFiles.all(::isAuxiliaryTool)) {
             for (dir in launchDirs) {
                 val probe = WebGameDetector.probe(dir)
                 if (!probe.canRunInNativeWebView) continue
@@ -77,6 +77,13 @@ object GameDirectoryScanner {
     fun isRegistryHelper(file: File): Boolean =
         file.extension.equals("exe", true) && isRegistryHelperName(file.nameWithoutExtension.key())
 
+    /** Also works on a relative name from the library when the game directory is offline. */
+    fun isAuxiliaryTool(file: File): Boolean {
+        if (!file.extension.equals("exe", true)) return false
+        val stem = file.nameWithoutExtension.key()
+        return isRegistryHelperName(stem) || isAuxiliaryName(stem)
+    }
+
     /**
      * Generic detector for 32-bit non-graphics cross-process launchers (such as translation or
      * compatibility DLL injectors that spawn a sibling 32-bit game executable suspended and inject
@@ -90,8 +97,7 @@ object GameDirectoryScanner {
     ): Boolean {
         val exe = resolveExecutable(gameDir, executableFile)
         val exeStem = exe.nameWithoutExtension.key()
-        if (!exe.extension.equals("exe", true) || !isFile(exe) || isRegistryHelper(exe) ||
-            isAuxiliaryName(exeStem) || exeStem in MENU_HELPERS) return false
+        if (!exe.extension.equals("exe", true) || !isFile(exe) || isAuxiliaryTool(exe) || exeStem in MENU_HELPERS) return false
         val workingDir = exe.parentFile ?: gameDir
         if (!isDirectory(workingDir)) return false
 
@@ -128,7 +134,7 @@ object GameDirectoryScanner {
                     val childCanon = runCatching { child.canonicalPath }.getOrDefault(child.absolutePath)
                     if (childCanon == selfCanon || child.name.equals(exe.name, ignoreCase = true)) continue
                     val childStem = child.nameWithoutExtension.key()
-                    if (isRegistryHelper(child) || isAuxiliaryName(childStem) || childStem in MENU_HELPERS) continue
+                    if (isAuxiliaryTool(child) || childStem in MENU_HELPERS) continue
                     siblingExes.add(child)
                 }
             }
@@ -182,7 +188,13 @@ object GameDirectoryScanner {
         return if (hasChineseSibling) "原版" else "主程序"
     }
 
-    fun inspectGame(gameDir: File, executableFile: File, gpuRenderer: String? = null): GameInspectionReport {
+    @JvmOverloads
+    fun inspectGame(
+        gameDir: File,
+        executableFile: File,
+        gpuRenderer: String? = null,
+        arm64EcReady: Boolean = true,
+    ): GameInspectionReport {
         val game = gameDir.canonicalFile
         val exe = resolveExecutable(gameDir, executableFile).canonicalFile
         require(exe.toPath() != game.toPath() && exe.toPath().startsWith(game.toPath())) { "executable must be inside the game directory" }
@@ -201,19 +213,21 @@ object GameDirectoryScanner {
         } else detected
         val isChromium = EngineFingerprinter.isChromiumBasedEngine(engine.engineId, game, pe) ||
             (exeDir != game && EngineFingerprinter.isChromiumBasedEngine(engine.engineId, exeDir, pe))
-        val isCrossProcLauncher = !webEntry && isCrossProcessLauncher(exe, game, pe)
-        val recommendedPreset = AdrenoPresetRouter.recommendPreset(
+        val preset = AdrenoPresetRouter.recommendPreset(
             engine, pe, gpuRenderer, localeOverride = exeLocaleHint, webProbe = webProbe,
-        ).let { preset ->
-            var adjusted = if (isRegistryHelper(exe) || isChromium) preset.copy(renderer = RendererBackend.WINED3D) else preset
-            if (isCrossProcLauncher && adjusted.wineRuntime == WineRuntimeMode.WOW64_BOX64) {
+            arm64EcReady = arm64EcReady,
+        )
+        val recommendedPreset = when {
+            isChromium -> preset.copy(renderer = RendererBackend.WINED3D, wineRuntime = WineRuntimeMode.WOW64_BOX64)
+            isRegistryHelper(exe) -> preset.copy(renderer = RendererBackend.WINED3D)
+            !webEntry && isCrossProcessLauncher(exe, game, pe) -> {
                 val note = "检测到 32 位跨进程启动器，优先使用 Proton ARM64EC + FEXCore（未安装时自动回退 Box64）。"
-                adjusted = adjusted.copy(
+                preset.copy(
                     wineRuntime = WineRuntimeMode.ARM64EC_FEX,
-                    notesZh = if (note in adjusted.notesZh) adjusted.notesZh else adjusted.notesZh + note,
+                    notesZh = if (note in preset.notesZh) preset.notesZh else preset.notesZh + note,
                 )
             }
-            adjusted
+            else -> preset
         }
         return GameInspectionReport(
             gameDirPath = gameDir.absolutePath,
@@ -222,7 +236,7 @@ object GameDirectoryScanner {
             webProbe = webProbe,
             engine = engine,
             hookDlls = if (webEntry) emptyList() else HookDllScanner.scanDirectory(exeDir, pe.architecture),
-            recommendedPreset = recommendedPreset,
+            recommendedPreset = if (isAuxiliaryTool(exe)) recommendedPreset.copy(virtualDesktop = false) else recommendedPreset,
             detectedCoverRelativePath = (findCover(game) ?: (if (exeDir != game) findCover(exeDir) else null))
                 ?.relativeTo(game)?.invariantSeparatorsPath,
             detectedSaveSubdirs = listOf(game, exeDir).distinct().flatMap(::saveDirs)
@@ -237,7 +251,7 @@ object GameDirectoryScanner {
     private fun isWebEntry(file: File) = file.name.equals("index.html", true) || file.name.equals("app.asar", true)
 
     private fun probeForEntry(game: File, exe: File, rootEngine: EngineMatch, engine: EngineMatch): WebGameProbeResult {
-        if (isRegistryHelper(exe) || isAuxiliaryName(exe.nameWithoutExtension.key())) return WebGameProbeResult()
+        if (isAuxiliaryTool(exe)) return WebGameProbeResult()
         val root = WebGameDetector.probe(game, rootEngine)
         if (exe.parentFile == game || root.canRunInNativeWebView || root.requiresWindowsFallback) return root
         // Keep www/ and resources/app/ inside their enclosing dependency scan.
@@ -316,7 +330,7 @@ object GameDirectoryScanner {
         "unins", "uninstall", "redist", "crashhandler", "crashreport",
         "crashpad", "dxsetup", "updater", "config", "benchmark", "install", "dotnet", "register",
         "僄儞僕儞愝掕", "エンジン設定", "環境設定", "娐嫬愝掕", "环境设置", "游戏设置", "引擎设置",
-        "アンインストール", "卸载",
+        "アンインストール", "卸载", "配置工具",
     )
     private val REGISTRY_TOOLS = listOf("注册表", "註冊表", "regfix", "regrestore", "reg_fix", "reg_restore", "レジストリ")
     private val MENU_HELPERS = setOf("menu", "gamemenu", "launcher_menu")

@@ -294,6 +294,10 @@ public class Texture {
         needsUpdate = true;
     }
 
+    static int resolveUnpackRowLength(int uploadWidth, int stride) {
+        return stride > 0 && stride != uploadWidth ? stride : 0;
+    }
+
     public void updateFromDrawable(Drawable drawable) {
         ByteBuffer data = drawable.getData();
         if (data == null) return;
@@ -312,8 +316,10 @@ public class Texture {
         ByteBuffer pixels = data.duplicate();
         pixels.clear();
         pixels.position(offset);
-        // GLES 3 reads each dirty row at the original pitch. No repacking and no per-row GL calls.
-        GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, stride);
+        // Tight rows use the GL default. Only subregions and padded rows need an explicit pitch.
+        int uploadWidth = allocate ? drawable.width : w;
+        int rowLength = resolveUnpackRowLength(uploadWidth, stride);
+        if (rowLength != 0) GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, rowLength);
         try {
             if (allocate) {
                 allocateTexture(drawable.width, drawable.height, pixels);
@@ -325,7 +331,7 @@ public class Texture {
             }
             setNeedsUpdate(false);
         } finally {
-            GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
+            if (rowLength != 0) GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
         }
     }
 

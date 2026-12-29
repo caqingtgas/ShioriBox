@@ -14,6 +14,8 @@ import io.github.caqingtgas.shioribox.diag.MultiEngineLogCollector
 import io.github.caqingtgas.shioribox.runtime.ArchiveExtractor
 import io.github.caqingtgas.shioribox.runtime.FastGameCopyPhase
 import io.github.caqingtgas.shioribox.runtime.FastGameStorageManager
+import io.github.caqingtgas.shioribox.runtime.FastGameStorageState
+import io.github.caqingtgas.shioribox.runtime.FastSessionPhase
 import io.github.caqingtgas.shioribox.runtime.LauncherLogger
 import io.github.caqingtgas.shioribox.runtime.RuntimeInstallStatus
 import io.github.caqingtgas.shioribox.runtime.ShioriRuntimeManager
@@ -345,13 +347,9 @@ internal class DiagnosticExporter(
 
         appendLine("\n=== Games DB ===")
         runCatching { gameDao.listAll() }.getOrDefault(emptyList()).forEach { g ->
-            val storageLocation = if (fastGameStorageManager?.resolveReadyExecutable(g.gameDirPath, g.executableName) != null) {
-                "FAST_INTERNAL"
-            } else when (fastGameStorageManager?.getStateForDir(g.gameDirPath)?.phase) {
-                FastGameCopyPhase.CORRUPT -> "CORRUPT_FAST(FALLBACK_EXT)"
-                null, FastGameCopyPhase.NOT_IMPORTED -> "EXTERNAL"
-                else -> "FAST_PENDING(FALLBACK_EXT)"
-            }
+            // Verification can publish a corrupt state, so read the state afterwards.
+            val resolvedFastReady = fastGameStorageManager?.resolveReadyExecutable(g.gameDirPath, g.executableName) != null
+            val storageLocation = formatGameStorageLabel(resolvedFastReady, fastGameStorageManager?.getStateForDir(g.gameDirPath))
             appendLine(
                 "- title=${g.title} [${g.variantLabel}] primary=${g.isPrimaryLaunch} autoFit=${g.autoFitWindow} " +
                     "| engine=${g.engineId}(${g.peArchitecture}) | locale=${g.selectedLocale}/${g.recommendedLocale} " +
@@ -371,6 +369,7 @@ internal class DiagnosticExporter(
                 appendLine(
                     "  key=${st.dirKey} phase=${st.phase} bytes=${st.totalBytes} files=${st.fileCount} " +
                         "session=${st.sessionPhase} dirty=${st.sessionDirty} conflicts=${st.conflicts.size} " +
+                        "pendingRefresh=${st.pendingRefreshFiles.size} skippedLarge=${st.skippedLargeFiles.size} " +
                         "sync=${st.syncOutcome} lastSyncErr=${st.lastSyncErrorZh ?: "none"}",
                 )
             }
@@ -570,6 +569,18 @@ internal class DiagnosticExporter(
     }.getOrNull()
 
     companion object {
+        internal fun formatGameStorageLabel(resolvedFastReady: Boolean, state: FastGameStorageState?): String = when {
+            resolvedFastReady || (state?.phase == FastGameCopyPhase.READY &&
+                state.sessionPhase == FastSessionPhase.RUNNING) -> "FAST_INTERNAL"
+            state == null || state.phase == FastGameCopyPhase.NOT_IMPORTED -> "EXTERNAL"
+            state.phase == FastGameCopyPhase.CORRUPT -> "CORRUPT_FAST(FALLBACK_EXT)"
+            state.phase == FastGameCopyPhase.SYNCING || state.sessionPhase == FastSessionPhase.SYNCING ||
+                state.sessionPhase == FastSessionPhase.PENDING_SYNC -> "FAST_SYNCING"
+            state.phase == FastGameCopyPhase.READY && state.pendingRefreshFiles.isNotEmpty() &&
+                !state.hasPendingIssues && state.sessionPhase == null -> "FAST_REFRESH_ON_LAUNCH"
+            else -> "FAST_PENDING(FALLBACK_EXT)"
+        }
+
         internal fun formatHotfixRulesStatusLine(
             activeVersion: Long?,
             builtinBaseline: Long = HotfixRulesConstants.BUILTIN_RULES_VERSION,

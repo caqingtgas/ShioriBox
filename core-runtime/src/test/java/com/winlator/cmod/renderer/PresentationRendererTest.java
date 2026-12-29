@@ -16,6 +16,14 @@ import static org.junit.Assert.*;
 public class PresentationRendererTest {
     @After public void resetContext() { GpuImageTestAccess.resetGlBridge(); }
 
+    @Test public void unpackRowLengthOnlyOverridesTheDefaultForNonTightRows() {
+        assertEquals(0, Texture.resolveUnpackRowLength(800, 800));
+        assertEquals(800, Texture.resolveUnpackRowLength(120, 800));
+        assertEquals(832, Texture.resolveUnpackRowLength(800, 832));
+        assertEquals(0, Texture.resolveUnpackRowLength(800, 0));
+        assertEquals(0, Texture.resolveUnpackRowLength(800, -1));
+    }
+
     @Test public void dirtyUnionClipsToTextureAndClearsAfterUpload() {
         Texture.DirtyRect r = new Texture.DirtyRect();
         r.include(50, 55, 0, 10);
