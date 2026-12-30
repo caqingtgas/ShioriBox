@@ -74,7 +74,11 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import io.github.caqingtgas.shioribox.MainActivity
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
+import io.github.caqingtgas.shioribox.core.model.FastForwardMode
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
+import io.github.caqingtgas.shioribox.core.model.ViewportBounds
+import io.github.caqingtgas.shioribox.core.model.VirtualMouseAction
+import io.github.caqingtgas.shioribox.core.model.VirtualPcKey
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.diag.ReportPhenomenonTag
 import io.github.caqingtgas.shioribox.diag.SessionTelemetryAnchor
@@ -129,7 +133,11 @@ class WebVnGameActivity : ComponentActivity() {
     private val bestCoverJpeg = AtomicReference<ByteArray?>(null)
     private val lastUsableCanvas = AtomicReference<CanvasFrameSnapshot?>(null)
     private val finalizeJobRef = AtomicReference<Job?>(null)
-    private var ctrlPulseJob: Job? = null
+    private val inputDispatcher by lazy {
+        WebVnInputDispatcher { js ->
+            webView?.evaluateJavascript(js, null)
+        }
+    }
 
     @Volatile
     private var pageLoadedOnce: Boolean = false
@@ -152,6 +160,8 @@ class WebVnGameActivity : ComponentActivity() {
     private val errorMessageState = mutableStateOf<String?>(null)
     private val canFallbackToWindowsState = mutableStateOf(false)
     private val ctrlLockedState = mutableStateOf(false)
+    private val fastForwardModeState = mutableStateOf(FastForwardMode.CTRL)
+    private val lockedModifiersState = mutableStateOf<Set<VirtualPcKey>>(emptySet())
     private val readyForWebViewState = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -163,6 +173,13 @@ class WebVnGameActivity : ComponentActivity() {
         if (gameId.isNullOrBlank()) {
             finish()
             return
+        }
+
+        inputDispatcher.setOnFastForwardStateChangedListener { active ->
+            ctrlLockedState.value = active
+        }
+        inputDispatcher.setOnLockedModifiersChangedListener { mods ->
+            lockedModifiersState.value = mods
         }
 
         val initialSettings = app.preferences.settings.value
@@ -180,11 +197,30 @@ class WebVnGameActivity : ComponentActivity() {
                     canFallbackToWindows = canFallbackToWindowsState.value,
                     readyForWebView = readyForWebViewState.value,
                     ctrlLocked = ctrlLockedState.value,
+                    fastForwardMode = fastForwardModeState.value,
+                    lockedModifiers = lockedModifiersState.value,
+                    sideBarsVisible = liveSettings.showSideQuickBars,
                     gestureConfig = liveSettings.gestureConfig,
                     initialCapsuleExpanded = initialSettings.showCapsuleOnLaunch,
                     telemetryActive = telemetryCfg.isActive,
                     onWebViewCreated = { view -> attachPreparedWebView(view) },
-                    onToggleCtrlLock = { toggleCtrlSkip() },
+                    onEsc = { inputDispatcher.sendVirtualKeyTap(VirtualPcKey.ESC) },
+                    onRightClick = { inputDispatcher.sendVirtualMouseAction(VirtualMouseAction.RIGHT_CLICK) },
+                    onToggleCtrlLock = { inputDispatcher.setFastForwardActive(!ctrlLockedState.value) },
+                    onSelectFastForwardMode = { mode ->
+                        fastForwardModeState.value = mode
+                        inputDispatcher.setFastForwardMode(mode)
+                        currentGame?.let { g ->
+                            app.repository.persistFastForwardModeAsync(g.gameDirPath, mode)
+                        }
+                    },
+                    onToggleSideBars = {
+                        app.preferences.updateShowSideQuickBars(!app.preferences.settings.value.showSideQuickBars)
+                    },
+                    onVirtualKeyTap = { key -> inputDispatcher.sendVirtualKeyTap(key) },
+                    onToggleVirtualModifier = { key -> inputDispatcher.toggleVirtualModifier(key) },
+                    onVirtualMouseAction = { action -> inputDispatcher.sendVirtualMouseAction(action) },
+                    onReleaseVirtualInputs = { inputDispatcher.releaseAll() },
                     onBacklog = { triggerWebBacklog() },
                     onToggleSoftKeyboard = { showSoftKeyboard() },
                     onSwitchToWindows = { switchToWindowsTrack(gameId) },
@@ -221,6 +257,9 @@ class WebVnGameActivity : ComponentActivity() {
                     return@launch
                 }
                 currentGame = game
+                val savedFfMode = game.parsedFastForwardMode()
+                fastForwardModeState.value = savedFfMode
+                inputDispatcher.setFastForwardMode(savedFfMode)
                 statusTextState.value = "正在载入《${game.title}》…"
                 appendWebLog("# WebVnSession $sessionId | title=${game.title} | entry=${game.executableName}")
 
@@ -396,36 +435,6 @@ class WebVnGameActivity : ComponentActivity() {
                 }
             }
         }
-    }
-
-    private fun toggleCtrlSkip() {
-        val next = !ctrlLockedState.value
-        ctrlLockedState.value = next
-        ctrlPulseJob?.cancel()
-        if (next) {
-            dispatchWebCtrlEvent(down = true)
-            ctrlPulseJob = lifecycleScope.launch {
-                while (ctrlLockedState.value && !cleanedUp.get()) {
-                    delay(140L)
-                    dispatchWebCtrlEvent(down = true)
-                }
-            }
-        } else {
-            dispatchWebCtrlEvent(down = false)
-        }
-    }
-
-    private fun dispatchWebCtrlEvent(down: Boolean) {
-        val type = if (down) "keydown" else "keyup"
-        val js = """
-            (function() {
-              var ev = new KeyboardEvent('$type', {
-                key: 'Control', code: 'ControlLeft', keyCode: 17, which: 17, ctrlKey: $down, bubbles: true, cancelable: true
-              });
-              (document.body || window).dispatchEvent(ev);
-            })();
-        """.trimIndent()
-        webView?.evaluateJavascript(js, null)
     }
 
     private fun triggerWebBacklog() {
@@ -681,8 +690,9 @@ class WebVnGameActivity : ComponentActivity() {
             return finalizeJobRef.get()
         }
         activityClosed.set(true)
-        ctrlPulseJob?.cancel()
-        ctrlLockedState.value = false
+        inputDispatcher.releaseAll()
+        inputDispatcher.setOnFastForwardStateChangedListener(null)
+        inputDispatcher.setOnLockedModifiersChangedListener(null)
 
         val viewToDestroy = webView
         webView = null
@@ -862,12 +872,13 @@ class WebVnGameActivity : ComponentActivity() {
         webView?.onResume()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        inputDispatcher.onWindowFocusChanged(hasFocus)
+    }
+
     override fun onPause() {
-        ctrlPulseJob?.cancel()
-        if (ctrlLockedState.value) {
-            ctrlLockedState.value = false
-            dispatchWebCtrlEvent(down = false)
-        }
+        inputDispatcher.releaseAll()
         webView?.onPause()
         super.onPause()
     }
@@ -1106,11 +1117,22 @@ private fun WebVnGameScreen(
     canFallbackToWindows: Boolean,
     readyForWebView: Boolean,
     ctrlLocked: Boolean,
+    fastForwardMode: FastForwardMode,
+    lockedModifiers: Set<VirtualPcKey>,
+    sideBarsVisible: Boolean,
     gestureConfig: TouchGestureConfig,
     initialCapsuleExpanded: Boolean,
     telemetryActive: Boolean,
     onWebViewCreated: (GestureAwareVnWebView) -> Unit,
+    onEsc: () -> Unit,
+    onRightClick: () -> Unit,
     onToggleCtrlLock: () -> Unit,
+    onSelectFastForwardMode: (FastForwardMode) -> Unit,
+    onToggleSideBars: () -> Unit,
+    onVirtualKeyTap: (VirtualPcKey) -> Unit,
+    onToggleVirtualModifier: (VirtualPcKey) -> Unit,
+    onVirtualMouseAction: (VirtualMouseAction) -> Unit,
+    onReleaseVirtualInputs: () -> Unit,
     onBacklog: () -> Unit,
     onToggleSoftKeyboard: () -> Unit,
     onSwitchToWindows: () -> Unit,
@@ -1123,8 +1145,21 @@ private fun WebVnGameScreen(
 ) {
     var capsuleExpanded by remember { mutableStateOf(initialCapsuleExpanded) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
+    var fastForwardPickerExpanded by remember { mutableStateOf(false) }
+    var keypadVisible by remember { mutableStateOf(false) }
     var showReportSheet by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
+
+    LaunchedEffect(errorMessage) {
+        if (errorMessage != null) {
+            onReleaseVirtualInputs()
+            showReportSheet = false
+            moreMenuExpanded = false
+            fastForwardPickerExpanded = false
+            keypadVisible = false
+            showExitConfirm = false
+        }
+    }
 
     BackHandler(enabled = errorMessage == null) {
         when {
@@ -1132,8 +1167,13 @@ private fun WebVnGameScreen(
                 showReportSheet = false
                 onReportCardClosed()
             }
+            keypadVisible -> keypadVisible = false
+            fastForwardPickerExpanded -> fastForwardPickerExpanded = false
             moreMenuExpanded -> moreMenuExpanded = false
-            else -> showExitConfirm = true
+            else -> {
+                onReleaseVirtualInputs()
+                showExitConfirm = true
+            }
         }
     }
 
@@ -1189,6 +1229,45 @@ private fun WebVnGameScreen(
             }
         }
 
+        // 可选左右拇指快捷栏（WebView 轨自动隐去「悬停」无死键）
+        SideQuickBars(
+            visible = sideBarsVisible && errorMessage == null,
+            viewportBounds = ViewportBounds(),
+            isWebTrack = true,
+            ctrlLocked = ctrlLocked,
+            fastForwardMode = fastForwardMode,
+            precisionMode = false,
+            keypadVisible = keypadVisible,
+            onEsc = onEsc,
+            onRightClick = onRightClick,
+            onBacklog = onBacklog,
+            onToggleCtrlLock = onToggleCtrlLock,
+            onOpenFastForwardPicker = {
+                capsuleExpanded = true
+                moreMenuExpanded = false
+                keypadVisible = false
+                fastForwardPickerExpanded = true
+            },
+            onToggleKeypad = {
+                val next = !keypadVisible
+                if (next) {
+                    moreMenuExpanded = false
+                    fastForwardPickerExpanded = false
+                }
+                keypadVisible = next
+            },
+        )
+
+        // 折叠式 PC 功能小键盘（全键位与鼠标补充接入 WebView JS 派发）
+        PcFunctionKeypad(
+            visible = keypadVisible && errorMessage == null,
+            lockedModifiers = lockedModifiers,
+            onKeyTap = onVirtualKeyTap,
+            onToggleModifier = onToggleVirtualModifier,
+            onMouseAction = onVirtualMouseAction,
+            onDismiss = { keypadVisible = false },
+        )
+
         // 共享贴边「栞」悬浮控制条
         if (errorMessage == null) {
             GameControlOverlay(
@@ -1201,18 +1280,49 @@ private fun WebVnGameScreen(
                 telemetryActive = telemetryActive,
                 showReportSheet = showReportSheet,
                 switchTrackLabel = if (canFallbackToWindows) "切兼容层" else null,
+                fastForwardMode = fastForwardMode,
+                fastForwardPickerExpanded = fastForwardPickerExpanded,
+                onFastForwardPickerExpandedChange = { fastForwardPickerExpanded = it },
+                onSelectFastForwardMode = onSelectFastForwardMode,
+                sideBarsVisible = sideBarsVisible,
+                onToggleSideBars = onToggleSideBars,
+                keypadVisible = keypadVisible,
+                onToggleKeypad = {
+                    val next = !keypadVisible
+                    if (next) {
+                        moreMenuExpanded = false
+                        fastForwardPickerExpanded = false
+                    }
+                    keypadVisible = next
+                },
+                onEsc = onEsc,
+                onRightClick = onRightClick,
                 onToggleCtrlLock = onToggleCtrlLock,
                 onBacklog = onBacklog,
-                onToggleSoftKeyboard = onToggleSoftKeyboard,
+                onToggleSoftKeyboard = {
+                    onReleaseVirtualInputs()
+                    keypadVisible = false
+                    onToggleSoftKeyboard()
+                },
                 onSwitchTrack = onSwitchToWindows,
                 onCaptureCover = onCaptureCover,
                 onExportSaves = onExportSaves,
                 onToggleReportSheet = {
                     val next = !showReportSheet
+                    if (next) {
+                        onReleaseVirtualInputs()
+                        keypadVisible = false
+                        fastForwardPickerExpanded = false
+                    }
                     showReportSheet = next
                     if (!next) onReportCardClosed()
                 },
-                onRequestExit = { showExitConfirm = true },
+                onRequestExit = {
+                    onReleaseVirtualInputs()
+                    keypadVisible = false
+                    fastForwardPickerExpanded = false
+                    showExitConfirm = true
+                },
             )
         }
 

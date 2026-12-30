@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -54,7 +53,11 @@ import io.github.caqingtgas.shioribox.MainActivity
 import io.github.caqingtgas.shioribox.ShioriBoxApplication
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
+import io.github.caqingtgas.shioribox.core.model.FastForwardMode
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
+import io.github.caqingtgas.shioribox.core.model.ViewportBounds
+import io.github.caqingtgas.shioribox.core.model.VirtualMouseAction
+import io.github.caqingtgas.shioribox.core.model.VirtualPcKey
 import io.github.caqingtgas.shioribox.core.rules.HotfixRulesHolder
 import io.github.caqingtgas.shioribox.data.GameEntryEntity
 import io.github.caqingtgas.shioribox.diag.ReportPhenomenonTag
@@ -98,6 +101,9 @@ class VnGameActivity : ComponentActivity() {
     private val launchErrorState = mutableStateOf<String?>(null)
     private val crashOutcomeState = mutableStateOf<VnSessionOutcome?>(null)
     private val ctrlLockedState = mutableStateOf(false)
+    private val fastForwardModeState = mutableStateOf(FastForwardMode.CTRL)
+    private val lockedModifiersState = mutableStateOf<Set<VirtualPcKey>>(emptySet())
+    private val viewportBoundsState = mutableStateOf(ViewportBounds())
     private val precisionModeState = mutableStateOf(false)
     private val autoFitWindowState = mutableStateOf(true)
     private val canSwitchToWebState = mutableStateOf(false)
@@ -120,12 +126,17 @@ class VnGameActivity : ComponentActivity() {
 
         setContent {
             val telemetryCfg by app.preferences.telemetryConfig.collectAsState()
-            ShioriBoxTheme(themeMode = initialSettings.themeMode) {
+            val liveSettings by app.preferences.settings.collectAsState()
+            ShioriBoxTheme(themeMode = liveSettings.themeMode) {
                 VnGameScreen(
                     isLaunching = isLaunchingState.value,
                     launchBanner = launchBannerState.value,
                     launchError = launchErrorState.value,
                     ctrlLocked = ctrlLockedState.value,
+                    fastForwardMode = fastForwardModeState.value,
+                    lockedModifiers = lockedModifiersState.value,
+                    viewportBounds = viewportBoundsState.value,
+                    sideBarsVisible = liveSettings.showSideQuickBars,
                     precisionMode = precisionModeState.value,
                     autoFitWindow = autoFitWindowState.value,
                     initialCapsuleExpanded = initialSettings.showCapsuleOnLaunch,
@@ -137,8 +148,15 @@ class VnGameActivity : ComponentActivity() {
                     onTouchViewReady = { view ->
                         touchView = view
                         view.updateGestureConfig(initialSettings.gestureConfig)
-                        view.setOnCtrlStateChangedListener { held ->
+                        view.setFastForwardMode(fastForwardModeState.value)
+                        view.setOnFastForwardStateChangedListener { held ->
                             runOnUiThread { ctrlLockedState.value = held }
+                        }
+                        view.setOnLockedModifiersChangedListener { mods ->
+                            runOnUiThread { lockedModifiersState.value = mods }
+                        }
+                        view.setOnViewportBoundsChangedListener { bounds ->
+                            runOnUiThread { viewportBoundsState.value = bounds }
                         }
                         view.setOnImeDismissedListener {
                             runOnUiThread { enterImmersiveMode() }
@@ -158,19 +176,32 @@ class VnGameActivity : ComponentActivity() {
                             launchGameById(gameId, view)
                         }
                     },
-                    onRightClick = { touchView?.triggerRightClickCenter() },
-                    onToggleCtrlLock = {
-                        val next = !ctrlLockedState.value
-                        ctrlLockedState.value = next
-                        touchView?.setCtrlSkipLocked(next)
-                    },
-                    onBacklog = {
-                        val s = activeSessionRef.get()
-                        if (s != null) {
-                            s.sendMouseScroll(up = true)
+                    onEsc = { touchView?.sendVirtualKeyTap(VirtualPcKey.ESC) },
+                    onRightClick = { touchView?.sendVirtualMouseAction(VirtualMouseAction.RIGHT_CLICK) },
+                    onToggleCtrlLock = { touchView?.setFastForwardActive(!ctrlLockedState.value) },
+                    onSelectFastForwardMode = { mode ->
+                        fastForwardModeState.value = mode
+                        touchView?.setFastForwardMode(mode)
+                        currentGame?.let { g ->
+                            app.repository.persistFastForwardModeAsync(g.gameDirPath, mode)
                         }
                     },
-                    onSendSpace = { touchView?.triggerKeyPress(KeyEvent.KEYCODE_SPACE) },
+                    onToggleSideBars = {
+                        app.preferences.updateShowSideQuickBars(!app.preferences.settings.value.showSideQuickBars)
+                    },
+                    onVirtualKeyTap = { key -> touchView?.sendVirtualKeyTap(key) },
+                    onToggleVirtualModifier = { key -> touchView?.toggleVirtualModifier(key) },
+                    onVirtualMouseAction = { action -> touchView?.sendVirtualMouseAction(action) },
+                    onReleaseVirtualInputs = { touchView?.releaseAllVirtualInputs() },
+                    onBacklog = {
+                        val v = touchView
+                        if (v != null) {
+                            v.sendVirtualMouseAction(VirtualMouseAction.SCROLL_UP)
+                        } else {
+                            activeSessionRef.get()?.sendMouseScroll(up = true)
+                        }
+                    },
+                    onSendSpace = { touchView?.sendVirtualKeyTap(VirtualPcKey.SPACE) },
                     onToggleAutoFit = {
                         val next = !autoFitWindowState.value
                         autoFitWindowState.value = next
@@ -190,7 +221,10 @@ class VnGameActivity : ComponentActivity() {
                         touchView?.updateGestureConfig(updated)
                     },
                     onToggleSoftKeyboard = { showSoftKeyboard() },
-                    onOpenChineseRelay = { chineseRelayTextState.value = "" },
+                    onOpenChineseRelay = {
+                        touchView?.releaseAllVirtualInputs()
+                        chineseRelayTextState.value = ""
+                    },
                     onCopyChineseRelay = { text ->
                         sendChineseRelayText(text)
                     },
@@ -237,6 +271,9 @@ class VnGameActivity : ComponentActivity() {
                 currentGame = game
                 autoFitWindowState.value = game.autoFitWindow
                 view.setAutoFitActiveWindow(game.autoFitWindow)
+                val savedFfMode = game.parsedFastForwardMode()
+                fastForwardModeState.value = savedFfMode
+                view.setFastForwardMode(savedFfMode)
                 launchBannerState.value = "正在启动《${game.title}》…"
 
                 val launchRulesVersion = HotfixRulesHolder.current()?.rulesVersion
@@ -687,6 +724,7 @@ class VnGameActivity : ComponentActivity() {
         if (s != null && app.preferences.settings.value.verboseDiagnostics) {
             runCatching { s.prepareExitCanvasBeforeSurfaceDetach(140L) }
         }
+        touchView?.releaseAllVirtualInputs()
         touchView?.attachSession(null)
         if (launchAfter != null) {
             val appRef = app
@@ -730,6 +768,13 @@ class VnGameActivity : ComponentActivity() {
         touchView?.onHostResume()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            touchView?.releaseAllVirtualInputs()
+        }
+    }
+
     override fun onPause() {
         touchView?.onHostPause()
         super.onPause()
@@ -739,7 +784,10 @@ class VnGameActivity : ComponentActivity() {
         activityClosed.set(true)
         val s = activeSessionRef.getAndSet(null)
         val tracker = occupancyTrackerRef.get()
-        touchView?.setOnCtrlStateChangedListener(null)
+        touchView?.releaseAllVirtualInputs()
+        touchView?.setOnFastForwardStateChangedListener(null)
+        touchView?.setOnLockedModifiersChangedListener(null)
+        touchView?.setOnViewportBoundsChangedListener(null)
         touchView?.setOnFirstWindowMappedListener(null)
         touchView?.setOnImeDismissedListener(null)
         touchView?.setOnNonAsciiTextListener(null)
@@ -782,6 +830,10 @@ private fun VnGameScreen(
     launchBanner: String,
     launchError: String?,
     ctrlLocked: Boolean,
+    fastForwardMode: FastForwardMode,
+    lockedModifiers: Set<VirtualPcKey>,
+    viewportBounds: ViewportBounds,
+    sideBarsVisible: Boolean,
     precisionMode: Boolean,
     autoFitWindow: Boolean,
     initialCapsuleExpanded: Boolean,
@@ -791,8 +843,15 @@ private fun VnGameScreen(
     crashOutcome: VnSessionOutcome?,
     gameTitle: String,
     onTouchViewReady: (VnDirectTouchView) -> Unit,
+    onEsc: () -> Unit,
     onRightClick: () -> Unit,
     onToggleCtrlLock: () -> Unit,
+    onSelectFastForwardMode: (FastForwardMode) -> Unit,
+    onToggleSideBars: () -> Unit,
+    onVirtualKeyTap: (VirtualPcKey) -> Unit,
+    onToggleVirtualModifier: (VirtualPcKey) -> Unit,
+    onVirtualMouseAction: (VirtualMouseAction) -> Unit,
+    onReleaseVirtualInputs: () -> Unit,
     onBacklog: () -> Unit,
     onSendSpace: () -> Unit,
     onToggleAutoFit: () -> Unit,
@@ -814,13 +873,18 @@ private fun VnGameScreen(
 ) {
     var capsuleExpanded by remember { mutableStateOf(initialCapsuleExpanded) }
     var moreMenuExpanded by remember { mutableStateOf(false) }
+    var fastForwardPickerExpanded by remember { mutableStateOf(false) }
+    var keypadVisible by remember { mutableStateOf(false) }
     var showReportSheet by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(crashOutcome, launchError) {
         if (crashOutcome != null || launchError != null) {
+            onReleaseVirtualInputs()
             showReportSheet = false
             moreMenuExpanded = false
+            fastForwardPickerExpanded = false
+            keypadVisible = false
             showExitConfirm = false
         }
     }
@@ -833,8 +897,13 @@ private fun VnGameScreen(
                 showReportSheet = false
                 onReportCardClosed()
             }
+            keypadVisible -> keypadVisible = false
+            fastForwardPickerExpanded -> fastForwardPickerExpanded = false
             moreMenuExpanded -> moreMenuExpanded = false
-            else -> showExitConfirm = true
+            else -> {
+                onReleaseVirtualInputs()
+                showExitConfirm = true
+            }
         }
     }
 
@@ -900,6 +969,46 @@ private fun VnGameScreen(
             }
         }
 
+        // 可选左右黑边拇指快捷栏（4:3 黑边零遮挡，小键盘展开或出错时自动隐去）
+        SideQuickBars(
+            visible = sideBarsVisible && crashOutcome == null && launchError == null,
+            viewportBounds = viewportBounds,
+            isWebTrack = false,
+            ctrlLocked = ctrlLocked,
+            fastForwardMode = fastForwardMode,
+            precisionMode = precisionMode,
+            keypadVisible = keypadVisible,
+            onEsc = onEsc,
+            onRightClick = onRightClick,
+            onBacklog = onBacklog,
+            onToggleCtrlLock = onToggleCtrlLock,
+            onOpenFastForwardPicker = {
+                capsuleExpanded = true
+                moreMenuExpanded = false
+                keypadVisible = false
+                fastForwardPickerExpanded = true
+            },
+            onTogglePrecision = onTogglePrecision,
+            onToggleKeypad = {
+                val next = !keypadVisible
+                if (next) {
+                    moreMenuExpanded = false
+                    fastForwardPickerExpanded = false
+                }
+                keypadVisible = next
+            },
+        )
+
+        // 折叠式 PC 功能小键盘（底置控高，不遮挡上半游戏菜单视野）
+        PcFunctionKeypad(
+            visible = keypadVisible && crashOutcome == null && launchError == null,
+            lockedModifiers = lockedModifiers,
+            onKeyTap = onVirtualKeyTap,
+            onToggleModifier = onToggleVirtualModifier,
+            onMouseAction = onVirtualMouseAction,
+            onDismiss = { keypadVisible = false },
+        )
+
         // 共享贴边「栞」悬浮控制条
         GameControlOverlay(
             expanded = capsuleExpanded,
@@ -913,23 +1022,57 @@ private fun VnGameScreen(
             telemetryActive = telemetryActive,
             showReportSheet = showReportSheet,
             switchTrackLabel = if (canSwitchToWeb) "切轻运行舱" else null,
+            fastForwardMode = fastForwardMode,
+            fastForwardPickerExpanded = fastForwardPickerExpanded,
+            onFastForwardPickerExpandedChange = { fastForwardPickerExpanded = it },
+            onSelectFastForwardMode = onSelectFastForwardMode,
+            sideBarsVisible = sideBarsVisible,
+            onToggleSideBars = onToggleSideBars,
+            keypadVisible = keypadVisible,
+            onToggleKeypad = {
+                val next = !keypadVisible
+                if (next) {
+                    moreMenuExpanded = false
+                    fastForwardPickerExpanded = false
+                }
+                keypadVisible = next
+            },
+            onEsc = onEsc,
             onToggleCtrlLock = onToggleCtrlLock,
             onBacklog = onBacklog,
-            onToggleSoftKeyboard = onToggleSoftKeyboard,
+            onToggleSoftKeyboard = {
+                onReleaseVirtualInputs()
+                keypadVisible = false
+                onToggleSoftKeyboard()
+            },
             onRightClick = onRightClick,
             onSendSpace = onSendSpace,
             onToggleAutoFit = onToggleAutoFit,
             onTogglePrecision = onTogglePrecision,
-            onOpenChineseRelay = onOpenChineseRelay,
+            onOpenChineseRelay = {
+                keypadVisible = false
+                fastForwardPickerExpanded = false
+                onOpenChineseRelay()
+            },
             onSwitchTrack = onSwitchToWebTrack,
             onCaptureCover = onCaptureCover,
             onExportSaves = onExportSaves,
             onToggleReportSheet = {
                 val next = !showReportSheet
+                if (next) {
+                    onReleaseVirtualInputs()
+                    keypadVisible = false
+                    fastForwardPickerExpanded = false
+                }
                 showReportSheet = next
                 if (!next) onReportCardClosed()
             },
-            onRequestExit = { showExitConfirm = true },
+            onRequestExit = {
+                onReleaseVirtualInputs()
+                keypadVisible = false
+                fastForwardPickerExpanded = false
+                showExitConfirm = true
+            },
         )
 
         // 中文输入中转条（顶部居中，不遮挡底部对话框）
