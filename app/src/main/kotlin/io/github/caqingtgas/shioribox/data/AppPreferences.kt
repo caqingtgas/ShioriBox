@@ -17,6 +17,7 @@ data class UserSettings(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val gestureConfig: TouchGestureConfig = TouchGestureConfig(),
     val showCapsuleOnLaunch: Boolean = true,
+    val showSideQuickBars: Boolean = true,
     val verboseDiagnostics: Boolean = false,
     val autoCheckUpdates: Boolean = true,
 )
@@ -58,6 +59,7 @@ class AppPreferences internal constructor(
             themeMode = theme,
             gestureConfig = gesture,
             showCapsuleOnLaunch = prefs.getBoolean("show_capsule", true),
+            showSideQuickBars = prefs.getBoolean("show_side_quick_bars", true),
             verboseDiagnostics = prefs.getBoolean("verbose_diagnostics", false),
             autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
         )
@@ -85,6 +87,11 @@ class AppPreferences internal constructor(
 
     fun updateShowCapsuleOnLaunch(show: Boolean) {
         prefs.edit().putBoolean("show_capsule", show).apply()
+        _settings.value = readSettings()
+    }
+
+    fun updateShowSideQuickBars(show: Boolean) {
+        prefs.edit().putBoolean("show_side_quick_bars", show).apply()
         _settings.value = readSettings()
     }
 
