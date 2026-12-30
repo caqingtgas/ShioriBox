@@ -41,9 +41,9 @@
 - **THEN** 存档包包含 `WEBVIEW_DATA` 根类型条目与 SHA-256 清单，导入后自动先备份旧进度并完整恢复至目标设备的 `web_saves/<workKey>/` 与 WebView 存储
 
 ### Requirement: 原生 WebView 轻运行舱双轨一致键盘、鼠标与 5 模式快进派发
-`WebVnGameActivity` 与 `WebVnInputDispatcher` MUST 与 Windows 兼容层保持一致的视觉小说操控体验：统一支持全部 5 种 `FastForwardMode`（`CTRL`/`SHIFT`/`TAB` 按住、`ENTER` 连发、`RAPID_TAP` 画面连点，并按单作品持久化至 Room `v5`）、26 枚 `VirtualPcKey`（含可锁 `Ctrl`/`Shift`/`Alt` 修饰键与 `F1–F12`）及 5 项 `VirtualMouseAction` 鼠标补充动作；在失焦、切后台、弹窗或退出时 MUST 100% 自动释放按住态与连发任务防止卡键；轻运行舱共享升级版贴边「栞」悬浮条、可选左右黑边拇指快捷栏（自动隐去仅限桌面指针的「悬停」按钮）与底置折叠 PC 功能小键盘。
+`WebVnGameActivity` 与 `WebVnInputDispatcher` MUST 与 Windows 轨保持一致操控：支持全部 5 种 `FastForwardMode`（单作品持久化至 Room `v5`）、26 枚 `VirtualPcKey`（含可锁修饰键与 `F1–F12`）及 5 项 `VirtualMouseAction`，失焦/暂停/弹窗 100% 自动释放防卡键；共享升级版「栞」悬浮条、左右黑边快捷栏（自动隐去「悬停」）与底置折叠 PC 功能小键盘。
 
-> 验真状态：已通过 `WebVnInputDispatcherTest` 单元回归、Chromium 106 段 JS 隔离实调与 `V044ControlsScreenshotTest` 视口检验；物理手机与实体平板实机操控体验待用户升级 `v0.4.4` 实机补证。
+> 验真状态：已通过单测、Chromium 106 段 JS 实调与多视口真图检验；手机与实体平板实机操控待升级 `v0.4.4` 补证。
 
 #### Scenario: 轻运行舱按作品偏好执行 5 模式快进并在失焦时自动释放防卡键
 - **WHEN** 玩家在原生 WebView 轻运行舱中开启 `Ctrl 按住` 或 `Enter 连发` 快进，随后切出应用或打开系统对话框
