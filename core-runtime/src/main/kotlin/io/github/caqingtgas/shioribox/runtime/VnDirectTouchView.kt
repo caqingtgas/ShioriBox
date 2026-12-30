@@ -21,11 +21,16 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.winlator.cmod.renderer.GLRenderer
 import com.winlator.cmod.widget.XServerView
+import com.winlator.cmod.xserver.Keyboard
 import com.winlator.cmod.xserver.Pointer
 import com.winlator.cmod.xserver.Window
 import com.winlator.cmod.xserver.WindowManager
 import com.winlator.cmod.xserver.XKeycode
 import com.winlator.cmod.xserver.XServer
+import io.github.caqingtgas.shioribox.core.model.FastForwardMode
+import io.github.caqingtgas.shioribox.core.model.ViewportBounds
+import io.github.caqingtgas.shioribox.core.model.VirtualMouseAction
+import io.github.caqingtgas.shioribox.core.model.VirtualPcKey
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -36,7 +41,7 @@ import kotlin.math.hypot
  * - 默认 Direct Touch（指哪点哪，黑边区域自动忽略不误触）
  * - 精准双指轻点 = 右键菜单（三指截屏手势不会误触发右键）
  * - 双指上下滑动 = 滚轮翻回想（Backlog）
- * - 单指拖动调节滑块，可选长按 Ctrl 快进（松手/失焦/退出会话自动释放）
+ * - 单指拖动调节滑块，可选长按快进（松手/失焦/退出会话自动释放）
  * - 原生透传蓝牙鼠标（悬停移动/左中右键/滚轮）、触控笔与外接键盘
  */
 @SuppressLint("ViewConstructor")
@@ -48,37 +53,35 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     private var session: ActiveVnSession? = null
     private var config: TouchGestureConfig = TouchGestureConfig()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private companion object {
-        const val CLICK_HOLD_MS = 75L
-        const val KEY_HOLD_MS = 55L
-    }
 
     private val gestures = VnGestureState(resources.displayMetrics.density)
-    private var sliderLeftHeld = false
+    private val inputs = VnVirtualInputState(
+        postDelayed = mainHandler::postDelayed,
+        cancel = mainHandler::removeCallbacks,
+        sendKey = { key, down, keysym ->
+            if (down) xServer?.injectKeyPress(key, keysym) else xServer?.injectKeyRelease(key)
+        },
+        sendButton = { button, down ->
+            if (down) xServer?.injectPointerButtonPress(button) else xServer?.injectPointerButtonRelease(button)
+        },
+        moveToCenter = ::moveToCenter,
+        manualTouch = { gestures.manualTouch },
+        canRepeat = { xServer?.isInputIdle == true },
+    )
     private var imeVisible = false
     private var onImeDismissed: (() -> Unit)? = null
     private var onNonAsciiText: ((String) -> Unit)? = null
 
-    private var pendingReleaseButton: Pointer.Button? = null
-    private var pendingReleaseRunnable: Runnable? = null
-    private var pendingKeyReleaseRunnable: Runnable? = null
-
-    private var onCtrlStateChanged: ((Boolean) -> Unit)? = null
+    private var onViewportBoundsChanged: ((ViewportBounds) -> Unit)? = null
+    private var lastViewportBounds = ViewportBounds()
     private var onFirstWindowMapped: (() -> Unit)? = null
     private var windowListener: WindowManager.OnWindowModificationListener? = null
     private var firstWindowSignaled = false
 
-    private var ctrlSkipLocked = false
-    private var ctrlLongPressActive = false
-    private val pressedHardwareButtons = mutableSetOf<Pointer.Button>()
-    private val pressedHardwareKeyEvents = mutableMapOf<Int, KeyEvent>()
-
     private val longPressRunnable = Runnable {
-        if (!ctrlSkipLocked && xServer != null && gestures.longPress(SystemClock.uptimeMillis())) {
-            ctrlLongPressActive = true
-            pressCapsuleCtrl()
+        if (!inputs.fastForwardActive && xServer != null && gestures.longPress(SystemClock.uptimeMillis())) {
+            inputs.setActive(true, fromLongPress = true)
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            onCtrlStateChanged?.invoke(true)
         }
     }
 
@@ -121,7 +124,8 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
                 val server = target ?: return false
                 val committed = text.toString()
                 editable?.clear()
-                flushPendingKeyTap()
+                // Queue releases before a clipboard handoff can suspend the X11 dispatcher.
+                inputs.finishKeyTaps()
                 if (VnImeKeys.commitToWine(committed, ::sendImeStroke, server::sendUnicodeText)) return true
                 onNonAsciiText?.invoke(committed) ?: return false
                 return true
@@ -167,14 +171,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     }
 
     private fun sendImeStroke(stroke: VnImeKeys.Stroke) {
-        val server = xServer ?: return
-        flushPendingKeyTap()
-        val shift = stroke.shift && KeyEvent.KEYCODE_SHIFT_LEFT !in pressedHardwareKeyEvents &&
-            KeyEvent.KEYCODE_SHIFT_RIGHT !in pressedHardwareKeyEvents
-        if (shift) server.injectKeyPress(XKeycode.KEY_SHIFT_L)
-        server.injectKeyPress(stroke.key)
-        server.injectKeyRelease(stroke.key)
-        if (shift) server.injectKeyRelease(XKeycode.KEY_SHIFT_L)
+        if (xServer != null) inputs.imeStroke(stroke.key, stroke.shift)
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -193,12 +190,41 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
         ))
     }
 
-    fun setOnCtrlStateChangedListener(listener: ((Boolean) -> Unit)?) {
-        onCtrlStateChanged = listener
+    fun setOnFastForwardStateChangedListener(listener: ((Boolean) -> Unit)?) {
+        inputs.onFastForwardChanged = listener
+        listener?.invoke(inputs.fastForwardActive)
+    }
+
+    fun setOnCtrlStateChangedListener(listener: ((Boolean) -> Unit)?) =
+        setOnFastForwardStateChangedListener(listener)
+
+    fun setOnLockedModifiersChangedListener(listener: ((Set<VirtualPcKey>) -> Unit)?) {
+        inputs.onLockedChanged = listener
+        listener?.invoke(inputs.lockedModifiers)
     }
 
     fun setOnFirstWindowMappedListener(listener: (() -> Unit)?) {
         onFirstWindowMapped = listener
+    }
+
+    fun setOnViewportBoundsChangedListener(listener: ((ViewportBounds) -> Unit)?) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setOnViewportBoundsChangedListener(listener) }
+            return
+        }
+        onViewportBoundsChanged = listener
+        lastViewportBounds = ViewportBounds()
+        publishViewportBounds()
+    }
+
+    private fun publishViewportBounds() {
+        val listener = onViewportBoundsChanged ?: return
+        val bounds = currentViewport()?.let {
+            ViewportBounds(it.surfaceWidth, it.surfaceHeight, it.viewOffsetX, it.viewOffsetY, it.viewWidth, it.viewHeight)
+        } ?: ViewportBounds()
+        if (bounds == lastViewportBounds) return
+        lastViewportBounds = bounds
+        listener(bounds)
     }
 
     fun onHostResume() {
@@ -207,19 +233,20 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     }
 
     fun onHostPause() {
-        releaseAllHeldInputs(clearLockedCtrl = true)
+        releaseAllVirtualInputs()
         xServerView?.renderer?.onSurfaceDetached()
         xServerView?.onPause()
     }
 
     override fun attachXServer(xServer: XServer?) {
         val applyBlock = {
-            releaseAllHeldInputs(clearLockedCtrl = true)
+            releaseAllVirtualInputs()
             windowListener?.let { oldListener ->
                 this.xServer?.windowManager?.removeOnWindowModificationListener(oldListener)
             }
             windowListener = null
             firstWindowSignaled = false
+            xServerView?.renderer?.setViewportChangeListener(null)
             xServerView?.renderer?.onSurfaceDetached()
             this.xServer?.setRenderer(null)
             xServerView?.onPause()
@@ -259,6 +286,10 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
                     // CRITICAL: bind GLRenderer back to XServer so Drawables trigger GLSurfaceView repaints
                     view.renderer.setCursorVisible(config.precisionTrackpadMode)
                     view.renderer.setAutoFitActiveWindow(config.autoFitActiveWindow)
+                    view.renderer.setViewportChangeListener {
+                        // A queued update from the previous session must not reposition this game's controls.
+                        mainHandler.post { if (xServerView === view) publishViewportBounds() }
+                    }
                     xServer.setRenderer(view.renderer)
                     addView(
                         view,
@@ -270,6 +301,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
             } else {
                 null
             }
+            publishViewportBounds()
             if (isFocused) context.getSystemService(InputMethodManager::class.java)?.restartInput(this)
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -311,18 +343,18 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
 
     override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
-        if (!gainFocus) releaseAllHeldInputs(clearLockedCtrl = true)
+        if (!gainFocus) releaseAllVirtualInputs()
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (!hasWindowFocus) {
-            releaseAllHeldInputs(clearLockedCtrl = true)
+            releaseAllVirtualInputs()
         }
     }
 
     override fun onDetachedFromWindow() {
-        releaseAllHeldInputs(clearLockedCtrl = true)
+        releaseAllVirtualInputs()
         super.onDetachedFromWindow()
     }
 
@@ -350,9 +382,9 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     fun updateGestureConfig(config: TouchGestureConfig) {
         if (this.config != config) {
             mainHandler.removeCallbacks(longPressRunnable)
-            releaseLongPressCtrl()
+            inputs.endLongPress()
             gestures.cancel(resetHistory = true)
-            releaseSlider()
+            inputs.setSlider(false)
         }
         this.config = config
         xServerView?.renderer?.setCursorVisible(config.precisionTrackpadMode)
@@ -365,90 +397,72 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     }
 
     fun attachSession(session: ActiveVnSession?) {
+        if (session == null) releaseAllVirtualInputs()
         this.session = session
     }
 
-    fun setCtrlSkipLocked(locked: Boolean) {
-        if (ctrlSkipLocked == locked) return
-        ctrlSkipLocked = locked
-        if (locked) {
-            if (!ctrlLongPressActive) {
-                pressCapsuleCtrl()
-            }
-        } else {
-            if (!ctrlLongPressActive) {
-                releaseCapsuleCtrl()
-            }
+    fun setFastForwardMode(mode: FastForwardMode) = inputs.setMode(mode)
+
+    fun setFastForwardActive(active: Boolean) {
+        if (active && xServer == null) {
+            inputs.onFastForwardChanged?.invoke(false)
+            return
         }
-        onCtrlStateChanged?.invoke(ctrlSkipLocked || ctrlLongPressActive)
+        inputs.setActive(active)
     }
 
-    fun triggerRightClickCenter() {
+    fun setCtrlSkipLocked(locked: Boolean) = setFastForwardActive(locked)
+
+    fun sendVirtualKeyTap(key: VirtualPcKey) {
+        if (xServer != null) inputs.keyTap(key)
+    }
+
+    fun setVirtualModifierLocked(key: VirtualPcKey, locked: Boolean) {
+        if (xServer != null) inputs.setModifier(key, locked)
+    }
+
+    fun toggleVirtualModifier(key: VirtualPcKey) {
+        if (xServer != null) inputs.toggleModifier(key)
+    }
+
+    fun getLockedVirtualModifiers(): Set<VirtualPcKey> = inputs.lockedModifiers
+
+    fun sendVirtualMouseAction(action: VirtualMouseAction) {
+        if (xServer != null) inputs.mouseAction(action, config.precisionTrackpadMode)
+    }
+
+    fun releaseAllVirtualInputs() {
+        mainHandler.removeCallbacks(longPressRunnable)
+        gestures.cancel(resetHistory = true)
+        inputs.releaseAll()
+    }
+
+    private fun cancelPointerGesture() {
+        // ACTION_CANCEL does not end a separate physical key press or a locked fast-forward.
+        mainHandler.removeCallbacks(longPressRunnable)
+        gestures.cancel()
+        inputs.cancelPointer()
+    }
+
+    private fun moveToCenter() {
         val server = xServer ?: return
-        flushPendingPointerTap()
         val snap = currentViewport()
         val cx = snap?.let { it.regionX + it.regionWidth / 2 } ?: (server.screenInfo.width / 2)
         val cy = snap?.let { it.regionY + it.regionHeight / 2 } ?: (server.screenInfo.height / 2)
         server.injectPointerMove(cx, cy)
-        schedulePointerTap(server, Pointer.Button.BUTTON_RIGHT)
     }
+
+    fun triggerRightClickCenter() = sendVirtualMouseAction(VirtualMouseAction.RIGHT_CLICK)
 
     fun triggerKeyPress(keyCode: Int) {
-        val server = xServer ?: return
-        val mapped = when (keyCode) {
-            KeyEvent.KEYCODE_SPACE -> XKeycode.KEY_SPACE
-            KeyEvent.KEYCODE_ENTER -> XKeycode.KEY_ENTER
-            KeyEvent.KEYCODE_ESCAPE -> XKeycode.KEY_ESC
-            else -> if (session != null) XKeycode.KEY_SPACE else return
-        }
-
-        flushPendingKeyTap()
-        // An on-screen tap must not send an up for a key the physical keyboard is holding.
-        if (mapped == XKeycode.KEY_SPACE && KeyEvent.KEYCODE_SPACE in pressedHardwareKeyEvents) return
-        server.injectKeyPress(mapped)
-        val release = Runnable {
-            pendingKeyReleaseRunnable = null
-            server.injectKeyRelease(mapped)
-        }
-        pendingKeyReleaseRunnable = release
-        if (!mainHandler.postDelayed(release, KEY_HOLD_MS)) release.run()
-    }
-
-    private fun schedulePointerTap(server: XServer, button: Pointer.Button) {
-        flushPendingPointerTap()
-        if (button in pressedHardwareButtons) return
-        server.injectPointerButtonPress(button)
-        pendingReleaseButton = button
-        val release = Runnable {
-            val held = pendingReleaseButton
-            pendingReleaseButton = null
-            pendingReleaseRunnable = null
-            if (held != null) server.injectPointerButtonRelease(held)
-        }
-        pendingReleaseRunnable = release
-        if (!mainHandler.postDelayed(release, CLICK_HOLD_MS)) release.run()
-    }
-
-    private fun flushPendingPointerTap() {
-        pendingReleaseRunnable?.let { release ->
-            mainHandler.removeCallbacks(release)
-            release.run()
-        }
-    }
-
-    private fun flushPendingKeyTap() {
-        pendingKeyReleaseRunnable?.let { release ->
-            mainHandler.removeCallbacks(release)
-            release.run()
-        }
-    }
-
-    private fun releaseSlider() {
-        if (!sliderLeftHeld) return
-        sliderLeftHeld = false
-        if (Pointer.Button.BUTTON_LEFT !in pressedHardwareButtons) {
-            xServer?.injectPointerButtonRelease(Pointer.Button.BUTTON_LEFT)
-        }
+        sendVirtualKeyTap(
+            when (keyCode) {
+                KeyEvent.KEYCODE_SPACE -> VirtualPcKey.SPACE
+                KeyEvent.KEYCODE_ENTER -> VirtualPcKey.ENTER
+                KeyEvent.KEYCODE_ESCAPE -> VirtualPcKey.ESC
+                else -> if (session != null) VirtualPcKey.SPACE else return
+            },
+        )
     }
 
     private fun moveFinger(x: Float, y: Float, server: XServer) {
@@ -457,19 +471,26 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
             VnGestureState.Motion.START_DRAG -> {
                 // Pick up at DOWN, then follow the finger. Pressing first at the new position
                 // misses narrow slider thumbs and the scrollbar in the history window.
-                flushPendingPointerTap()
+                inputs.finishPointerTap()
                 val start = mapScreenToX(gestures.startX, gestures.startY) ?: return
-                if (Pointer.Button.BUTTON_LEFT in pressedHardwareButtons) return
+                if (inputs.hasHardwareButton) return
                 server.injectPointerMove(start.first, start.second)
-                server.injectPointerButtonPress(Pointer.Button.BUTTON_LEFT)
-                sliderLeftHeld = true
+                inputs.setSlider(true)
                 point?.let { server.injectPointerMove(it.first, it.second) }
             }
             VnGestureState.Motion.DRAG, VnGestureState.Motion.HOVER ->
                 point?.let { server.injectPointerMove(it.first, it.second) }
             VnGestureState.Motion.TRACKPAD -> {
-                flushPendingPointerTap()
-                server.injectPointerMoveDelta(gestures.deltaX, gestures.deltaY)
+                inputs.finishPointerTap()
+                val snap = currentViewport()
+                if (snap == null) {
+                    server.injectPointerMoveDelta(gestures.deltaX, gestures.deltaY)
+                } else {
+                    server.injectPointerMoveDeltaClamped(
+                        gestures.deltaX, gestures.deltaY, snap.regionX, snap.regionY,
+                        snap.regionX + snap.regionWidth - 1, snap.regionY + snap.regionHeight - 1,
+                    )
+                }
             }
             VnGestureState.Motion.NONE -> Unit
         }
@@ -483,55 +504,52 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                releaseSlider()
-                releaseLongPressCtrl()
+                inputs.setSlider(false)
+                inputs.endLongPress()
+                inputs.interruptRapidTap()
                 val point = mapScreenToX(event.x, event.y)
                 gestures.down(event.x, event.y, event.eventTime, point != null, config)
                 // A debounced tap must not shorten the previous 75ms click or drag its pointer.
-                if (!config.precisionTrackpadMode && config.directTouchEnabled && pendingReleaseButton == null) {
+                if (!config.precisionTrackpadMode && config.directTouchEnabled && !inputs.hasPendingClick) {
                     point?.let { (x, y) -> server.injectPointerMove(x, y) }
                 }
-                if (gestures.canLongPress && !ctrlSkipLocked && point != null) {
+                if (gestures.canLongPress && !inputs.fastForwardActive && (point != null || config.precisionTrackpadMode)) {
                     mainHandler.postAtTime(longPressRunnable, event.eventTime + config.longPressThresholdMs)
                 }
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                releaseLongPressCtrl()
-                if (gestures.pointerDown(event.pointerCount, event.midX(), event.midY())) releaseSlider()
+                inputs.endLongPress()
+                if (gestures.pointerDown(event.pointerCount, event.midX(), event.midY())) inputs.setSlider(false)
             }
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_POINTER_UP -> {
                 if (event.pointerCount == 2) {
-                    gestures.scroll(event.midX(), event.midY()) { btn ->
-                        flushPendingPointerTap()
-                        server.injectPointerButtonPress(btn)
-                        server.injectPointerButtonRelease(btn)
-                    }
+                    gestures.scroll(event.midX(), event.midY(), inputs::scroll)
                 } else if (event.pointerCount == 1) moveFinger(event.x, event.y, server)
             }
-            MotionEvent.ACTION_CANCEL -> releaseAllHeldInputs(clearLockedCtrl = false)
+            MotionEvent.ACTION_CANCEL -> cancelPointerGesture()
             MotionEvent.ACTION_UP -> {
                 mainHandler.removeCallbacks(longPressRunnable)
-                releaseLongPressCtrl()
+                inputs.endLongPress()
                 val point = mapScreenToX(event.x, event.y)
                 when (gestures.up(event.x, event.y, event.eventTime, point != null)) {
                     VnGestureState.Finish.RELEASE_DRAG -> {
-                        if (sliderLeftHeld) point?.let { server.injectPointerMove(it.first, it.second) }
-                        releaseSlider()
+                        if (inputs.sliderHeld) point?.let { server.injectPointerMove(it.first, it.second) }
+                        inputs.setSlider(false)
                     }
                     VnGestureState.Finish.LEFT -> {
-                        flushPendingPointerTap()
+                        inputs.finishPointerTap()
                         if (!config.precisionTrackpadMode) point?.let { server.injectPointerMove(it.first, it.second) }
-                        schedulePointerTap(server, Pointer.Button.BUTTON_LEFT)
+                        inputs.pointerClick(Pointer.Button.BUTTON_LEFT)
                     }
                     VnGestureState.Finish.RIGHT -> {
-                        flushPendingPointerTap()
+                        inputs.finishPointerTap()
                         if (!config.precisionTrackpadMode) {
                             mapScreenToX(gestures.startX, gestures.startY)?.let {
                                 server.injectPointerMove(it.first, it.second)
                             }
                         }
-                        schedulePointerTap(server, Pointer.Button.BUTTON_RIGHT)
+                        inputs.pointerClick(Pointer.Button.BUTTON_RIGHT)
                     }
                     VnGestureState.Finish.NONE -> Unit
                 }
@@ -546,6 +564,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         val server = xServer ?: return super.onGenericMotionEvent(event)
         if (isHardwarePointerEvent(event)) {
+            inputs.interruptRapidTap()
             when (event.actionMasked) {
                 MotionEvent.ACTION_HOVER_MOVE, MotionEvent.ACTION_HOVER_ENTER -> {
                     mapScreenToX(event.x, event.y)?.let { (x, y) ->
@@ -555,14 +574,11 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
                 }
 
                 MotionEvent.ACTION_BUTTON_PRESS -> {
-                    flushPendingPointerTap()
+                    inputs.finishPointerTap()
                     mapScreenToX(event.x, event.y)?.let { (x, y) ->
                         server.injectPointerMove(x, y)
                     }
-                    val btn = mapActionButton(event.actionButton)
-                    if (pressedHardwareButtons.add(btn)) {
-                        server.injectPointerButtonPress(btn)
-                    }
+                    inputs.hardwareButton(mapActionButton(event.actionButton), true)
                     return true
                 }
 
@@ -570,10 +586,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
                     mapScreenToX(event.x, event.y)?.let { (x, y) ->
                         server.injectPointerMove(x, y)
                     }
-                    val btn = mapActionButton(event.actionButton)
-                    if (pressedHardwareButtons.remove(btn)) {
-                        server.injectPointerButtonRelease(btn)
-                    }
+                    inputs.hardwareButton(mapActionButton(event.actionButton), false)
                     return true
                 }
 
@@ -581,8 +594,7 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
                     val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
                     if (vScroll != 0f) {
                         val btn = if (vScroll > 0f) Pointer.Button.BUTTON_SCROLL_UP else Pointer.Button.BUTTON_SCROLL_DOWN
-                        server.injectPointerButtonPress(btn)
-                        server.injectPointerButtonRelease(btn)
+                        inputs.scroll(btn)
                         return true
                     }
                 }
@@ -593,9 +605,9 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
 
     private fun handleHardwareTouchEvent(event: MotionEvent, server: XServer): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> flushPendingPointerTap()
+            MotionEvent.ACTION_DOWN -> inputs.finishPointerTap()
             MotionEvent.ACTION_CANCEL -> {
-                releaseAllHeldInputs(clearLockedCtrl = false)
+                cancelPointerGesture()
                 return true
             }
         }
@@ -608,16 +620,12 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
                 // Mouse primary/secondary/tertiary buttons arrive via ACTION_BUTTON_PRESS on Android;
                 // only synthesize left click here for stylus tip contact without explicit mouse button state.
                 if (!isMouse && mapped != null && event.buttonState == 0) {
-                    if (pressedHardwareButtons.add(Pointer.Button.BUTTON_LEFT)) {
-                        server.injectPointerButtonPress(Pointer.Button.BUTTON_LEFT)
-                    }
+                    inputs.hardwareButton(Pointer.Button.BUTTON_LEFT, true)
                 }
             }
 
             MotionEvent.ACTION_UP -> {
-                if (!isMouse && pressedHardwareButtons.remove(Pointer.Button.BUTTON_LEFT)) {
-                    server.injectPointerButtonRelease(Pointer.Button.BUTTON_LEFT)
-                }
+                if (!isMouse) inputs.hardwareButton(Pointer.Button.BUTTON_LEFT, false)
             }
         }
         return true
@@ -634,79 +642,17 @@ class VnDirectTouchView(context: Context) : FrameLayout(context), VnDisplaySurfa
         else -> Pointer.Button.BUTTON_LEFT
     }
 
+    private fun KeyEvent.physicalId(): Long = (deviceId.toLong() shl 32) or keyCode.toLong()
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val server = xServer ?: return super.onKeyDown(keyCode, event)
-        flushPendingKeyTap()
-        if (!server.keyboard.onKeyEvent(event)) return super.onKeyDown(keyCode, event)
-        if (keyCode !in pressedHardwareKeyEvents) pressedHardwareKeyEvents[keyCode] = KeyEvent(event)
+        if (xServer == null) return super.onKeyDown(keyCode, event)
+        val key = Keyboard.mapKeyEvent(event) ?: return super.onKeyDown(keyCode, event)
+        inputs.hardwareDown(event.physicalId(), key, Keyboard.keysymForEvent(key, event), Keyboard.needsShift(event))
         return true
     }
 
-    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        val server = xServer ?: return super.onKeyUp(keyCode, event)
-        if (pressedHardwareKeyEvents.remove(keyCode) == null) return super.onKeyUp(keyCode, event)
-        if (keyCode == KeyEvent.KEYCODE_CTRL_LEFT && (ctrlSkipLocked || ctrlLongPressActive)) return true
-        return server.keyboard.onKeyEvent(event) || super.onKeyUp(keyCode, event)
-    }
-
-    private fun pressCapsuleCtrl() {
-        if (KeyEvent.KEYCODE_CTRL_LEFT !in pressedHardwareKeyEvents) {
-            xServer?.injectKeyPress(XKeycode.KEY_CTRL_L)
-        }
-    }
-
-    private fun releaseCapsuleCtrl() {
-        if (KeyEvent.KEYCODE_CTRL_LEFT !in pressedHardwareKeyEvents) {
-            xServer?.injectKeyRelease(XKeycode.KEY_CTRL_L)
-        }
-    }
-
-    private fun releaseHardwareKeys() {
-        val held = pressedHardwareKeyEvents.values.toList()
-        pressedHardwareKeyEvents.clear()
-        val keyboard = xServer?.keyboard ?: return
-        for (down in held) keyboard.onKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
-    }
-
-    private fun releaseLongPressCtrl() {
-        if (ctrlLongPressActive) {
-            ctrlLongPressActive = false
-            if (!ctrlSkipLocked) {
-                releaseCapsuleCtrl()
-                onCtrlStateChanged?.invoke(false)
-            }
-        }
-    }
-
-    private fun releaseHardwareButtons() {
-        val server = xServer
-        if (pressedHardwareButtons.isNotEmpty()) {
-            pressedHardwareButtons.toList().forEach { btn ->
-                server?.injectPointerButtonRelease(btn)
-            }
-            pressedHardwareButtons.clear()
-        }
-    }
-
-    private fun releaseAllHeldInputs(clearLockedCtrl: Boolean) {
-        flushPendingPointerTap()
-        flushPendingKeyTap()
-        mainHandler.removeCallbacks(longPressRunnable)
-        val wasCtrlHeld = ctrlLongPressActive || ctrlSkipLocked
-        ctrlLongPressActive = false
-        if (clearLockedCtrl) {
-            ctrlSkipLocked = false
-        }
-        if (wasCtrlHeld && !ctrlSkipLocked) {
-            releaseCapsuleCtrl()
-            onCtrlStateChanged?.invoke(false)
-        }
-        releaseHardwareButtons()
-        // A canceled touch does not end an unrelated physical key press.
-        if (clearLockedCtrl) releaseHardwareKeys()
-        gestures.cancel(resetHistory = clearLockedCtrl)
-        releaseSlider()
-    }
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        inputs.hardwareUp(event.physicalId()) || super.onKeyUp(keyCode, event)
 }
 
 /**
@@ -746,6 +692,7 @@ internal class VnGestureState(private val density: Float) {
 
     init { require(density > 0 && density.isFinite()) }
 
+    val manualTouch get() = maxPointers > 0 && !longPressed
     val canLongPress get() = valid && config.longPressCtrlSkip && maxPointers == 1 && !moved && !longPressed
 
     fun down(x: Float, y: Float, time: Long, inViewport: Boolean, settings: TouchGestureConfig) {
@@ -810,7 +757,10 @@ internal class VnGestureState(private val density: Float) {
             deltaY = trackpadRemainderY.toInt()
             trackpadRemainderX -= deltaX
             trackpadRemainderY -= deltaY
-            return if (deltaX != 0 || deltaY != 0) Motion.TRACKPAD else Motion.NONE
+            if (deltaX == 0 && deltaY == 0) return Motion.NONE
+            // Even a one-pixel precision hover must not also click on finger-up.
+            moved = true
+            return Motion.TRACKPAD
         }
         if (!config.directTouchEnabled || !moved || !inViewport) return Motion.NONE
         if (!config.enableSliderDrag) return Motion.HOVER

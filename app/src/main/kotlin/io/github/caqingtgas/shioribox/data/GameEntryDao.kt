@@ -99,6 +99,12 @@ interface GameEntryDao {
     @Query("UPDATE games SET autoFitWindow = :autoFitWindow WHERE id = :id")
     suspend fun updateAutoFitWindow(id: String, autoFitWindow: Boolean)
 
+    @Query("UPDATE games SET fastForwardMode = :mode WHERE gameDirPath = :gameDirPath")
+    suspend fun updateFastForwardModeByDir(gameDirPath: String, mode: String)
+
+    @Query("UPDATE games SET fastForwardMode = :mode WHERE id = :id")
+    suspend fun updateFastForwardMode(id: String, mode: String)
+
     @Query("UPDATE games SET mountVirtualCdRom = :enabled WHERE id = :id")
     suspend fun updateMountVirtualCdRom(id: String, enabled: Boolean)
 
@@ -130,7 +136,14 @@ interface GameEntryDao {
             require(scan.gameDirPath == dir)
             val current = findByPath(dir, scan.executableName)
             if (current == null) {
-                insert(scan.copy(title = siblings.firstOrNull()?.title ?: scan.title, customCoverPath = customCover))
+                val primary = siblings.firstOrNull()
+                insert(
+                    scan.copy(
+                        title = primary?.title ?: scan.title,
+                        customCoverPath = customCover,
+                        fastForwardMode = primary?.fastForwardMode ?: scan.fastForwardMode,
+                    ),
+                )
                 scan.id
             } else {
                 mergeScan(current, scan, hasWow64Prefix, hasArm64EcPrefix)

@@ -16,6 +16,22 @@ class AppPreferencesV4Test {
     private fun preferences() = AppPreferences(settings.store, pairing.store) { cursors += it }
 
     @Test
+    fun sideQuickBarsDefaultToVisibleAndPersistBothChoicesIndependentlyOfTheCapsule() {
+        val first = preferences()
+        assertTrue(UserSettings().showSideQuickBars)
+        assertTrue(first.settings.value.showSideQuickBars)
+        first.updateShowSideQuickBars(false)
+        assertFalse(first.settings.value.showSideQuickBars)
+        val reopened = preferences()
+        assertFalse(reopened.settings.value.showSideQuickBars)
+        assertTrue(reopened.settings.value.showCapsuleOnLaunch)
+        reopened.updateShowCapsuleOnLaunch(false)
+        reopened.updateShowSideQuickBars(true)
+        assertTrue(preferences().settings.value.showSideQuickBars)
+        assertFalse(preferences().settings.value.showCapsuleOnLaunch)
+    }
+
+    @Test
     fun gesturesMatchRuntimeDefaultsAndPersistExplicitOverrides() {
         val first = preferences()
         val defaults = first.settings.value.gestureConfig

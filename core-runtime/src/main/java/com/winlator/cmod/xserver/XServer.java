@@ -73,6 +73,7 @@ public class XServer {
         final int type;
         int arg1;
         int arg2;
+        int minX, minY, maxX, maxY; // Inclusive bounds for MOVE_DELTA, captured with the gesture.
         final Pointer.Button button;
         final XKeycode keycode;
         final String text;
@@ -242,7 +243,21 @@ public class XServer {
     }
 
     public void injectPointerMoveDelta(int dx, int dy) {
-        enqueueInputEvent(PendingInputEvent.MOVE_DELTA, dx, dy, null, null);
+        injectPointerMoveDeltaClamped(dx, dy, 0, 0, screenInfo.width - 1, screenInfo.height - 1);
+    }
+
+    /** Read the current pointer only on the input thread, after all preceding moves. */
+    public void injectPointerMoveDeltaClamped(int dx, int dy, int minX, int minY, int maxX, int maxY) {
+        PendingInputEvent move = new PendingInputEvent(PendingInputEvent.MOVE_DELTA, dx, dy, null, null, null);
+        move.minX = clamp(minX, 0, screenInfo.width - 1);
+        move.minY = clamp(minY, 0, screenInfo.height - 1);
+        move.maxX = clamp(maxX, move.minX, screenInfo.width - 1);
+        move.maxY = clamp(maxY, move.minY, screenInfo.height - 1);
+        enqueueInputEvent(move);
+    }
+
+    private static int clamp(long value, int min, int max) {
+        return (int)Math.max(min, Math.min(max, value));
     }
 
     public void injectPointerButtonPress(Pointer.Button buttonCode) {
@@ -272,7 +287,7 @@ public class XServer {
     /** Queue one immutable IME commit. True means queued, not that the game accepted Ctrl+V. */
     public boolean sendUnicodeText(String text) {
         if (text == null || text.isEmpty()) return false;
-        return enqueueInputEvent(PendingInputEvent.PASTE, 0, 0, null, null, text);
+        return enqueueInputEvent(new PendingInputEvent(PendingInputEvent.PASTE, 0, 0, null, null, text));
     }
 
     public void shutdownInputDispatcher() {
@@ -292,6 +307,13 @@ public class XServer {
             catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
+        }
+    }
+
+    /** Repeating controls skip a beat instead of queuing a burst behind a busy Wine client. */
+    public boolean isInputIdle() {
+        synchronized (getInputQueueLock()) {
+            return !inputDispatcherShutdown && !inputDispatching && pendingInputEvents.isEmpty();
         }
     }
 
@@ -326,23 +348,28 @@ public class XServer {
     }
 
     private void enqueueInputEvent(int type, int arg1, int arg2, Pointer.Button button, XKeycode keycode) {
-        enqueueInputEvent(type, arg1, arg2, button, keycode, null);
+        enqueueInputEvent(new PendingInputEvent(type, arg1, arg2, button, keycode, null));
     }
 
-    private boolean enqueueInputEvent(int type, int arg1, int arg2, Pointer.Button button, XKeycode keycode, String text) {
+    private boolean enqueueInputEvent(PendingInputEvent event) {
+        final int type = event.type;
         final Object qLock = getInputQueueLock();
         synchronized (qLock) {
             if (inputDispatcherShutdown) return false;
 
             PendingInputEvent tail = pendingInputEvents.peekLast();
             if (type == PendingInputEvent.MOVE && tail != null && tail.type == PendingInputEvent.MOVE) {
-                tail.arg1 = arg1;
-                tail.arg2 = arg2;
+                tail.arg1 = event.arg1;
+                tail.arg2 = event.arg2;
                 return true;
             }
-            if (type == PendingInputEvent.MOVE_DELTA && tail != null && tail.type == PendingInputEvent.MOVE_DELTA) {
-                tail.arg1 += arg1;
-                tail.arg2 += arg2;
+            // Preserve the edge on reversal: clamping (-300, +1) as a single -299 loses the return pixel.
+            if (type == PendingInputEvent.MOVE_DELTA && tail != null && tail.type == type
+                    && tail.minX == event.minX && tail.minY == event.minY
+                    && tail.maxX == event.maxX && tail.maxY == event.maxY
+                    && (long)tail.arg1 * event.arg1 >= 0 && (long)tail.arg2 * event.arg2 >= 0) {
+                tail.arg1 = clamp((long)tail.arg1 + event.arg1, Integer.MIN_VALUE, Integer.MAX_VALUE);
+                tail.arg2 = clamp((long)tail.arg2 + event.arg2, Integer.MIN_VALUE, Integer.MAX_VALUE);
                 return true;
             }
 
@@ -358,7 +385,7 @@ public class XServer {
                 }
             }
 
-            pendingInputEvents.addLast(new PendingInputEvent(type, arg1, arg2, button, keycode, text));
+            pendingInputEvents.addLast(event);
             ensureInputDispatcherStartedLocked(qLock);
             qLock.notifyAll();
             return true;
@@ -479,10 +506,17 @@ public class XServer {
             if (inputDispatcherShutdown) return;
             switch (event.type) {
                 case PendingInputEvent.MOVE:
-                    pointer.setPosition(arg1, arg2);
+                    pointer.setPosition(clamp(arg1, 0, screenInfo.width - 1), clamp(arg2, 0, screenInfo.height - 1));
                     break;
                 case PendingInputEvent.MOVE_DELTA:
-                    pointer.setPosition(pointer.getX() + arg1, pointer.getY() + arg2);
+                    // A fitted window may have moved away from the old pointer between gestures.
+                    int x = clamp(pointer.getX(), event.minX, event.maxX);
+                    int y = clamp(pointer.getY(), event.minY, event.maxY);
+                    // A zero delta confines an existing cursor after a crop change without a spurious hover.
+                    if (arg1 != 0 || arg2 != 0 || x != pointer.getX() || y != pointer.getY()) {
+                        pointer.setPosition(clamp((long)x + arg1, event.minX, event.maxX),
+                                clamp((long)y + arg2, event.minY, event.maxY));
+                    }
                     break;
                 case PendingInputEvent.BUTTON_PRESS:
                     pointer.setButton(event.button, true);

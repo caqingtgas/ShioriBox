@@ -35,6 +35,18 @@ public class Keyboard {
         return modifiersMask;
     }
 
+    /** X11 QueryKeymap, least significant bit first. Caller holds INPUT_DEVICE. */
+    public byte[] getKeymap() {
+        byte[] bitmap = new byte[32];
+        for (byte k : pressedKeys) {
+            int keycode = Byte.toUnsignedInt(k);
+            if (keycode >= MIN_KEYCODE && keycode <= MAX_KEYCODE) {
+                bitmap[keycode / 8] |= (byte)(1 << (keycode % 8));
+            }
+        }
+        return bitmap;
+    }
+
     public void setKeysyms(byte keycode, int minKeysym, int majKeysym) {
         int index = Byte.toUnsignedInt(keycode) - MIN_KEYCODE;
         keysyms[index*KEYSYMS_PER_KEYCODE+0] = minKeysym;
@@ -69,7 +81,18 @@ public class Keyboard {
     public void setKeyRelease(byte keycode) {
         if (!isModifierSticky(keycode) && pressedKeys.contains(keycode)) {
             pressedKeys.remove(keycode);
-            if (isModifier(keycode)) modifiersMask.unset(getModifierFlag(keycode));
+            if (isModifier(keycode)) {
+                // Left and right modifiers share a mask bit, but have distinct keymap bits.
+                int flag = getModifierFlag(keycode);
+                boolean stillHeld = false;
+                for (byte held : pressedKeys) {
+                    if (getModifierFlag(held) == flag) {
+                        stillHeld = true;
+                        break;
+                    }
+                }
+                if (!stillHeld) modifiersMask.unset(flag);
+            }
             triggerOnKeyRelease(keycode);
         }
     }
@@ -108,42 +131,43 @@ public class Keyboard {
         }
     }
 
-    public boolean onKeyEvent(KeyEvent event) {
+    /** Resolve Android input without injecting it, so the view can merge physical and virtual holds. */
+    public static XKeycode mapKeyEvent(KeyEvent event) {
         InputDevice device = event.getDevice();
         if (device != null) {
             int sources = device.getSources();
             boolean isGamepad = ((sources & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD)
                     || ((sources & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK);
             if (isGamepad && (sources & InputDevice.SOURCE_KEYBOARD) != InputDevice.SOURCE_KEYBOARD) {
-                return false;
+                return null;
             }
         }
+        int code = event.getKeyCode();
+        XKeycode[] map = AndroidKeys.MAP;
+        return code >= 0 && code < map.length ? map[code] : null;
+    }
 
-        int action = event.getAction();
-        int keyCode = event.getKeyCode();
-        XKeycode[] keycodeMap = AndroidKeys.MAP;
-        if (keyCode < 0 || keyCode >= keycodeMap.length) return false;
+    public static boolean needsShift(KeyEvent event) {
+        int code = event.getKeyCode();
+        return event.isShiftPressed() || code == KeyEvent.KEYCODE_AT || code == KeyEvent.KEYCODE_STAR
+                || code == KeyEvent.KEYCODE_POUND || code == KeyEvent.KEYCODE_PLUS;
+    }
 
-        if (keyCode == KeyEvent.KEYCODE_TAB || keyCode == KeyEvent.KEYCODE_ESCAPE) {
-            if (action == KeyEvent.ACTION_DOWN) {
-                xServer.injectKeyPress(keycodeMap[keyCode]);
-                return true; // Consume the event to prevent default focus change
-            } else if (action == KeyEvent.ACTION_UP) {
-                xServer.injectKeyRelease(keycodeMap[keyCode]);
-                return true; // Consume the event to prevent default focus change
-            }
-        } else if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
-            XKeycode xKeycode = keycodeMap[keyCode];
-            if (xKeycode == null) return false;
+    public static int keysymForEvent(XKeycode key, KeyEvent event) {
+        return key == XKeycode.KEY_ENTER || key == XKeycode.KEY_TAB || key == XKeycode.KEY_ESC
+                ? 0 : event.getUnicodeChar();
+    }
 
-            if (action == KeyEvent.ACTION_DOWN) {
-                boolean shiftPressed = event.isShiftPressed() || keyCode == KeyEvent.KEYCODE_AT || keyCode == KeyEvent.KEYCODE_STAR || keyCode == KeyEvent.KEYCODE_POUND || keyCode == KeyEvent.KEYCODE_PLUS;
-                if (shiftPressed) xServer.injectKeyPress(XKeycode.KEY_SHIFT_L);
-                xServer.injectKeyPress(xKeycode, xKeycode != XKeycode.KEY_ENTER ? event.getUnicodeChar() : 0);
-            } else if (action == KeyEvent.ACTION_UP) {
-                xServer.injectKeyRelease(XKeycode.KEY_SHIFT_L);
-                xServer.injectKeyRelease(xKeycode);
-            }
+    public boolean onKeyEvent(KeyEvent event) {
+        XKeycode key = mapKeyEvent(event);
+        if (key == null) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (needsShift(event) && !isModifier(key.id)) xServer.injectKeyPress(XKeycode.KEY_SHIFT_L);
+            xServer.injectKeyPress(key, keysymForEvent(key, event));
+        }
+        else if (event.getAction() == KeyEvent.ACTION_UP) {
+            xServer.injectKeyRelease(key);
+            if (needsShift(event) && !isModifier(key.id)) xServer.injectKeyRelease(XKeycode.KEY_SHIFT_L);
         }
         return true;
     }
@@ -274,8 +298,8 @@ public class Keyboard {
         keyboard.setKeysyms(XKeycode.KEY_SHIFT_R.id, 65506, 0);
         keyboard.setKeysyms(XKeycode.KEY_CTRL_L.id, 65507, 0);
         keyboard.setKeysyms(XKeycode.KEY_CTRL_R.id, 65508, 0);
-        keyboard.setKeysyms(XKeycode.KEY_ALT_L.id, 65511, 0);
-        keyboard.setKeysyms(XKeycode.KEY_ALT_R.id, 65512, 0);
+        keyboard.setKeysyms(XKeycode.KEY_ALT_L.id, 65513, 0);
+        keyboard.setKeysyms(XKeycode.KEY_ALT_R.id, 65514, 0);
         keyboard.setKeysyms(XKeycode.KEY_TAB.id, 65289, 0);
         keyboard.setKeysyms(XKeycode.KEY_SPACE.id, 32, 32);
         keyboard.setKeysyms(XKeycode.KEY_A.id, 97, 65);

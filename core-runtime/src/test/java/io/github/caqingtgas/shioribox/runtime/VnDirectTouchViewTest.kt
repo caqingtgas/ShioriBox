@@ -148,6 +148,28 @@ class VnDirectTouchViewTest {
         assertEquals(1, state.deltaX)
     }
 
+    @Test fun trackpadMotionNeverAlsoClicksWhileStationaryTapsAndTwoFingerWheelStillWork() {
+        val pad = config.copy(precisionTrackpadMode = true, directTouchEnabled = false, longPressCtrlSkip = true)
+        down(settings = pad, inViewport = false)
+        assertEquals(Motion.TRACKPAD, state.move(100f, 99f, false))
+        assertEquals(-1, state.deltaY)
+        assertFalse(state.canLongPress)
+        assertEquals(Finish.NONE, up())
+        down(300, pad, inViewport = false)
+        assertEquals(Finish.LEFT, state.up(100f, 100f, 350, false))
+        down(400, pad)
+        state.pointerDown(2, 120f, 200f)
+        assertEquals(Finish.RIGHT, up(480))
+        down(600, pad)
+        state.pointerDown(2, 120f, 200f)
+        val wheel = mutableListOf<Button>()
+        state.scroll(120f, 172f, wheel::add)
+        state.scroll(120f, 200f, wheel::add)
+        assertEquals(listOf(Button.BUTTON_SCROLL_UP, Button.BUTTON_SCROLL_DOWN), wheel)
+        assertEquals(Motion.NONE, state.move(101f, 100f))
+        assertEquals(Finish.NONE, up(700))
+    }
+
     @Test fun asciiAllPrintableCharactersAndEditingKeysMapToX11() {
         val keys = mutableListOf<VnImeKeys.Stroke>()
         assertTrue(VnImeKeys.commit((' '..'~').joinToString(""), keys::add, null))

@@ -316,12 +316,13 @@ public class XClientRequestHandler implements RequestHandler {
                     }
                     break;
                 case ClientOpcodes.QUERY_KEYMAP:
-                    try (XLock lock = client.xServer.lock(XServer.Lockable.WINDOW_MANAGER)) {
+                    try (XLock lock = client.xServer.lock(XServer.Lockable.INPUT_DEVICE);
+                         XStreamLock streamLock = outputStream.lock()) {
                         outputStream.writeByte(RESPONSE_CODE_SUCCESS);
                         outputStream.writeByte((byte) 0);
                         outputStream.writeShort(client.getSequenceNumber());
                         outputStream.writeInt(2);
-                        outputStream.writePad(32);
+                        outputStream.write(client.xServer.keyboard.getKeymap());
                     }
                     break;
                 case ClientOpcodes.OPEN_FONT:

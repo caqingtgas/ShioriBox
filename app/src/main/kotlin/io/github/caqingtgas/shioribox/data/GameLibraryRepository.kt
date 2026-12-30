@@ -1,6 +1,7 @@
 package io.github.caqingtgas.shioribox.data
 
 import android.content.Context
+import android.util.Log
 import io.github.caqingtgas.shioribox.core.doctor.RepairActionType
 import io.github.caqingtgas.shioribox.core.engine.AdrenoPresetRouter
 import io.github.caqingtgas.shioribox.core.engine.GameDirectoryScanner
@@ -8,6 +9,7 @@ import io.github.caqingtgas.shioribox.core.locale.CjkLocaleDetector
 import io.github.caqingtgas.shioribox.core.model.AdrenoGeneration
 import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
 import io.github.caqingtgas.shioribox.core.model.EngineMatch
+import io.github.caqingtgas.shioribox.core.model.FastForwardMode
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
 import io.github.caqingtgas.shioribox.core.model.PeArchitecture
@@ -79,6 +81,8 @@ class GameLibraryRepository internal constructor(
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val autoFitMutexes = ConcurrentHashMap<String, Mutex>()
     private val pendingAutoFit = ConcurrentHashMap<String, Boolean>()
+    private val fastForwardWrites = Mutex()
+    private val pendingFastForward = ConcurrentHashMap<String, FastForwardMode>()
     private val inspector = GameInspector(
         filesDir, gameDao, runtimeManager::getGpuRendererString, runtimeManager::getLogsDir,
         preferArm64EcForNew32Bit = {
@@ -174,6 +178,32 @@ class GameLibraryRepository internal constructor(
                     runCatching { gameDao.updateAutoFitWindow(gameId, nextValue) }
                 }
             }
+        }
+    }
+
+    suspend fun updateFastForwardMode(gameDirPath: String, mode: FastForwardMode) {
+        pendingFastForward[gameDirPath] = mode
+        savePendingFastForwardMode(gameDirPath)
+    }
+
+    /** Record the choice before launching so IO scheduling cannot reverse two rapid changes. */
+    fun persistFastForwardModeAsync(gameDirPath: String, mode: FastForwardMode) {
+        pendingFastForward[gameDirPath] = mode
+        persistScope.launch {
+            try {
+                savePendingFastForwardMode(gameDirPath)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e("GameLibrary", "Failed to persist fast-forward mode", error)
+            }
+        }
+    }
+
+    private suspend fun savePendingFastForwardMode(gameDirPath: String) = withContext(Dispatchers.IO) {
+        fastForwardWrites.withLock {
+            val mode = pendingFastForward.remove(gameDirPath) ?: return@withLock
+            gameDao.updateFastForwardModeByDir(gameDirPath, mode.name)
         }
     }
 

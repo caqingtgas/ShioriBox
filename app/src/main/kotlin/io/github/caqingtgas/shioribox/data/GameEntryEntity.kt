@@ -4,6 +4,7 @@ import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 import io.github.caqingtgas.shioribox.core.model.ConfigValueSource
+import io.github.caqingtgas.shioribox.core.model.FastForwardMode
 import io.github.caqingtgas.shioribox.core.model.GameLocale
 import io.github.caqingtgas.shioribox.core.model.HookDllCandidate
 import io.github.caqingtgas.shioribox.core.model.LaunchTrack
@@ -58,7 +59,11 @@ data class GameEntryEntity(
     val launchTrackSource: String = ConfigValueSource.AUTO.name,
     /** Relative to the application's filesDir. Scanned covers are relative to gameDirPath. */
     val customCoverPath: String? = null,
+    @ColumnInfo(defaultValue = "'CTRL'")
+    val fastForwardMode: String = FastForwardMode.CTRL.name,
 ) {
+    fun parsedFastForwardMode(): FastForwardMode = FastForwardMode.fromRaw(fastForwardMode)
+
     fun parsedLaunchTrack(): LaunchTrack =
         LaunchTrack.entries.firstOrNull { it.name == launchTrack } ?: LaunchTrack.AUTO
 

@@ -66,8 +66,9 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
     private volatile boolean autoFitActiveWindow = true;
     private ActiveRegion activeRegion;
     private volatile ActiveViewportSnapshot activeViewportSnapshot;
+    private volatile ViewportChangeListener viewportChangeListener;
     public boolean viewportNeedsUpdate = true;
-    private boolean cursorVisible = true;
+    private volatile boolean cursorVisible = true;
     private boolean screenOffsetYRelativeToCursor = false;
     private String[] unviewableWMClasses = null;
     private float magnifierZoom = 1.0f;
@@ -501,6 +502,10 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
     }
 
+    public interface ViewportChangeListener {
+        void onViewportChanged(ActiveViewportSnapshot snapshot);
+    }
+
     public static final class ActiveViewportSnapshot {
         public final int surfaceWidth, surfaceHeight;
         public final int viewOffsetX, viewOffsetY, viewWidth, viewHeight;
@@ -524,6 +529,12 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
             regionWidth = region.width;
             regionHeight = region.height;
             autoFitActive = region.fitted;
+        }
+
+        boolean sameViewBounds(ActiveViewportSnapshot other) {
+            return other != null && surfaceWidth == other.surfaceWidth && surfaceHeight == other.surfaceHeight
+                && viewOffsetX == other.viewOffsetX && viewOffsetY == other.viewOffsetY
+                && viewWidth == other.viewWidth && viewHeight == other.viewHeight;
         }
     }
 
@@ -619,10 +630,24 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         return activeViewportSnapshot;
     }
 
+    /** Runs on the GL thread. Read getActiveViewportSnapshot() for the initial value when attaching. */
+    public void setViewportChangeListener(ViewportChangeListener listener) {
+        viewportChangeListener = listener;
+    }
+
     private void updateActiveViewportSnapshot() {
-        activeViewportSnapshot = computeViewportSnapshot(surfaceWidth, surfaceHeight, xServer.screenInfo.width,
+        ActiveViewportSnapshot previous = activeViewportSnapshot;
+        ActiveViewportSnapshot next = computeViewportSnapshot(surfaceWidth, surfaceHeight, xServer.screenInfo.width,
             xServer.screenInfo.height, activeRegion, fullscreen, viewTransformation);
+        activeViewportSnapshot = next;
         viewportNeedsUpdate = true;
+        // The fitted X11 region can move without changing the surface-space letterbox.
+        if (cursorVisible && (previous == null || previous.regionX != next.regionX || previous.regionY != next.regionY
+                || previous.regionWidth != next.regionWidth || previous.regionHeight != next.regionHeight)) {
+            confineCursor(next);
+        }
+        ViewportChangeListener listener = viewportChangeListener;
+        if (listener != null && !next.sameViewBounds(previous)) listener.onViewportChanged(next);
     }
 
     public GLRenderer(XServerView xServerView, XServer xServer) {
@@ -1560,8 +1585,16 @@ public class GLRenderer implements GLSurfaceView.Renderer, WindowManager.OnWindo
         }
     }
 
+    private void confineCursor(ActiveViewportSnapshot snap) {
+        if (snap == null || !snap.autoFitActive || snap.regionWidth <= 0 || snap.regionHeight <= 0) return;
+        xServer.injectPointerMoveDeltaClamped(0, 0, snap.regionX, snap.regionY,
+            snap.regionX + snap.regionWidth - 1, snap.regionY + snap.regionHeight - 1);
+    }
+
     public void setCursorVisible(boolean cursorVisible) {
+        boolean showing = cursorVisible && !this.cursorVisible;
         this.cursorVisible = cursorVisible;
+        if (showing) confineCursor(activeViewportSnapshot);
         if (surfaceActive) xServerView.requestRender();
     }
 
