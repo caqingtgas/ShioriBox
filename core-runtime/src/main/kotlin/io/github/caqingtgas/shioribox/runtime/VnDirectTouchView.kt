@@ -665,6 +665,7 @@ internal class VnGestureState(private val density: Float) {
 
     val scrollStepPx = 28f * density
     private val slop = 12f * density
+    private val trackpadTapSlop = 4f * density
     private var config = TouchGestureConfig()
     var startX = 0f
         private set
@@ -708,6 +709,8 @@ internal class VnGestureState(private val density: Float) {
         dragging = false
         longPressed = false
         twoFingerScrollAccum = 0f
+        trackpadRemainderX = 0.0
+        trackpadRemainderY = 0.0
     }
 
     fun longPress(time: Long): Boolean {
@@ -747,7 +750,8 @@ internal class VnGestureState(private val density: Float) {
 
     fun move(x: Float, y: Float, inViewport: Boolean = true): Motion {
         if (maxPointers != 1 || !valid || longPressed) return Motion.NONE
-        if (hypot(x - startX, y - startY) > slop) moved = true
+        val moveSlop = if (config.precisionTrackpadMode) trackpadTapSlop else slop
+        if (hypot(x - startX, y - startY) > moveSlop) moved = true
         if (config.precisionTrackpadMode) {
             trackpadRemainderX += (x - lastX) * 1.25
             trackpadRemainderY += (y - lastY) * 1.25
@@ -757,10 +761,7 @@ internal class VnGestureState(private val density: Float) {
             deltaY = trackpadRemainderY.toInt()
             trackpadRemainderX -= deltaX
             trackpadRemainderY -= deltaY
-            if (deltaX == 0 && deltaY == 0) return Motion.NONE
-            // Even a one-pixel precision hover must not also click on finger-up.
-            moved = true
-            return Motion.TRACKPAD
+            return if (deltaX != 0 || deltaY != 0) Motion.TRACKPAD else Motion.NONE
         }
         if (!config.directTouchEnabled || !moved || !inViewport) return Motion.NONE
         if (!config.enableSliderDrag) return Motion.HOVER
@@ -771,11 +772,12 @@ internal class VnGestureState(private val density: Float) {
 
     fun up(x: Float, y: Float, time: Long, inViewport: Boolean): Finish {
         val duration = time - startTime
+        val tapSlop = if (config.precisionTrackpadMode) trackpadTapSlop else slop
         val result = when {
             dragging -> Finish.RELEASE_DRAG
             !valid || longPressed || moved -> Finish.NONE
             maxPointers == 2 && config.twoFingerTapRightClick && duration in 0..420L -> Finish.RIGHT
-            maxPointers != 1 || duration !in 0..450L || hypot(x - startX, y - startY) > slop -> Finish.NONE
+            maxPointers != 1 || duration !in 0..450L || hypot(x - startX, y - startY) > tapSlop -> Finish.NONE
             !config.precisionTrackpadMode && (!config.directTouchEnabled || !inViewport) -> Finish.NONE
             config.tapDebounceMs > 0 && lastTap?.let { time - it in 0 until config.tapDebounceMs } == true -> Finish.NONE
             else -> {

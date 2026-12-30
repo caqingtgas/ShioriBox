@@ -148,26 +148,53 @@ class VnDirectTouchViewTest {
         assertEquals(1, state.deltaX)
     }
 
-    @Test fun trackpadMotionNeverAlsoClicksWhileStationaryTapsAndTwoFingerWheelStillWork() {
+    @Test fun trackpadHoverSwipeSuppressesClickWhileJitteredTapStillClicks() {
         val pad = config.copy(precisionTrackpadMode = true, directTouchEnabled = false, longPressCtrlSkip = true)
+        // Intentional hover swipe past 4dp trackpad slop suppresses click and long press.
         down(settings = pad, inViewport = false)
-        assertEquals(Motion.TRACKPAD, state.move(100f, 99f, false))
-        assertEquals(-1, state.deltaY)
+        assertEquals(Motion.TRACKPAD, state.move(100f, 94f, false))
+        assertEquals(-7, state.deltaY)
         assertFalse(state.canLongPress)
-        assertEquals(Finish.NONE, up())
-        down(300, pad, inViewport = false)
-        assertEquals(Finish.LEFT, state.up(100f, 100f, 350, false))
-        down(400, pad)
+        assertEquals(Finish.NONE, state.up(100f, 94f, 80, false))
+
+        // Prior fractional remainder is cleared on down(); 1-2px capacitive finger jitter still clicks left.
+        down(250, pad, inViewport = false)
+        assertEquals(Motion.TRACKPAD, state.move(102f, 101f, false))
+        assertEquals(2, state.deltaX)
+        assertEquals(1, state.deltaY)
+        assertEquals(Finish.LEFT, state.up(102f, 101f, 300, false))
+
+        // Stationary tap, two-finger right click, and two-finger wheel scroll still work cleanly.
+        down(500, pad, inViewport = false)
+        assertEquals(Finish.LEFT, state.up(100f, 100f, 540, false))
+        down(700, pad)
         state.pointerDown(2, 120f, 200f)
-        assertEquals(Finish.RIGHT, up(480))
-        down(600, pad)
+        assertEquals(Finish.RIGHT, up(780))
+        down(900, pad)
         state.pointerDown(2, 120f, 200f)
         val wheel = mutableListOf<Button>()
         state.scroll(120f, 172f, wheel::add)
         state.scroll(120f, 200f, wheel::add)
         assertEquals(listOf(Button.BUTTON_SCROLL_UP, Button.BUTTON_SCROLL_DOWN), wheel)
         assertEquals(Motion.NONE, state.move(101f, 100f))
-        assertEquals(Finish.NONE, up(700))
+        assertEquals(Finish.NONE, up(1000))
+    }
+
+    @Test fun trackpadRemainderClearsBetweenTapsAndDirectFastFlickPastSlopDoesNotClick() {
+        val pad = config.copy(precisionTrackpadMode = true, directTouchEnabled = false, tapDebounceMs = 0)
+        // Leave a 0.8125px remainder at the end of a swipe.
+        down(0, pad)
+        assertEquals(Motion.TRACKPAD, state.move(106.25f, 100f))
+        assertEquals(Finish.NONE, state.up(106.25f, 100f, 40, true))
+
+        // Next tap starts with zero remainder: 0.5px micro-jitter emits no delta and cleanly clicks left.
+        down(100, pad)
+        assertEquals(Motion.NONE, state.move(100.5f, 100f))
+        assertEquals(Finish.LEFT, state.up(100.5f, 100f, 130, true))
+
+        // Fast DOWN->UP flick exceeding 4dp without intermediate MOVE never synthesizes a left click.
+        down(200, pad)
+        assertEquals(Finish.NONE, state.up(105f, 100f, 230, true))
     }
 
     @Test fun asciiAllPrintableCharactersAndEditingKeysMapToX11() {
