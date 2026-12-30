@@ -373,6 +373,7 @@ fun ShioriAppRoot(
                             onThemeModeChange = viewModel::setThemeMode,
                             onGestureConfigChange = viewModel::setGestureConfig,
                             onShowCapsuleChange = viewModel::setShowCapsuleOnLaunch,
+                            onShowSideQuickBarsChange = viewModel::setShowSideQuickBars,
                             onVerboseDiagnosticsChange = viewModel::setVerboseDiagnostics,
                             onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdates,
                             onExportDiagnosticBundle = { viewModel.exportDiagnosticBundle(effectiveDiagnosticTarget) },

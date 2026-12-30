@@ -1420,6 +1420,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setThemeMode(mode: ThemeMode) = preferences.updateThemeMode(mode)
     fun setGestureConfig(config: TouchGestureConfig) = preferences.updateGestureConfig(config)
     fun setShowCapsuleOnLaunch(show: Boolean) = preferences.updateShowCapsuleOnLaunch(show)
+    fun setShowSideQuickBars(show: Boolean) = preferences.updateShowSideQuickBars(show)
     fun setVerboseDiagnostics(enabled: Boolean) = preferences.updateVerboseDiagnostics(enabled)
     fun setAutoCheckUpdates(enabled: Boolean) = preferences.updateAutoCheckUpdates(enabled)
 

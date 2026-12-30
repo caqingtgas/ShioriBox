@@ -110,6 +110,7 @@ fun SettingsScreen(
     onThemeModeChange: (ThemeMode) -> Unit,
     onGestureConfigChange: (TouchGestureConfig) -> Unit,
     onShowCapsuleChange: (Boolean) -> Unit,
+    onShowSideQuickBarsChange: (Boolean) -> Unit = {},
     onVerboseDiagnosticsChange: (Boolean) -> Unit,
     onAutoCheckUpdatesChange: (Boolean) -> Unit = {},
     onExportDiagnosticBundle: () -> Unit,
@@ -333,6 +334,12 @@ fun SettingsScreen(
                         subtitle = "默认贴边显示，可随时收起为「栞」书签按钮",
                         checked = settings.showCapsuleOnLaunch,
                         onCheckedChange = onShowCapsuleChange,
+                    )
+                    SettingSwitchRow(
+                        title = "游玩左右快捷栏",
+                        subtitle = "4:3 黑边内零遮挡排布高频键，16:9 满屏时可随时隐藏",
+                        checked = settings.showSideQuickBars,
+                        onCheckedChange = onShowSideQuickBarsChange,
                     )
                 }
             }
