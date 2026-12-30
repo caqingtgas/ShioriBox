@@ -7,14 +7,14 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-E5A96D.svg?style=flat-square" alt="License: MIT" /></a>
-  <a href="https://github.com/caqingtgas/ShioriBox/releases/latest"><img src="https://img.shields.io/badge/Release-v0.4.3-5B8DEF.svg?style=flat-square" alt="Release: v0.4.3" /></a>
+  <a href="https://github.com/caqingtgas/ShioriBox/releases/latest"><img src="https://img.shields.io/badge/Release-v0.4.4-5B8DEF.svg?style=flat-square" alt="Release: v0.4.4" /></a>
   <img src="https://img.shields.io/badge/Android-8.0%2B%20(arm64--v8a)-3DDC84.svg?style=flat-square" alt="Android 8.0+ arm64-v8a" />
   <img src="https://img.shields.io/badge/Kotlin-2.1%20%2B%20Jetpack%20Compose-7F52FF.svg?style=flat-square" alt="Kotlin + Jetpack Compose" />
 </p>
 
-> **当前版本：`v0.4.3`（`versionCode = 28` · `v0.4.x` 四项底层修复与提速版）**  
+> **当前版本：`v0.4.4`（`versionCode = 29` · 全覆盖视觉小说触控与键鼠操控体系版）**  
 > 统一正式签名包名 **`io.github.caqingtgas.shioribox`**，可直接从 [GitHub Releases 最新版](https://github.com/caqingtgas/ShioriBox/releases/latest) 安装或由 `v0.3.x` / `v0.4.x` 应用内一键原地覆盖升级。  
-> **四层验真实态**：1）**离线检查、隔离实调与真图门禁（已通过）**：三模块全量单元测试 **574/574 PASS**（含 `RuntimeNoticesConsistencyTest` 锁死 19 项固定源四源一致、`WebGameTest`、`V041HotfixUiTest` 与 `LauncherBackfillTest`）及 Room/临时文件系统隔离实调通过、**23/23**（`v0.4.0` 19 张深浅双主题多视口 + `v0.4.1` 新增 4 张手机 360dp / 平板 800dp 弹窗、抽屉与状态上报）真实 Compose 渲染截图经目视签收、全部 9/9 自有 ARM64 `.so` 满足 Android 16 16 KiB 页对齐与双侧非空 `GNU_RELRO` 隔离、全 DEX 零 API 34 `Path.of`、零 `BROWSABLE` 深链、全公仓脱敏零泄露、`apksigner verify` v2+v3 与官方证书指纹锁核验通过，并完成跨模型独立 `1+1` 复核 `PASS`；2）**连接健康（已通过）**：GitHub Releases `v0.4.3` 4 件套与最新清单共 5/5 外网 `HTTP 200` 及发布清单 ECDSA P-256 独立验签通过；3）**真机自然体验（待验）**：物理骁龙手机升级 `v0.4.3` 实机补证（SystemNNN `WineD3D` 无斜纹花屏与存量回填、同目录辅助工具五链跟随、新导入经典作品 `ARM64EC_FEX` 默认提速与双向存量前缀保护、高速空间六态诊断标签及 `v0.4.0`–`v0.4.2` 待验链路）与正常日用实体安卓平板自然体验均标为**待用户升级 `v0.4.3` 实机补证**。详见 [路线图与里程碑](docs/路线图与里程碑.md)、[意图与产品蓝图](docs/意图与产品蓝图.md) 与 [ADR-003](docs/ADR-003-现代隔离架构与双轨运行重构.md)。
+> **四层验真实态**：1）**离线检查、隔离实调与真图门禁（已通过）**：三模块全量单元测试 **625/625 PASS**（含 `RuntimeNoticesConsistencyTest`、`WebGameTest`、`X11QueryKeymapTest`、`GameLibraryV5Test` 与 `WebVnInputDispatcherTest`）、X11 线上字节 / Room `v4 → v5` 真表迁移 / Chromium 106 段 JS 隔离实调通过、新增 9 张操控与设置真图（累计 **32/32** 多视口真实 Compose 渲染截图经目视签收）、全部 9/9 自有 ARM64 `.so` 满足 Android 16 16 KiB 页对齐与双侧非空 `GNU_RELRO` 隔离、全 DEX 零 API 34 `Path.of`、零 `BROWSABLE` 深链、全公仓脱敏零泄露、`apksigner verify` v2+v3 与官方证书指纹锁核验通过，并完成跨模型独立 `1+1` 复核 `PASS`；2）**连接健康（已通过）**：GitHub Releases `v0.4.4` 4 件套与最新清单共 5/5 外网 `HTTP 200` 及发布清单 ECDSA P-256 独立验签通过；3）**真机自然体验（待验）**：物理骁龙手机与实体安卓平板升级 `v0.4.4` 后的全覆盖操控体验（X11 轮询快进与 Alt 组合键、触控板四边悬停、5 模式快进单作品记忆与防卡键、左右黑边拇指快捷栏与底置 PC 功能小键盘及 `v0.4.0`–`v0.4.3` 待验链路）均标为**待用户升级 `v0.4.4` 实机补证**。详见 [路线图与里程碑](docs/路线图与里程碑.md)、[意图与产品蓝图](docs/意图与产品蓝图.md) 与 [ADR-003](docs/ADR-003-现代隔离架构与双轨运行重构.md)。
 
 ---
 
@@ -40,12 +40,12 @@
    - 升级 16 KiB 对齐修复版 `wrapper-gamenative-20261212` 与 `adrenotools-turnip26.0.0_R8`，正式打通受支持 Adreno 6xx/7xx 的 **Turnip HAL 智能路由**（不兼容芯片自动安全回退系统驱动）；
    - 落地 DRI3 `modifier 1255` 整帧 AHB **硬件零拷贝直绑 EGLImage**（锁外同步、分离 `Complete`/`Idle` 回执、局部更新或异常无感降级双缓冲），并修复 ALSA 短写补交、X11 `ButtonRelease` 掩码与有序 UTF-8 中文软键盘提交。
 5. **零丢档高速空间三向比对 + 7 落点跨设备存档 + 安全双轨更新与 D7 诊断**
-   - 针对 Android 16 外部存储 FUSE 延迟提供单游戏目录级**内部高速空间（`F:`）**，独立控制清单 + **SHA-256 共同基线三向比对** + 目录级会话占用锁，双端同时改动保留双份弹窗二选一、受损副本支持 SAF 救急导出；Room `v4` 显式记录配置来源列（`AUTO`/`MANUAL`）永不覆写玩家手调；
+   - 针对 Android 16 外部存储 FUSE 延迟提供单游戏目录级**内部高速空间（`F:`）**，独立控制清单 + **SHA-256 共同基线三向比对** + 目录级会话占用锁，双端同时改动保留双份弹窗二选一、受损副本支持 SAF 救急导出；Room `v5` 显式记录配置来源列（`AUTO`/`MANUAL`）与单作品快进模式偏好，永不覆写玩家手调；
    - 自动扫描 7 类存档落点（含 Unity `AppData/LocalLow` 与轻运行舱 `WEBVIEW_DATA`），一键打包带 SHA-256 清单与防程序覆写的 `.vnsave.zip`；
    - 应用内更新强制校验发布清单 ECDSA P-256 签名与安装包指纹后唤起系统原生安装器（不做 Shizuku）；云端纯声明式热更落地公开受信任主机白名单、规则级版本上限、新本体自动退场与 2 次崩溃熔断；正式包严守三零默认与设置页常驻显式配对诊断。
 6. **「藏书阁」双端一等美学与零误触手感**
    - 完整 Material 3 Design System（深浅双主题消冷启黑闪），360dp 手机竖屏双列不坍塌 `16:10` 横版画框（退游自动留存首帧封面 + 程序化古纸装帧卡 + 搜索排序），平板横屏常驻主从分栏（内容区 `max 760dp`）与竖屏侧滑抽屉，详情/设置/底座践行「前景说人话、排障折一层、专业折二层」渐进披露；
-   - 全屏游玩页默认 Direct Touch（75ms 按压 + 低帧防连跳 + 直触滑块拖拽）、修正双指上滑自然回看、默认关闭屏幕长按静默快进并收进贴边半透明「栞」悬浮栏，拦截系统侧滑误返并增设退出二次确认，透传外接键鼠与触控笔。
+   - 全屏游玩页默认 Direct Touch（75ms 按压 + 低帧防连跳 + 直触滑块拖拽 + 触控板 `4dp` 轻点与四边悬停精准钳制）、修正双指上滑自然回看、默认关闭屏幕长按静默快进；双轨统一提供升级版贴边「栞」悬浮条（5 模式自由绑定快进单作品记忆 + 100% 防卡键释放）、可选「左右黑边拇指快捷栏」（4:3 黑边居中零遮挡 / 16:9 通透贴边）与底置折叠「PC 功能小键盘」（`F1–F12`、可锁修饰键与 5 项鼠标补充键），拦截系统侧滑误返并增设退出二次确认，透传外接键鼠与触控笔。
 
 ---
 
@@ -53,10 +53,10 @@
 
 ```mermaid
 flowchart TB
-    subgraph App[":app · Kotlin + Jetpack Compose + Material 3 + Room v4"]
+    subgraph App[":app · Kotlin + Jetpack Compose + Material 3 + Room v5"]
         Bookshelf["藏书阁双端界面（360dp 双列手机 / 平板主从分栏 / 16:10 封面）"]
         Detail["三层渐进披露详情 · 7 落点跨设备存档 · 双端冲突二选一"]
-        GameUI["双轨全屏游玩页（Wine / WebView）· 贴边「栞」栏 · 诊断卡"]
+        GameUI["双轨全屏游玩页（Wine / WebView）· 栞栏/黑边快捷栏/PC小键盘"]
     end
 
     subgraph CoreVN[":core-vn · 纯 JVM 智能核心（零 Android 依赖）"]
@@ -85,7 +85,7 @@ flowchart TB
 
 ## 快速使用（玩家指南）
 
-1. **安装正式签名本体 APK**：从 [GitHub Releases 最新版](https://github.com/caqingtgas/ShioriBox/releases/latest) 下载并安装正式签名包（当前最新为 **`ShioriBox-v0.4.3-arm64-release.apk`**，包名 `io.github.caqingtgas.shioribox`，`arm64-v8a`，约 14.6 MiB）。`v0.3.x` / `v0.4.x` 正式版用户可直接原地覆盖升级或通过应用内「检查更新」一键升级，书架记录与配对设置完整保留。
+1. **安装正式签名本体 APK**：从 [GitHub Releases 最新版](https://github.com/caqingtgas/ShioriBox/releases/latest) 下载并安装正式签名包（当前最新为 **`ShioriBox-v0.4.4-arm64-release.apk`**，包名 `io.github.caqingtgas.shioribox`，`arm64-v8a`，约 14.6 MiB）。`v0.3.x` / `v0.4.x` 正式版用户可直接原地覆盖升级或通过应用内「检查更新」一键升级，书架记录与配对设置完整保留。
 2. **安装一次「AVG 黄金底座」**：首次打开进入「底座」页，选择：
    - **一键在线拉取** 100% 锁定固定源的纯开源底座组件（主力引擎先行、备用引擎按需补装，自动校验 64 位 SHA-256），或
    - **导入离线包**（由 `./scripts/fetch-runtime-pack.sh` 生成的净空微软字体 `.shioripack v3` 或单个组件归档）。

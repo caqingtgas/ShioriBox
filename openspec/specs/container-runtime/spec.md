@@ -198,3 +198,19 @@
 #### Scenario: 高速副本运行期间拒绝并发释放并在中断后恢复脏标记
 - **WHEN** 某作品正在 `FAST_INTERNAL(F:)` 运行或执行退游回写，此时触发释放内部高速空间；或进程在运行期异常被杀后重启
 - **THEN** 运行/回写期内释放请求被安全拒绝不删文件；异常重启后依据独立控制清单的 `sessionDirty` 自动进入安全恢复与增量回写流程，绝不静默丢档
+
+### Requirement: X11 键盘位图查询、标准 Alt 键符、活动窗口边缘钳制与虚拟输入防卡键
+嵌入式 XServer 与 `:core-runtime` 输入层 MUST 完整支撑视觉小说按住快进、组合快捷键与四边悬停呼出菜单：
+1. `XClientRequestHandler` 处理 `QUERY_KEYMAP` 时 MUST 持有 `INPUT_DEVICE` 锁并返回真实 32 字节按键状态位图（禁止返回全零），`Keyboard.java` MUST 映射标准左/右 `Alt` 键符（`65513` / `65514`）；
+2. `XServer` MUST 将指针精准钳制在活动游戏窗口四边范围以内，`VnDirectTouchView` 触控板模式 MUST 采用 `4dp` 轻点阈值并在 `down()` 时清零位移余量，确保悬停划动零误触且可抵达画布四边；
+3. `GLRenderer` MUST 实时发布 surface 空间 `ViewportBounds`；`VnVirtualInputState` MUST 驱动 5 模式快进（`CTRL`/`SHIFT`/`TAB` 按住、`ENTER` 连发、`RAPID_TAP` 画面连点）、26 枚 `VirtualPcKey`（含可锁修饰键）与 5 项 `VirtualMouseAction`，并在失焦、暂停、弹出对话框或退游时 100% 自动释放全部按住态。
+
+> 验真状态：X11 线上字节回归（`X11QueryKeymapTest`）、边界钳制（`PointerBoundsTest`）、视窗发布（`ViewportBoundsTest`）与虚拟输入防卡键单测（`VnVirtualInputStateTest` / `VnDirectTouchViewTest`）已全部通过；手机与实体平板实机操控体验待用户升级 `v0.4.4` 实机补证。
+
+#### Scenario: 轮询 `QUERY_KEYMAP` 识别按住快进与左右 Alt 标准键符
+- **WHEN** 玩家通过悬浮栏或 PC 小键盘按住 `Ctrl`/`Shift`/`Tab`/`Alt` 时，Wine 客户端向 XServer 发送 `QUERY_KEYMAP` 请求
+- **THEN** XServer 在持有 `INPUT_DEVICE` 锁下返回包含对应 keycode 置位的真实 32 字节位图，左右 `Alt` 准确对应 `65513`/`65514`，释放或失焦后对应位立即清零
+
+#### Scenario: 触控板悬停精准抵达活动窗口四边且 4dp 轻点稳定发左键
+- **WHEN** 玩家在触控板模式下单指划向 4:3 活动窗口顶部或底部边缘，或在 4dp 容差内短促轻点
+- **THEN** 光标严格钳制于活动窗口四边边界内而不丢失在黑边外、划动悬停不误发左键点击，`down()` 清零历史残余位移后短促轻点稳定触发左键点击

@@ -39,3 +39,16 @@
 #### Scenario: 导出并恢复轻运行舱作品的 `.vnsave.zip` 存档
 - **WHEN** 玩家在轻运行舱保存进度后触发「导出存档」，随后在另一设备导入该 `.vnsave.zip`
 - **THEN** 存档包包含 `WEBVIEW_DATA` 根类型条目与 SHA-256 清单，导入后自动先备份旧进度并完整恢复至目标设备的 `web_saves/<workKey>/` 与 WebView 存储
+
+### Requirement: 原生 WebView 轻运行舱双轨一致键盘、鼠标与 5 模式快进派发
+`WebVnGameActivity` 与 `WebVnInputDispatcher` MUST 与 Windows 兼容层保持一致的视觉小说操控体验：统一支持全部 5 种 `FastForwardMode`（`CTRL`/`SHIFT`/`TAB` 按住、`ENTER` 连发、`RAPID_TAP` 画面连点，并按单作品持久化至 Room `v5`）、26 枚 `VirtualPcKey`（含可锁 `Ctrl`/`Shift`/`Alt` 修饰键与 `F1–F12`）及 5 项 `VirtualMouseAction` 鼠标补充动作；在失焦、切后台、弹窗或退出时 MUST 100% 自动释放按住态与连发任务防止卡键；轻运行舱共享升级版贴边「栞」悬浮条、可选左右黑边拇指快捷栏（自动隐去仅限桌面指针的「悬停」按钮）与底置折叠 PC 功能小键盘。
+
+> 验真状态：已通过 `WebVnInputDispatcherTest` 单元回归、Chromium 106 段 JS 隔离实调与 `V044ControlsScreenshotTest` 视口检验；物理手机与实体平板实机操控体验待用户升级 `v0.4.4` 实机补证。
+
+#### Scenario: 轻运行舱按作品偏好执行 5 模式快进并在失焦时自动释放防卡键
+- **WHEN** 玩家在原生 WebView 轻运行舱中开启 `Ctrl 按住` 或 `Enter 连发` 快进，随后切出应用或打开系统对话框
+- **THEN** `WebVnInputDispatcher` 按所选模式向页面派发对应 `KeyboardEvent` 或点击事件，失焦/暂停时立即派发释放事件并停止连发计时器，不遗留卡键
+
+#### Scenario: 轻运行舱界面自动隐藏「悬停」键并完整提供黑边快捷栏与 PC 功能小键盘
+- **WHEN** 玩家在原生 WebView 轻运行舱展开「栞」悬浮条、开启左右黑边快捷栏或展开 PC 功能小键盘
+- **THEN** 悬浮条与黑边快捷栏自动隐去 Windows 专属「悬停」键，其余 `Esc`/`右键`/`功能键`/`快进`/`回看` 及 26 PC 键与 5 鼠标动作均正常派发至网页视觉小说引擎
