@@ -133,22 +133,54 @@ class HotfixRulesTest {
 
         assertTrue(HotfixRulesVerifier.verifySignature(rawBytes, sigB64))
 
-        // Preserve the historical signature and version-range fixture without allowing it on the new baseline.
         assertEquals(2026122602L, HotfixRulesConstants.BUILTIN_RULES_VERSION)
-        for (version in listOf(21, 24, 25)) {
-            assertTrue(HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, version) is RulesVerifyResult.Rejected)
+        for (version in listOf(21, 24, 25, 28, 29)) {
+            assertTrue(HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, version) is RulesVerifyResult.Valid)
         }
-        val historical = HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, 24, builtinBaselineVersion = 2026122501L)
-        assertTrue(historical is RulesVerifyResult.Valid)
-        val parsed = (historical as RulesVerifyResult.Valid).bundle
-        assertEquals(2026122601L, parsed.rulesVersion)
+        assertTrue(HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, 30) is RulesVerifyResult.Rejected)
+
+        val validV044 = HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, 29)
+        assertTrue(validV044 is RulesVerifyResult.Valid)
+        val parsed = (validV044 as RulesVerifyResult.Valid).bundle
+        assertEquals(2026123101L, parsed.rulesVersion)
         assertEquals(HotfixRulesConstants.SUPPORTED_SCHEMA_VERSION, parsed.schemaVersion)
         assertEquals(21, parsed.minAppVersionCode)
-        assertEquals(24, parsed.maxAppVersionCode)
+        assertEquals(29, parsed.maxAppVersionCode)
         assertTrue(parsed.presetRules.isEmpty())
-        assertTrue(parsed.launchEnvPolicies.isEmpty())
-        assertTrue(HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, 25, builtinBaselineVersion = 2026122501L)
-            is RulesVerifyResult.Rejected)
+        assertEquals(1, parsed.launchEnvPolicies.size)
+        val policy = parsed.launchEnvPolicies.single()
+        assertEquals("adreno8xx-systemnnn-wined3d-no3d", policy.policyId)
+        assertEquals(listOf(RendererBackend.WINED3D), policy.renderers)
+        assertEquals(true, policy.useArm64Ec)
+        assertEquals(listOf("systemnnn"), policy.engineIds)
+        assertEquals(listOf(AdrenoGeneration.ADRENO_8XX), policy.gpuGenerations)
+        assertEquals(listOf(PeArchitecture.X86_32), policy.peArchitectures)
+        assertEquals(29, policy.minAppVersionCode)
+        assertEquals(29, policy.maxAppVersionCode)
+        assertEquals(
+            "csmt=0x3,strict_shader_math=0x1,VideoMemorySize=2048,VideoPciVendorID=0x10de,VideoPciDeviceID=0x06c0,renderer=no3d",
+            policy.setEnv["WINE_D3D_CONFIG"],
+        )
+        assertTrue(policy.unsetEnv.isEmpty())
+
+        // Rule-level app version filtering keeps v0.4.3 (28) untouched while activating on v0.4.4 (29).
+        val dirV043 = java.nio.file.Files.createTempDirectory("shioribox-rules-28").toFile()
+        val dirV044 = java.nio.file.Files.createTempDirectory("shioribox-rules-29").toFile()
+        try {
+            val applied28 = HotfixRulesStore(dirV043, appVersionCode = 28).applyVerifiedBundle(rawBytes, sigB64)
+            assertTrue(applied28 is RulesVerifyResult.Valid)
+            assertTrue((applied28 as RulesVerifyResult.Valid).bundle.launchEnvPolicies.isEmpty())
+            val applied29 = HotfixRulesStore(dirV044, appVersionCode = 29).applyVerifiedBundle(rawBytes, sigB64)
+            assertTrue(applied29 is RulesVerifyResult.Valid)
+            assertEquals(listOf("adreno8xx-systemnnn-wined3d-no3d"), (applied29 as RulesVerifyResult.Valid).bundle.launchEnvPolicies.map { it.policyId })
+        } finally {
+            dirV043.deleteRecursively()
+            dirV044.deleteRecursively()
+        }
+
+        // Preserve v0.3.3 (24) compatibility against the legacy builtin baseline as well.
+        val historical = HotfixRulesVerifier.parseAndValidate(rawBytes, sigB64, 24, builtinBaselineVersion = 2026122501L)
+        assertTrue(historical is RulesVerifyResult.Valid)
 
         val systemNnnD3d9Preset = AdrenoPresetRouter.recommendPreset(
             engine = EngineMatch("systemnnn", "SystemNNN", 80, emptyList(), GameLocale.JA_JP, RendererBackend.CNC_DDRAW),
@@ -708,17 +740,24 @@ class HotfixRulesTest {
 
     @Test
     fun belowBaselineLegacyAndIncompletePairCannotBecomeActive() {
+        val pair = generateP256KeyPair()
+        val pubB64 = spkiBase64(pair)
         val dir = temp.toFile()
-        val fixture = locateRepositoryRulesV1Dir()
-        File(fixture, "rules-bundle.json").copyTo(File(dir, "active_rules.json"))
-        File(fixture, "rules-bundle.json.sig").copyTo(File(dir, "active_rules.json.sig"))
-        val retired = HotfixRulesStore(dir, 25).loadState()
+        val belowBaselineVersion = HotfixRulesConstants.BUILTIN_RULES_VERSION - 1
+        val belowBaselineRaw = json.encodeToString(
+            HotfixRulesBundle.serializer(),
+            sampleValidBundle(rulesVersion = belowBaselineVersion, minAppVersionCode = 21, maxAppVersionCode = 24),
+        ).toByteArray(Charsets.UTF_8)
+        val belowBaselineSig = signP256Base64(belowBaselineRaw, pair)
+        File(dir, "active_rules.json").writeBytes(belowBaselineRaw)
+        File(dir, "active_rules.json.sig").writeText(belowBaselineSig)
+        val retired = HotfixRulesStore(dir, 25, pubB64).loadState()
         assertNull(retired.activeBundle)
-        assertEquals(2026122601L, retired.retiredThroughVersion)
+        assertEquals(belowBaselineVersion, retired.retiredThroughVersion)
         assertEquals(listOf("rules_state.json"), dir.list()!!.toList())
         val incomplete = File(dir, "partial").apply { mkdirs() }
-        File(fixture, "rules-bundle.json").copyTo(File(incomplete, "active_rules.json"))
-        val missing = HotfixRulesStore(incomplete, 25).loadState()
+        File(incomplete, "active_rules.json").writeBytes(belowBaselineRaw)
+        val missing = HotfixRulesStore(incomplete, 25, pubB64).loadState()
         assertNull(missing.activeBundle)
         assertNotNull(missing.lastErrorZh)
     }

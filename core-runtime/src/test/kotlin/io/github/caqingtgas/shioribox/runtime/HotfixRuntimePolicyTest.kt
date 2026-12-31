@@ -3,6 +3,7 @@ package io.github.caqingtgas.shioribox.runtime
 import io.github.caqingtgas.shioribox.core.manifest.Sha256Verifier
 import io.github.caqingtgas.shioribox.core.model.AdrenoGeneration
 import io.github.caqingtgas.shioribox.core.model.GameLocale
+import io.github.caqingtgas.shioribox.core.model.PeArchitecture
 import io.github.caqingtgas.shioribox.core.model.RendererBackend
 import io.github.caqingtgas.shioribox.core.model.TranslatorPreset
 import io.github.caqingtgas.shioribox.core.model.VulkanDriverMode
@@ -598,30 +599,38 @@ class HotfixRuntimePolicyTest {
         val rawBytes = File(located, "rules-bundle.json").readBytes()
         val sigB64 = File(located, "rules-bundle.json.sig").readText(Charsets.UTF_8)
 
-        val result = HotfixRulesVerifier.parseAndValidate(
+        val resultV033 = HotfixRulesVerifier.parseAndValidate(
             rawJsonBytes = rawBytes,
             signatureBase64 = sigB64,
             appVersionCode = 24,
             builtinBaselineVersion = 2026122501L,
         )
-        assertTrue("Expected repository rules-bundle.json to validate for v0.3.3 (24), got $result", result is RulesVerifyResult.Valid)
-        val retiredInV04 = HotfixRulesVerifier.parseAndValidate(
+        assertTrue("Expected repository rules-bundle.json to validate for v0.3.3 (24), got $resultV033", resultV033 is RulesVerifyResult.Valid)
+        val resultV044 = HotfixRulesVerifier.parseAndValidate(
             rawJsonBytes = rawBytes,
             signatureBase64 = sigB64,
-            appVersionCode = 25,
+            appVersionCode = 29,
         )
-        assertTrue("Expected v0.4.0 baseline to reject retired #2026122601 bundle, got $retiredInV04", retiredInV04 is RulesVerifyResult.Rejected)
-        val bundle = (result as RulesVerifyResult.Valid).bundle
-        assertTrue("Expected #2026122601 to retire legacy launchEnvPolicies", bundle.launchEnvPolicies.isEmpty())
+        assertTrue("Expected repository rules-bundle.json to validate for v0.4.4 (29), got $resultV044", resultV044 is RulesVerifyResult.Valid)
+        val rejectedInV045 = HotfixRulesVerifier.parseAndValidate(
+            rawJsonBytes = rawBytes,
+            signatureBase64 = sigB64,
+            appVersionCode = 30,
+        )
+        assertTrue("Expected v0.4.5+ (30) to reject #2026123101 bundle, got $rejectedInV045", rejectedInV045 is RulesVerifyResult.Rejected)
+        val bundle = (resultV044 as RulesVerifyResult.Valid).bundle
+        assertEquals(listOf("adreno8xx-systemnnn-wined3d-no3d"), bundle.launchEnvPolicies.map { it.policyId })
 
         fun baseEnv(): MutableMap<String, String> = linkedMapOf(
             "WRAPPER_DISABLE_PLACED" to "0",
             "WRAPPER_LOG_LEVEL" to "info,error",
             "WRAPPER_EXTENSION_BLACKLIST" to "VK_EXT_swapchain_maintenance1;VK_KHR_present_id",
             "WRAPPER_RESOURCE_TYPE" to "auto",
+            "WINE_D3D_CONFIG" to LaunchEnvironmentBuilder.WINED3D_GL_CONFIG,
         )
 
-        // 1. Live repository rules must no longer inject WRAPPER_VMEM_MAX_SIZE or DXVK_CONFIG on any backend.
+        // 1. Live repository rules must no longer inject WRAPPER_VMEM_MAX_SIZE or DXVK_CONFIG on any backend,
+        //    and must keep Turnip and non-matching engines untouched.
         for (renderer in listOf(
             RendererBackend.DXVK_MODERN,
             RendererBackend.DXVK_SAREK,
@@ -637,11 +646,69 @@ class HotfixRuntimePolicyTest {
                     engineId = "ai6win",
                     gpuGeneration = AdrenoGeneration.ADRENO_7XX_TURNIP,
                     policies = bundle.launchEnvPolicies,
+                    peArchitecture = PeArchitecture.X86_32,
+                    appVersionCode = 29,
                 )
                 assertTrue("Expected no policy for $renderer / arm64ec=$useArm64Ec", applied.isEmpty())
                 assertFalse("WRAPPER_VMEM_MAX_SIZE" in env)
                 assertFalse("DXVK_CONFIG" in env)
+                assertEquals(LaunchEnvironmentBuilder.WINED3D_GL_CONFIG, env["WINE_D3D_CONFIG"])
             }
+        }
+
+        // 1b. Live #2026123101 policy activates strictly on v0.4.4 (29) + Adreno 8xx + SystemNNN + X86_32 + ARM64EC + WINED3D.
+        val adreno8xxEnv = baseEnv()
+        val adreno8xxApplied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
+            env = adreno8xxEnv,
+            renderer = RendererBackend.WINED3D,
+            useArm64Ec = true,
+            engineId = "systemnnn",
+            gpuGeneration = AdrenoGeneration.ADRENO_8XX,
+            policies = bundle.launchEnvPolicies,
+            peArchitecture = PeArchitecture.X86_32,
+            appVersionCode = 29,
+        )
+        assertEquals(listOf("adreno8xx-systemnnn-wined3d-no3d"), adreno8xxApplied)
+        assertEquals(
+            "csmt=0x3,strict_shader_math=0x1,VideoMemorySize=2048,VideoPciVendorID=0x10de,VideoPciDeviceID=0x06c0,renderer=no3d",
+            adreno8xxEnv["WINE_D3D_CONFIG"],
+        )
+        assertEquals("0", adreno8xxEnv["WRAPPER_DISABLE_PLACED"])
+        assertEquals("info,error", adreno8xxEnv["WRAPPER_LOG_LEVEL"])
+
+        // 1c. Negative scope guards: Turnip, WOW64, X86_64, CNC_DDRAW, DXVK, other engines, and non-29 versions stay untouched.
+        data class ScopeCase(
+            val renderer: RendererBackend = RendererBackend.WINED3D,
+            val useArm64Ec: Boolean = true,
+            val engineId: String = "systemnnn",
+            val gpu: AdrenoGeneration = AdrenoGeneration.ADRENO_8XX,
+            val arch: PeArchitecture = PeArchitecture.X86_32,
+            val versionCode: Int? = 29,
+        )
+        for (case in listOf(
+            ScopeCase(gpu = AdrenoGeneration.ADRENO_7XX_TURNIP),
+            ScopeCase(useArm64Ec = false),
+            ScopeCase(engineId = "ai6win"),
+            ScopeCase(renderer = RendererBackend.CNC_DDRAW),
+            ScopeCase(renderer = RendererBackend.DXVK_SAREK),
+            ScopeCase(arch = PeArchitecture.X86_64),
+            ScopeCase(versionCode = 28),
+            ScopeCase(versionCode = 30),
+            ScopeCase(versionCode = null),
+        )) {
+            val env = baseEnv()
+            val applied = ShioriLaunchOrchestrator.applyHotfixLaunchEnvPolicies(
+                env = env,
+                renderer = case.renderer,
+                useArm64Ec = case.useArm64Ec,
+                engineId = case.engineId,
+                gpuGeneration = case.gpu,
+                policies = bundle.launchEnvPolicies,
+                peArchitecture = case.arch,
+                appVersionCode = case.versionCode,
+            )
+            assertTrue("Expected no policy for $case, got $applied", applied.isEmpty())
+            assertEquals(LaunchEnvironmentBuilder.WINED3D_GL_CONFIG, env["WINE_D3D_CONFIG"])
         }
 
         // 2. Keep coverage for explicit hotfix launchEnvPolicies matching and protected-key isolation.

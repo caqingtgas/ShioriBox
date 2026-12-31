@@ -1,16 +1,39 @@
 {
   "schemaVersion": 1,
-  "rulesVersion": 2026122601,
+  "rulesVersion": 2026123101,
   "minAppVersionCode": 21,
-  "maxAppVersionCode": 24,
-  "publishedAtUtc": "2026-12-26T12:10:00Z",
-  "notesZh": "v0.3.x 紧急止血热更：撤下跨版本反噬的 32 位 DXVK 显存/纹理/呈现环境覆盖与已内置的 SystemNNN 预设，仅保留 DXVK 显存分配失败诊断规则。",
+  "maxAppVersionCode": 29,
+  "publishedAtUtc": "2026-12-31T16:30:00Z",
+  "notesZh": "面向 Adreno 8xx 原生 Vulkan 下的 32 位 SystemNNN 2D 作品定向启用 WineD3D no3d 渲染路径（仅限 v0.4.4），并继续保留 DXVK 显存分配失败诊断规则。",
   "runtimeCatalogOverrides": [],
   "engineFingerprints": [],
   "chromiumEngineIds": [],
   "packerSectionNames": [],
   "presetRules": [],
-  "launchEnvPolicies": [],
+  "launchEnvPolicies": [
+    {
+      "policyId": "adreno8xx-systemnnn-wined3d-no3d",
+      "renderers": [
+        "WINED3D"
+      ],
+      "useArm64Ec": true,
+      "engineIds": [
+        "systemnnn"
+      ],
+      "gpuGenerations": [
+        "ADRENO_8XX"
+      ],
+      "peArchitectures": [
+        "X86_32"
+      ],
+      "minAppVersionCode": 29,
+      "maxAppVersionCode": 29,
+      "setEnv": {
+        "WINE_D3D_CONFIG": "csmt=0x3,strict_shader_math=0x1,VideoMemorySize=2048,VideoPciVendorID=0x10de,VideoPciDeviceID=0x06c0,renderer=no3d"
+      },
+      "unsetEnv": []
+    }
+  ],
   "cncDdrawDefaults": {},
   "cncDdrawSectionOverrides": {},
   "crashDoctorRules": [
